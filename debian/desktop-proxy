@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""Apply desktop proxy settings and restore only the values Plastun still owns."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+from gi.repository import Gio, GLib
+
+PROXY = "org.gnome.system.proxy"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "plastun" / "desktop-settings.json"
+
+
+def settings(schema):
+    return Gio.Settings.new(schema)
+
+
+def restore():
+    if not STATE.exists():
+        return
+    entries = json.loads(STATE.read_text(encoding="utf-8"))
+    for schema, key, previous, applied in entries:
+        config = settings(schema)
+        if config.get_value(key).print_(True) != applied:
+            continue
+        if previous is None:
+            config.reset(key)
+        else:
+            value_type = config.get_value(key).get_type()
+            if not config.set_value(key, GLib.Variant.parse(value_type, previous, None, None)):
+                raise RuntimeError(f"Cannot restore {schema} {key}")
+    Gio.Settings.sync()
+    STATE.unlink()
+
+
+def enable(port):
+    restore()
+    changes = [
+        (f"{PROXY}.{protocol}", key, value)
+        for protocol in ("http", "https", "socks")
+        for key, value in (("host", GLib.Variant("s", "127.0.0.1")), ("port", GLib.Variant("i", port)))
+    ]
+    changes.append((f"{PROXY}.http", "use-authentication", GLib.Variant("b", False)))
+    changes.append((PROXY, "mode", GLib.Variant("s", "manual")))
+    entries = []
+    for schema, key, value in changes:
+        config = settings(schema)
+        if not config.is_writable(key):
+            raise RuntimeError(f"Cannot change {schema} {key}")
+        previous = config.get_user_value(key)
+        entries.append([schema, key, previous.print_(True) if previous is not None else None, value.print_(True)])
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(entries), encoding="utf-8")
+    temporary.replace(STATE)
+    for schema, key, value in changes:
+        if not settings(schema).set_value(key, value):
+            raise RuntimeError(f"Cannot change {schema} {key}")
+    Gio.Settings.sync()
+
+
+if sys.argv[1:] == ["restore"]:
+    restore()
+elif len(sys.argv) == 3 and sys.argv[1] == "enable":
+    enable(int(sys.argv[2]))
+else:
+    sys.exit("Usage: desktop-proxy enable PORT | restore")

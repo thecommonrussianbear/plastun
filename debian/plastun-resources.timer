@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for Plastun resource updates
+StopWhenUnneeded=yes
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=15min
+Unit=plastun-resources@scheduled.service

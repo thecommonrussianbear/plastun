@@ -1,0 +1,20 @@
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..b65c0f1 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -32,6 +32,7 @@ import (
+ 	"github.com/sagernet/sing-box/protocol/shadowtls"
+ 	"github.com/sagernet/sing-box/protocol/snell"
+ 	"github.com/sagernet/sing-box/protocol/socks"
++	"github.com/sagernet/sing-box/protocol/torunix"
+ 	"github.com/sagernet/sing-box/protocol/ssh"
+ 	"github.com/sagernet/sing-box/protocol/tor"
+ 	"github.com/sagernet/sing-box/protocol/trojan"
+@@ -89,6 +90,7 @@ func OutboundRegistry() *outbound.Registry {
+ 	group.RegisterURLTest(registry)
+ 
+ 	socks.RegisterOutbound(registry)
++	torunix.RegisterOutbound(registry)
+ 	http.RegisterOutbound(registry)
+ 	shadowsocks.RegisterOutbound(registry)
+ 	snell.RegisterOutbound(registry)

@@ -1,0 +1,108 @@
+"""Windows process ownership and reversible per-user proxy settings."""
+
+import ctypes
+from ctypes import wintypes as W
+import json
+from pathlib import Path
+import winreg
+
+
+class BasicLimits(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", W.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", W.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", W.DWORD), ("SchedulingClass", W.DWORD)]
+
+
+class IoCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in
+                ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                 "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class ExtendedLimits(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+class Job:
+    def __init__(self):
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+        self.api.CreateJobObjectW.restype = W.HANDLE
+        self.api.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+        self.api.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+        self.api.CloseHandle.argtypes = [W.HANDLE]
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = ExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.api.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            self.close()
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def add(self, process):
+        if not self.api.AssignProcessToJobObject(self.handle, W.HANDLE(int(process._handle))):
+            process.kill()
+            process.wait()
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self):
+        if self.handle:
+            self.api.CloseHandle(self.handle)
+            self.handle = None
+
+
+class Proxy:
+    key = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+
+    def __init__(self, state):
+        self.path = Path(state) / "proxy-backup.json"
+
+    @staticmethod
+    def notify():
+        internet = ctypes.WinDLL("wininet", use_last_error=True)
+        internet.InternetSetOptionW.argtypes = [W.HANDLE, W.DWORD, ctypes.c_void_p, W.DWORD]
+        for option in (39, 37):
+            if not internet.InternetSetOptionW(None, option, None, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    def restore(self):
+        if not self.path.exists():
+            return
+        entries = json.loads(self.path.read_text(encoding="utf-8"))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.key) as key:
+            for name, previous, kind, applied in entries:
+                try:
+                    current = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    continue
+                if current != applied:
+                    continue
+                if previous is None:
+                    winreg.DeleteValue(key, name)
+                else:
+                    winreg.SetValueEx(key, name, 0, kind, previous)
+        self.notify()
+        self.path.unlink()
+
+    def enable(self, port):
+        self.restore()
+        changes = {"AutoConfigURL": (winreg.REG_SZ, ""), "ProxyServer": (winreg.REG_SZ, f"http=127.0.0.1:{port};https=127.0.0.1:{port};socks=127.0.0.1:{port}"),
+                   "ProxyOverride": (winreg.REG_SZ, "<local>"), "ProxyEnable": (winreg.REG_DWORD, 1)}
+        entries = []
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.key) as key:
+            for name, (kind, value) in changes.items():
+                try:
+                    previous, previous_kind = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    previous, previous_kind = None, kind
+                entries.append((name, previous, previous_kind, value))
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(json.dumps(entries), encoding="utf-8")
+            temp.replace(self.path)
+            for name, (kind, value) in changes.items():
+                winreg.SetValueEx(key, name, 0, kind, value)
+        self.notify()

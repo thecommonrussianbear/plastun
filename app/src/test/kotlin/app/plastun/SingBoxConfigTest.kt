@@ -1,0 +1,223 @@
+package app.plastun
+
+import app.plastun.vpn.SingBoxConfig
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+private const val SHARE_KEY = "MDEyMzQ1Njc4OWFiY2RlZg=="
+
+class SingBoxConfigTest {
+    private val params =
+        SingBoxConfig.Params(
+            torSocksSocket = "/data/user/0/app.plastun/files/tor/socks",
+            geoipRu = "/res/geoip-ru.srs",
+            geositeRu = "/res/geosite-category-ru.srs",
+            geositeRuInside = "/res/geosite-ru-available-only-inside.srs",
+            excludedPackages = listOf("app.plastun"),
+            logFile = "/logs/sing-box.log",
+            logLevel = "info",
+            cacheFile = "/sb/cache.db",
+        )
+    private val json = SingBoxConfig.build(params)
+    private val config = JSONObject(json)
+
+    @Test
+    fun `writes configs for external validation`() {
+        // Checked with the real sing-box binary: sing-box check -c <file>
+        val dir = File("build/test-config")
+        dir.mkdirs()
+        File(dir, "sing-box.json").writeText(json)
+        File(dir, "sing-box-ipv6.json").writeText(SingBoxConfig.build(params.copy(ipv6 = true)))
+        File(dir, "sing-box-apps.json").writeText(SingBoxConfig.build(params.copy(torPackages = listOf("com.termux"))))
+        File(dir, "sing-box-dpi.json").writeText(SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"))))
+        File(dir, "sing-box-share.json").writeText(SingBoxConfig.build(params.copy(share = SingBoxConfig.Share(40001, SHARE_KEY))))
+        File(dir, "sing-box-lanproxy.json").writeText(
+            SingBoxConfig.build(params.copy(lanProxy = true, share = SingBoxConfig.Share(40001, SHARE_KEY))),
+        )
+        // White-list mode with every usable link of the bundled igareck lists (when fetched).
+        val bundled = File("../build/bundled-assets/bundled/whitelist-vless.txt")
+        if (bundled.exists()) {
+            val outbounds = bundled.readLines().mapIndexedNotNull { i, l -> app.plastun.vpn.VlessLink.parse(l, "wl-$i") }
+            assertTrue("no usable VLESS links", outbounds.size >= 10)
+            File(dir, "sing-box-whitelist.json").writeText(
+                SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"), whitelist = outbounds)),
+            )
+        }
+        File(dir, "pc.json").writeText(app.plastun.share.PcConfig.json(40001, SHARE_KEY))
+        File(dir, "plastun-linux.sh").writeText(app.plastun.share.PcConfig.linuxScript(40001, SHARE_KEY))
+        File(dir, "plastun-windows.ps1").writeText(app.plastun.share.PcConfig.windowsScript(40001, SHARE_KEY))
+    }
+
+    @Test
+    fun `computer entry rejects non-local sources first`() {
+        val c = JSONObject(SingBoxConfig.build(params.copy(share = SingBoxConfig.Share(40001, SHARE_KEY))))
+        val inbound = c.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("shadowsocks", inbound.getString("type"))
+        assertEquals(SingBoxConfig.SHARE_METHOD, inbound.getString("method"))
+        val first = c.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
+        assertEquals("reject", first.getString("action"))
+        assertTrue(!first.getBoolean("source_ip_is_private"))
+    }
+
+    @Test
+    fun `computer sends fake addresses to the phone before the private rule`() {
+        val rules = JSONObject(app.plastun.share.PcConfig.json(40001, SHARE_KEY))
+            .getJSONObject("route").getJSONArray("rules")
+        val fake = (0 until rules.length()).indexOfFirst { rules.getJSONObject(it).has("ip_cidr") }
+        val private = (0 until rules.length()).indexOfFirst { rules.getJSONObject(it).has("ip_is_private") }
+        assertTrue(fake in 0 until private)
+        assertEquals("fc00::/18", rules.getJSONObject(fake).getJSONArray("ip_cidr").getString(1))
+    }
+
+    @Test
+    fun `computer installs the same sing-box version the app is built with`() {
+        val env = File("../native/versions.env").readText()
+        assertTrue(env.contains("SING_BOX_VERSION=v${app.plastun.share.PcConfig.SING_BOX_VERSION}\n"))
+    }
+
+    @Test
+    fun `computer installers verify pinned downloads before unpacking`() {
+        val linux = app.plastun.share.PcConfig.linuxScript(40001, SHARE_KEY)
+        val windows = app.plastun.share.PcConfig.windowsScript(40001, SHARE_KEY)
+        val linuxHashes = mapOf(
+            "amd64" to "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
+            "arm64" to "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
+            "armv7" to "fd164ed45ebc784f657a3e1d0e0ad0f68afdcff864ee57122c2cfed3ddb80a00",
+        )
+        for ((arch, hash) in linuxHashes) {
+            assertTrue("missing Linux $arch checksum", linux.contains("ARCH=$arch; SHA256=$hash"))
+        }
+        assertTrue(windows.contains("99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df"))
+        assertTrue(windows.contains("8cd0a4d0cd8cd480be5731ac31f17038969a42d12add9feb6e031fd43d85bbae"))
+
+        val linuxSteps = listOf("curl -fL", "sha256sum", "tar xzf", "install -m 755")
+            .map { linux.indexOf(it) }
+        assertTrue("Linux installer must verify before unpacking", linuxSteps.all { it >= 0 })
+        assertTrue("Linux installer steps are out of order", linuxSteps == linuxSteps.sorted())
+        assertTrue(!linux.contains("| tar"))
+        assertTrue(linux.contains("trap 'rm -rf"))
+
+        val windowsSteps = listOf("Invoke-WebRequest", "Get-FileHash", "Expand-Archive", "Copy-Item")
+            .map { windows.indexOf(it) }
+        assertTrue("Windows installer must verify before unpacking", windowsSteps.all { it >= 0 })
+        assertTrue("Windows installer steps are out of order", windowsSteps == windowsSteps.sorted())
+        assertTrue(windows.contains("throw 'sing-box checksum mismatch'"))
+        assertTrue(windows.contains("} finally {"))
+    }
+
+    @Test
+    fun `hotspot proxy accepts only 192_168 clients`() {
+        val c = JSONObject(SingBoxConfig.build(params.copy(lanProxy = true)))
+        val inbound = c.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("mixed", inbound.getString("type"))
+        assertEquals(SingBoxConfig.LAN_PROXY_PORT, inbound.getInt("listen_port"))
+        val first = c.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
+        assertEquals("reject", first.getString("action"))
+        assertEquals("logical", first.getString("type"))
+        val parts = first.getJSONArray("rules")
+        assertEquals("proxy-in", parts.getJSONObject(0).getJSONArray("inbound").getString(0))
+        assertTrue(parts.getJSONObject(1).getBoolean("invert"))
+        assertEquals("192.168.0.0/16", parts.getJSONObject(1).getJSONArray("source_ip_cidr").getString(0))
+    }
+
+    @Test
+    fun `hotspot-only proxy accepts the tethering subnets, or nobody while the hotspot is off`() {
+        val on = JSONObject(SingBoxConfig.build(params.copy(lanProxy = true, lanProxySources = listOf("192.168.43.0/24"))))
+        val rule = on.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
+        assertEquals("192.168.43.0/24", rule.getJSONArray("rules").getJSONObject(1).getJSONArray("source_ip_cidr").getString(0))
+        val off = JSONObject(SingBoxConfig.build(params.copy(lanProxy = true, lanProxySources = emptyList())))
+        val reject = off.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
+        assertEquals("proxy-in", reject.getJSONArray("inbound").getString(0))
+        assertEquals("reject", reject.getString("action"))
+        assertEquals("192.168.43.0/24", app.plastun.core.Tethering.subnetOf("192.168.43.1", 24))
+        assertEquals("10.0.0.0/8", app.plastun.core.Tethering.subnetOf("10.20.30.40", 8))
+        File("build/test-config").mkdirs()
+        File("build/test-config/sing-box-lanproxy-off.json").writeText(off.toString(2))
+    }
+
+    @Test
+    fun `white-list mode sends bridge connections to the VLESS group`() {
+        val vless = app.plastun.vpn.VlessLink.parse(
+            "vless://11111111-2222-3333-4444-555555555555@a.example:443?security=tls&type=tcp", "wl-0",
+        )!!
+        val c = JSONObject(
+            SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"), whitelist = listOf(vless))),
+        )
+        val rule = c.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
+        assertEquals("wl", rule.getString("outbound"))
+        assertTrue(c.getJSONArray("outbounds").toString().contains("\"urltest\""))
+    }
+
+    @Test
+    fun `final outbound is tor, own app bypasses the tunnel`() {
+        val route = config.getJSONObject("route")
+        assertEquals("tor", route.getString("final"))
+        val tun = config.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("app.plastun", tun.getJSONArray("exclude_package").getString(0))
+        // The app excludes itself, so only the userspace stack can complete TCP.
+        assertEquals("gvisor", tun.getString("stack"))
+        val tor = config.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("tor-unix", tor.getString("type"))
+    }
+
+    @Test
+    fun `per-app tor rule comes before the russian direct rules`() {
+        val c = JSONObject(SingBoxConfig.build(params.copy(torPackages = listOf("com.termux"))))
+        val rules = c.getJSONObject("route").getJSONArray("rules")
+        val texts = (0 until rules.length()).map { rules.getJSONObject(it).toString() }
+        val app = texts.indexOfFirst { it.contains("com.termux") }
+        val ru = texts.indexOfFirst { it.contains("geoip-ru") }
+        assertTrue(app in 0 until ru)
+        assertTrue(texts[app].contains("\"outbound\":\"tor\""))
+        // No package rule at all when nothing is chosen.
+        assertTrue(!json.contains("package_name"))
+    }
+
+    @Test
+    fun `anti-DPI entry is authenticated and fragments TLS as the first rule`() {
+        val c = JSONObject(SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u1", "p1"))))
+        val pt = c.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("pt-in", pt.getString("tag"))
+        assertEquals("127.0.0.1", pt.getString("listen"))
+        assertEquals("u1", pt.getJSONArray("users").getJSONObject(0).getString("username"))
+        val rules = c.getJSONObject("route").getJSONArray("rules")
+        assertTrue(rules.getJSONObject(1).getBoolean("tls_fragment"))
+        assertEquals("direct", rules.getJSONObject(1).getString("outbound"))
+        // Without anti-DPI there is no local TCP entry at all.
+        assertTrue(!json.contains("pt-in"))
+    }
+
+    @Test
+    fun `russian traffic goes direct before the QUIC reject`() {
+        val rules = config.getJSONObject("route").getJSONArray("rules")
+        val texts = (0 until rules.length()).map { rules.getJSONObject(it).toString() }
+        val ruIndex = texts.indexOfFirst { it.contains("geoip-ru") }
+        val quicIndex = texts.indexOfFirst { it.contains("\"port\":443") }
+        assertTrue(ruIndex in 0 until quicIndex)
+        assertTrue(texts[quicIndex].contains("reject"))
+    }
+
+    @Test
+    fun `foreign names get fake IPs, russian names a russian resolver`() {
+        val dns = config.getJSONObject("dns")
+        val rules = dns.getJSONArray("rules")
+        val last = rules.getJSONObject(rules.length() - 1)
+        assertEquals("predefined", last.getString("action"))
+        assertTrue(last.getBoolean("invert"))
+        // Without IPv6 on the network: AAAA for Russian names is answered empty first.
+        val first = dns.getJSONArray("rules").getJSONObject(0)
+        assertEquals("predefined", first.getString("action"))
+        assertEquals("AAAA", first.getJSONArray("query_type").getString(0))
+        assertTrue(first.getJSONArray("domain_suffix").toString().contains("xn--p1ai"))
+        val ruRule = dns.getJSONArray("rules").getJSONObject(2)
+        assertEquals("dns-ru", ruRule.getString("server"))
+        // With IPv6: no AAAA blocking, Russian names go straight to the Russian resolver.
+        val withV6 = JSONObject(SingBoxConfig.build(params.copy(ipv6 = true)))
+        assertEquals("dns-ru", withV6.getJSONObject("dns").getJSONArray("rules").getJSONObject(0).getString("server"))
+        assertTrue(!withV6.toString().contains("\"strategy\""))
+        assertTrue(!config.toString().contains("\"strategy\""))
+    }
+}

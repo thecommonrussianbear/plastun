@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Run the Debian Tor and sing-box processes under systemd."""
+
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from shared_policy import FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
+from vless import outbound
+from resources import TRANSPORTS, bridge_lines, cache_file, proxy_config_dir, proxy_state_dir, settings
+
+LIB = Path("/usr/lib/plastun")
+RESOURCES = Path("/usr/share/plastun")
+RU_SITES = ["geosite-category-ru", "geosite-ru-available-only-inside"]
+RULE_SETS = ["geoip-ru", *RU_SITES]
+PROXY_PORT = 12334
+
+
+def has_ipv6(table=Path("/proc/net/ipv6_route")):
+    """The host has an IPv6 default route outside loopback and Plastun's own TUN."""
+    try:
+        for line in table.read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if len(fields) >= 10 and fields[0] == "0" * 32 and fields[1] == "00" and fields[9] not in ("lo", "plastun0"):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, policy=None, transport_proxy=None, vless=(),
+                    ipv6=True):
+    if proxy:
+        inbounds = [{"type": "mixed", "tag": "proxy-in", "listen": "127.0.0.1", "listen_port": PROXY_PORT}]
+    else:
+        inbounds = [{
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "plastun0",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 9000,
+            "auto_route": True,
+            "strict_route": True,
+            "dns_mode": "hijack",
+            "exclude_uid": [uid],
+            "stack": "gvisor",
+        }]
+    policy = policy or {}
+    transport_rules = []
+    if transport_proxy:
+        port, username, password = transport_proxy
+        inbounds.append({
+            "type": "socks", "tag": "bridge-in", "listen": "127.0.0.1", "listen_port": port,
+            "users": [{"username": username, "password": password}],
+        })
+        if vless:
+            transport_rules.append({"inbound": ["bridge-in"], "outbound": "bridge-vless"})
+        else:
+            transport_rules.extend((
+                {"inbound": ["bridge-in"], "action": "sniff", "sniffer": ["tls"]},
+                {"inbound": ["bridge-in"], "action": "route", "outbound": "direct", "tls_fragment": True},
+            ))
+    transport_outbounds = list(vless)
+    if vless:
+        transport_outbounds.append({"type": "urltest", "tag": "bridge-vless",
+                                    "outbounds": [item["tag"] for item in vless],
+                                    "url": "https://www.gstatic.com/generate_204", "interval": "5m"})
+    app_rules = []
+    for mode in (() if proxy else ("tor", "direct")):
+        paths = [path for path, action in policy.get("applications", {}).items() if action == mode]
+        if paths:
+            app_rules.append({"inbound": ["tun-in"], "process_path": paths, "outbound": mode})
+    rule_paths = {tag: resources / f"{tag}.srs" for tag in RULE_SETS}
+    if updated is not None:
+        rule_paths = {tag: cache_file(updated, f"{tag}.srs") for tag in RULE_SETS}
+    return {
+        "log": {"level": "error", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"type": "udp", "tag": "dns-ru", "server": RU_DNS},
+                {"type": "fakeip", "tag": "dns-fake", "inet4_range": FAKEIP_RANGES[0], "inet6_range": FAKEIP_RANGES[1]},
+            ],
+            "rules": [
+                # Without IPv6 on the host, Russian names get no AAAA answer (as on Android):
+                # otherwise an app connects over IPv6 into the TUN, the direct dial fails after
+                # the tunnel accepted the connection, and the app sees it closed instead of
+                # falling back to IPv4.
+                *([] if ipv6 else [
+                    {"domain_suffix": RU_SUFFIXES, "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
+                    {"rule_set": RU_SITES, "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
+                ]),
+                {"domain_suffix": RU_SUFFIXES, "server": "dns-ru"},
+                {"rule_set": RU_SITES, "server": "dns-ru"},
+                {"query_type": ["A", "AAAA"], "server": "dns-fake"},
+                {"action": "predefined", "rcode": "NOERROR"},
+            ],
+        },
+        "inbounds": inbounds,
+        "outbounds": [
+            {"type": "tor-unix", "tag": "tor", "path": str(runtime / "tor.sock")},
+            {"type": "direct", "tag": "direct"},
+            *transport_outbounds,
+        ],
+        "route": {
+            "rule_set": [
+                {"type": "local", "tag": tag, "format": "binary", "path": str(rule_paths[tag])}
+                for tag in RULE_SETS
+            ],
+            "rules": [
+                *transport_rules,
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "outbound": "direct"},
+                *app_rules,
+                {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
+                {"rule_set": RULE_SETS, "outbound": "direct"},
+                {"network": "udp", "port": 443, "action": "reject"},
+                {"network": "udp", "outbound": "direct"},
+            ],
+            "final": "tor",
+            "auto_detect_interface": True,
+            "default_domain_resolver": "dns-ru",
+        },
+        "experimental": {
+            "cache_file": {"enabled": True, "path": str(state / "cache.db"), "store_fakeip": True},
+        },
+    }
+
+
+def bridge_batches(custom, bundled, options):
+    obfuscated = options.get("obfuscated_only", False) or options.get("whitelist", False)
+    own = bridge_lines(custom, obfuscated)
+    fallback = [] if options.get("custom_only", False) else bridge_lines(bundled, obfuscated)
+    known = set(own)
+    fallback = [bridge for bridge in fallback if bridge not in known]
+    batches = [bridges[i:i+12] for bridges in (own, fallback) for i in range(0, len(bridges), 12)]
+    if not batches:
+        raise ValueError("No Tor bridges match the configured transport policy")
+    return batches
+
+
+def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None):
+    ipv4 = cache_file(updated, "tor/geoip") if updated is not None else geoip / "geoip"
+    ipv6 = cache_file(updated, "tor/geoip6") if updated is not None else geoip / "geoip6"
+    proxy_options = []
+    if transport_proxy:
+        port, username, password = transport_proxy
+        proxy_options = [f"Socks5Proxy 127.0.0.1:{port}", f"Socks5ProxyUsername {username}",
+                         f"Socks5ProxyPassword {password}"]
+    return "\n".join([
+        *proxy_options,
+        f"DataDirectory {json.dumps(str(state / 'tor'), ensure_ascii=False)}",
+        f"SocksPort unix:{runtime / 'tor.sock'} IsolateSOCKSAuth",
+        f"ControlSocket {runtime / 'control.sock'}",
+        "CookieAuthentication 1",
+        f"CookieAuthFile {runtime / 'control.authcookie'}",
+        "UseBridges 1",
+        f"ClientTransportPlugin {','.join(TRANSPORTS)} exec {lyrebird}",
+        f"GeoIPFile {json.dumps(str(ipv4), ensure_ascii=False)}",
+        f"GeoIPv6File {json.dumps(str(ipv6), ensure_ascii=False)}",
+        "ClientOnly 1",
+        "ExcludeExitNodes {ru},{by}",
+        "KeepalivePeriod 60",
+        "SafeLogging 1",
+        "Log notice stdout",
+        *(f"Bridge {bridge}" for bridge in bridges),
+        "",
+    ])
+
+
+def check_build():
+    from tempfile import TemporaryDirectory
+
+    project = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory() as temp:
+        work = Path(temp)
+        config = work / "sing-box.json"
+        sample = outbound("vless://00000000-0000-4000-8000-000000000001@example.org:443?security=tls", "test")
+        for proxy in (False, True):
+            for servers, ipv6 in (((), True), ((sample,), False)):
+                config.write_text(json.dumps(sing_box_config(
+                    999, work, work, project / "build/debian-assets", proxy=proxy,
+                    policy={"applications": {"/usr/bin/curl": "tor", "/usr/bin/wget": "direct"}},
+                    transport_proxy=(12335, "test", "test"), vless=servers, ipv6=ipv6,
+                )), encoding="utf-8")
+                subprocess.run([project / "native/build/linux/sing-box", "check", "-c", config], check=True)
+        resource_path = project / "build/debian-assets"
+        tor_path = project / "build/debian-tor"
+        torrc = work / "torrc"
+        bundled = (resource_path / "bridges.txt").read_text(encoding="utf-8")
+        initial = bridge_batches("", bundled, {})[0]
+        torrc.write_text(tor_config(work, work, initial, project / "native/build/linux/lyrebird", tor_path, transport_proxy=(12335, "test", "test")),
+                         encoding="utf-8")
+        subprocess.run([tor_path / "tor", "--defaults-torrc", "/dev/null", "-f", torrc, "--verify-config"], check=True)
+
+
+def control_exchange(connection, reader, line):
+    connection.sendall((line + "\r\n").encode())
+    reply = []
+    while True:
+        answer = reader.readline(8192).decode().rstrip("\r\n")
+        if not answer.startswith("250") or len(answer) < 4:
+            raise OSError("Tor control command failed")
+        reply.append(answer[4:])
+        if answer[3] == " ":
+            return " ".join(reply)
+
+
+def check_bridge_progress(runtime, batches, index, previous, since):
+    cookie = (runtime / "control.authcookie").read_bytes()
+    if len(cookie) != 32:
+        return index, previous, since
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(1)
+        connection.connect(str(runtime / "control.sock"))
+        with connection.makefile("rb") as reader:
+            control_exchange(connection, reader, "AUTHENTICATE " + cookie.hex())
+            phase = control_exchange(connection, reader, "GETINFO status/bootstrap-phase")
+            match = re.search(r"\bPROGRESS=(\d+)", phase)
+            if not match:
+                return index, previous, since
+            progress = int(match[1])
+            now = time.monotonic()
+            if progress != previous:
+                return index, progress, now
+            if progress < 100 and now - since >= 90 and len(batches) > 1:
+                next_index = (index + 1) % len(batches)
+                bridges = " ".join("Bridge=" + json.dumps(line) for line in batches[next_index])
+                control_exchange(connection, reader, "SETCONF " + bridges)
+                print(f"Tor bridge batch {next_index + 1}/{len(batches)}", flush=True)
+                return next_index, progress, now
+    return index, previous, since
+
+
+def check_proxy_port():
+    # Match sing-box's Go listener so old TCP connections in TIME_WAIT do not
+    # prevent an immediate restart. An active listener still owns its port.
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(("127.0.0.1", PROXY_PORT))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise RuntimeError(f"Local proxy port 127.0.0.1:{PROXY_PORT} is already in use") from error
+            raise
+
+
+def signal_group(child, sig):
+    try:
+        os.killpg(child.pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop_children(children):
+    # Terminate Tor's transport subprocesses along with the direct children.
+    for child in children:
+        signal_group(child, signal.SIGTERM)
+    deadline = time.monotonic() + 4
+    live = children
+    while live and time.monotonic() < deadline:
+        for child in live:
+            child.poll()
+        live = [child for child in live if signal_group(child, 0)]
+        if live:
+            time.sleep(0.05)
+    for child in live:
+        signal_group(child, signal.SIGKILL)
+    for child in children:
+        child.wait(timeout=2)
+
+
+def notify_ready(address):
+    if not address:
+        raise RuntimeError("Systemd notification socket is missing")
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
+        connection.settimeout(2)
+        connection.sendto(b"READY=1", address)
+
+
+def run():
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    proxy = sys.argv[1:] == ["--proxy"]
+    notify_socket = os.environ.pop("NOTIFY_SOCKET", "")
+    if proxy:
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "plastun-proxy"
+        state = proxy_state_dir()
+        bridges = proxy_config_dir() / "bridges.txt"
+        sources = proxy_config_dir() / "sources.json"
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        check_proxy_port()
+    else:
+        runtime = Path(os.environ["RUNTIME_DIRECTORY"])
+        state = Path(os.environ["STATE_DIRECTORY"])
+        bridges = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "bridges.txt"
+        sources = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
+    updated = state / "resources"
+    policy = settings(sources)
+    vless = []
+    if policy.get("whitelist", False):
+        subscription = cache_file(updated, "whitelist-vless.txt")
+        if subscription.is_file():
+            links = dict.fromkeys(subscription.read_text(encoding="utf-8").splitlines())
+            for link in links:
+                item = outbound(link, f"bridge-vless-{len(vless)}")
+                if item:
+                    vless.append(item)
+                if len(vless) == 20:
+                    break
+        if not vless:
+            raise RuntimeError("No supported VLESS servers; download resources before connecting")
+    transport_proxy = None
+    if vless or policy.get("anti_dpi", False):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            transport_proxy = (listener.getsockname()[1], secrets.token_hex(16), secrets.token_hex(16))
+    custom = bridges.read_text(encoding="utf-8") if bridges.is_file() else ""
+    bundled = ""
+    if not policy.get("custom_only", False):
+        bundled = cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
+    batches = bridge_batches(custom, bundled, policy)
+    torrc = runtime / "torrc"
+    torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy),
+                     encoding="utf-8")
+    config = runtime / "sing-box.json"
+    ipv6 = has_ipv6()
+    print(f"IPv6 default route: {'yes' if ipv6 else 'no'}", flush=True)
+    config.write_text(json.dumps(sing_box_config(os.getuid(), runtime, state, RESOURCES, proxy=proxy, updated=updated, policy=policy, transport_proxy=transport_proxy, vless=vless, ipv6=ipv6)), encoding="utf-8")
+
+    # Tor and its pluggable transport do not need the tunnel's network capability.
+    tor_command = [str(LIB / "tor"), "--defaults-torrc", "/dev/null", "-f", torrc]
+    if not proxy:
+        tor_command[:0] = ["/usr/bin/setpriv", "--ambient-caps=-all", "--inh-caps=-all"]
+    children = []
+    verifier = None
+    try:
+        if stopping:
+            return
+        verifier = subprocess.Popen([*tor_command, "--verify-config"], start_new_session=True)
+        while not stopping and verifier.poll() is None:
+            time.sleep(0.05)
+        if stopping:
+            return
+        if verifier.returncode:
+            raise subprocess.CalledProcessError(verifier.returncode, verifier.args)
+        verifier = None
+        children.append(subprocess.Popen([LIB / "sing-box", "run", "-c", config], start_new_session=True))
+        if stopping:
+            return
+        if transport_proxy:
+            for _ in range(100):
+                if stopping:
+                    return
+                if children[0].poll() is not None:
+                    raise RuntimeError("sing-box exited before the bridge proxy was ready")
+                try:
+                    with socket.create_connection(("127.0.0.1", transport_proxy[0]), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("The bridge proxy did not start")
+        children.append(subprocess.Popen(tor_command, start_new_session=True))
+        if proxy:
+            for _ in range(100):
+                if stopping:
+                    return
+                if any(child.poll() is not None for child in children):
+                    raise RuntimeError("A Plastun component exited during startup")
+                try:
+                    with socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("The local proxy did not start")
+            if stopping:
+                return
+            subprocess.run([LIB / "desktop-proxy", "enable", str(PROXY_PORT)], check=True, timeout=4)
+            if stopping:
+                return
+            notify_ready(notify_socket)
+        index, progress, since = 0, -1, time.monotonic()
+        next_sample = since
+        while not stopping and all(child.poll() is None for child in children):
+            now = time.monotonic()
+            if progress < 100 and now >= next_sample:
+                try:
+                    index, progress, since = check_bridge_progress(runtime, batches, index, progress, since)
+                except (OSError, UnicodeError):
+                    pass
+                next_sample = now + 5
+            time.sleep(0.25)
+        if not stopping:
+            failed = next(child for child in children if child.returncode is not None)
+            raise RuntimeError(f"{Path(failed.args[0]).name} exited with status {failed.returncode}; see the journal")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        if not stopping:
+            raise
+    finally:
+        stop_children([verifier] if verifier is not None else children)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-build"]:
+        check_build()
+    else:
+        run()
+

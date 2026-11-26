@@ -1,0 +1,810 @@
+package app.plastun.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.Process
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import app.plastun.BuildConfig
+import app.plastun.ComponentInfo
+import app.plastun.MainActivity
+import app.plastun.R
+import app.plastun.core.BundledResources
+import app.plastun.core.CustomBridges
+import app.plastun.core.AppRules
+import app.plastun.core.Options
+import app.plastun.core.Paths
+import app.plastun.core.ResourceUpdater
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import app.plastun.core.libbox.CommandServer
+import app.plastun.core.libbox.CommandServerHandler
+import app.plastun.core.libbox.Libbox
+import app.plastun.core.libbox.OverrideOptions
+import app.plastun.core.libbox.SetupOptions
+import app.plastun.core.libbox.SystemProxyStatus
+import app.plastun.tor.Bridge
+import app.plastun.tor.BridgeSelector
+import app.plastun.tor.Lyrebird
+import app.plastun.tor.TorConfig
+import app.plastun.tor.TorController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * The VPN: runs in its own process (":core") with tor and sing-box.
+ *
+ * The process exits when the VPN stops, so tor and sing-box always start from
+ * a clean process (tor cannot be started twice in one process).
+ */
+class CoreService : VpnService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var paths: Paths
+    private lateinit var tor: TorController
+    private lateinit var monitor: DefaultNetworkMonitor
+    private lateinit var platform: CorePlatform
+    private var commandServer: CommandServer? = null
+    private var lyrebird: Lyrebird? = null
+
+    /** Only [dispatch] changes the phase; see [CoreMachine] for the lifecycle. */
+    private val status = MutableStateFlow(CoreStatus(CorePhase.IDLE))
+    private val phase: CorePhase get() = status.value.phase
+    private val phaseLock = Any()
+
+    /**
+     * Applies [event] to the lifecycle. Returns false (and changes nothing) when
+     * the event does not apply to the current phase, e.g. a start finishing
+     * after the user pressed stop. [transform] adjusts the rest of the status.
+     */
+    private fun dispatch(event: CoreEvent, transform: (CoreStatus) -> CoreStatus = { it }): Boolean {
+        synchronized(phaseLock) {
+            val from = phase
+            val to = CoreMachine.next(from, event)
+            if (to == null) {
+                Log.i(TAG, "ignored in $from: ${event.label}")
+                return false
+            }
+            status.update { transform(it).copy(phase = to) }
+            tor.note("state: $from → $to (${event.label})")
+        }
+        return true
+    }
+
+    /** Connect-time settings of this connection, to tell the user when a reconnect is needed. */
+    @Volatile
+    private var connectOptions: Pair<Boolean, Boolean>? = null
+
+    private fun currentConnectOptions() = options.snapshot().let { it.antiDpi to it.whitelistMode }
+
+    private val queryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_UPDATE_RESOURCES -> if (phase.vpnUp) {
+                    scope.launch { runResourceUpdate(force = true) }
+                }
+                ACTION_BRIDGES_CHANGED -> if (phase.vpnUp) {
+                    scope.launch {
+                        runCatching { onCustomBridgesChanged() }
+                            .onFailure { tor.logError("cannot apply custom bridges: $it") }
+                    }
+                }
+                ACTION_APPS_CHANGED -> scope.launch { reloadSingBox("per-app rules changed") }
+                ACTION_SHARE_CHANGED -> scope.launch {
+                    try {
+                        val snapshot = options.snapshot()
+                        share = snapshot.share?.let { SingBoxConfig.Share(it.first, it.second) }
+                        lanProxy = snapshot.lanProxy
+                        lanProxySources = currentLanProxySources()
+                        reloadSingBox(
+                            "sharing ${if (share != null) "on, port ${share!!.port}" else "off"}, " +
+                                "hotspot proxy ${if (lanProxy) "on, port ${SingBoxConfig.LAN_PROXY_PORT}" else "off"}",
+                        )
+                    } catch (e: Exception) {
+                        tor.logError("cannot apply sharing settings: $e")
+                    }
+                }
+                else -> broadcast(currentStatus())
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        paths = Paths(this)
+        tor = TorController(this, paths.torLog)
+        monitor = DefaultNetworkMonitor(this, log = { tor.note(it) }) { network ->
+            runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }
+            onIpv6Changed()
+        }
+        platform = CorePlatform(this, monitor) { tor.note(it) }
+        guardTorServiceThreads()
+        createNotificationChannel()
+        ContextCompat.registerReceiver(
+            this, queryReceiver,
+            IntentFilter(CoreStatus.ACTION_QUERY).apply {
+                addAction(ACTION_UPDATE_RESOURCES)
+                addAction(ACTION_APPS_CHANGED)
+                addAction(ACTION_BRIDGES_CHANGED)
+                addAction(ACTION_SHARE_CHANGED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        scope.launch {
+            status.combine(tor.state) { _, _ -> currentStatus() }.collect { s ->
+                broadcast(s)
+                if (s.phase.active) updateNotification(s)
+            }
+        }
+        // tor's bootstrap drives CONNECTING ↔ CONNECTED.
+        scope.launch {
+            tor.state.map { it.ready }.distinctUntilChanged().collect { ready ->
+                dispatch(if (ready) CoreEvent.TorReady else CoreEvent.TorLost)
+            }
+        }
+        // tor stopped by itself while the VPN runs: start everything again in a new process.
+        scope.launch {
+            var wasRunning = false
+            tor.state.map { it.running }.distinctUntilChanged().collect { running ->
+                if (wasRunning && !running && phase.vpnUp) onTorDied()
+                wasRunning = running
+            }
+        }
+    }
+
+    /**
+     * TorService's helper threads throw on some configurations (e.g. it parses
+     * a TCP port number out of the SOCKS listener). On Android an uncaught
+     * exception in any thread kills the process, which took the whole VPN
+     * down. tor itself runs in another thread and keeps working, so such
+     * exceptions are logged instead.
+     */
+    private fun guardTorServiceThreads() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            if (e.stackTrace.any { it.className.startsWith("org.torproject.jni.") }) {
+                Log.e(TAG, "TorService thread ${thread.name} failed", e)
+                tor.logError("TorService thread failed: $e")
+            } else {
+                previous?.uncaughtException(thread, e)
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                val source = intent.getStringExtra(EXTRA_SOURCE) ?: "unknown"
+                tor.note("stop requested: $source")
+                stopCore(source)
+            }
+            // ACTION_START from the UI, SERVICE_INTERFACE when Android starts an always-on VPN.
+            else -> startCore()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onRevoke() {
+        tor.note("stop: Android revoked the VPN (another VPN app started or permission withdrawn)")
+        stopCore("VPN revoked by Android")
+    }
+
+    private fun startCore() {
+        if (CoreMachine.next(phase, CoreEvent.Start) == null) {
+            if (phase.finishing) {
+                // "Connect" pressed while this connection is still shutting down: this
+                // process cannot start tor again, so the next one starts after it exits.
+                restartAfterExit = true
+                tor.note("start requested while ${phase.name.lowercase()}: starting again after this process exits")
+                // A start by startForegroundService must be answered with startForeground.
+                runCatching { enterForeground() }
+            } else {
+                Log.i(TAG, "start ignored in $phase") // e.g. always-on VPN repeating its start
+            }
+            return
+        }
+        // One log per connection; everything after this point appends to it.
+        paths.ensure()
+        paths.torLog.writeText("")
+        // sing-box appends to its log forever; start each connection with an empty one.
+        runCatching { paths.singBoxLog.writeText("") }
+        dispatch(CoreEvent.Start) { CoreStatus(torSummary = "запуск") }
+        enterForeground()
+        scope.launch {
+            try {
+                val snapshot = options.snapshot()
+                val (antiDpi, whitelistMode) = (snapshot.antiDpi to snapshot.whitelistMode).also { connectOptions = it }
+                BundledResources.install(this@CoreService, paths)
+
+                // White lists: bridges only through VLESS servers, so no vanilla bridges.
+                whitelist = if (whitelistMode) loadWhitelist() else emptyList()
+                if (whitelistMode) check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
+                val batches = loadBridgeBatches()
+                check(batches.isNotEmpty()) {
+                    when {
+                        snapshot.customBridgesOnly -> "включено «только свои мосты», но своих мостов нет"
+                        whitelist.isNotEmpty() -> "нет мостов obfs4/webtunnel"
+                        else -> "нет мостов Tor"
+                    }
+                }
+                if (customBatchCount > 0) {
+                    tor.note("custom bridges: $customBatchCount own sets first" + if (snapshot.customBridgesOnly) " (only own bridges)" else "")
+                }
+                bridgeBatches = batches
+                batchIndex = 0
+
+                share = snapshot.share?.let { SingBoxConfig.Share(it.first, it.second) }
+                lanProxy = snapshot.lanProxy
+                lanProxySources = currentLanProxySources()
+
+                // sing-box first: with anti-DPI or white lists, lyrebird's bridge connections go through it.
+                ptProxy = if (antiDpi || whitelist.isNotEmpty()) newPtProxy() else null
+                tor.note(
+                    "starting sing-box" +
+                        (if (whitelist.isNotEmpty()) " (white-list mode, ${whitelist.size} VLESS servers)" else "") +
+                        (if (ptProxy != null && whitelist.isEmpty()) " (anti-DPI on)" else "") +
+                        (if (share != null) " (sharing to a computer on port ${share!!.port})" else "") +
+                        (if (lanProxy) " (hotspot proxy on port ${SingBoxConfig.LAN_PROXY_PORT})" else ""),
+                )
+                setupLibbox()
+                monitor.start()
+                // Know the network (IPv6 or not) before the first config, so sing-box
+                // is not reloaded right after it starts.
+                kotlinx.coroutines.withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
+                reloadLock.withLock {
+                    if (phase.finishing) return@launch
+                    val server = Libbox.newCommandServer(commandHandler, platform)
+                    commandServer = server
+                    server.start()
+                    server.startOrReloadService(singBoxConfig(), OverrideOptions())
+                }
+                tor.note("sing-box started, VPN is up")
+                // Stopped while sing-box was starting: the stop tears everything down.
+                if (!dispatch(CoreEvent.VpnUp)) return@launch
+                // The network may have changed while sing-box was starting.
+                onIpv6Changed()
+
+                paths.torSocks.delete()
+                paths.torDaemonLog.delete()
+                paths.lyrebirdState.resolve("lyrebird.log").delete()
+                val pt = Lyrebird(ComponentInfo.lyrebirdExecutable(this@CoreService), paths.lyrebirdState) {
+                    tor.note(it)
+                }
+                lyrebird = pt
+                val transports = startLyrebird(pt)
+                bridgeLock.withLock {
+                    if (phase.finishing) return@launch
+                    val first = bridgeBatches[0]
+                    tor.start(
+                        TorConfig.build(
+                            socksSocket = paths.torSocks,
+                            transports = transports,
+                            geoip = paths.resource(BundledResources.TOR_GEOIP),
+                            bridges = first,
+                            logFile = paths.torDaemonLog,
+                        ),
+                        first,
+                    )
+                    status.update { it.copy(detail = batchLabel(0, bridgeBatches.size)) }
+                    batchIndex = 0
+                }
+                launch { bridgeWatchdog() }
+                launch { resourceLoop() }
+                launch { speedLoop() }
+                launch { logTrimLoop() }
+                launch { tetheringLoop() }
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException || phase.finishing) {
+                    // Stopping already: whatever broke on the way out is not a failure.
+                    Log.i(TAG, "start interrupted by stop", e)
+                } else {
+                    Log.e(TAG, "start failed", e)
+                    tor.logError("start failed: $e")
+                    val message = e.message ?: e.toString()
+                    if (dispatch(CoreEvent.Fail(message)) { it.copy(error = message) }) tearDown()
+                }
+            }
+        }
+    }
+
+    private fun enterForeground() {
+        ServiceCompat.startForeground(
+            this, NOTIFICATION_ID, buildNotification(status.value),
+            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
+        )
+    }
+
+    /**
+     * Polls tor's bootstrap phase every few seconds (a fallback for missed
+     * events) and, while tor is bootstrapping, switches to the next bridge set whenever the
+     * current one shows no progress for [STALL_MS]. Blocked or dead bridges
+     * leave tor stuck at a low percentage forever.
+     */
+    private suspend fun bridgeWatchdog() {
+        while (!phase.finishing) {
+            kotlinx.coroutines.delay(5_000)
+            tor.pollBootstrap()
+            bridgeLock.withLock {
+                val t = tor.state.value
+                if (phase.finishing || !t.running || t.ready) return@withLock
+                if (android.os.SystemClock.elapsedRealtime() - t.lastProgressAt < STALL_MS) return@withLock
+                val next = (batchIndex + 1) % bridgeBatches.size
+                applyBridgeBatch(next)
+            }
+        }
+    }
+
+    private val bridgeLock = kotlinx.coroutines.sync.Mutex()
+    private var bridgeBatches: List<List<Bridge>> = emptyList()
+    private var batchIndex = 0
+
+    /** Advances the cursor even after a rejected batch so the next try can use a different set. */
+    private suspend fun applyBridgeBatch(index: Int) {
+        batchIndex = index
+        if (tor.setBridges(bridgeBatches[index])) {
+            status.update { it.copy(detail = batchLabel(index, bridgeBatches.size)) }
+        }
+    }
+
+    private suspend fun replaceBridgeBatches(batches: List<List<Bridge>>) {
+        bridgeBatches = batches
+        batchIndex = -1
+        val t = tor.state.value
+        if (t.running && !t.ready) applyBridgeBatch(0)
+    }
+
+    /**
+     * The user's own bridges come first, in their own sets; then the downloaded
+     * ones, unless the user chose to use only their own. In white-list mode only
+     * pluggable-transport bridges (they go through VLESS; vanilla ones cannot).
+     */
+    private fun loadBridgeBatches(): List<List<Bridge>> {
+        fun usable(b: Bridge) = whitelist.isEmpty() || !b.isVanilla
+        val own = CustomBridges(paths).bridges().filter(::usable)
+        val ownBatches = BridgeSelector.batches(own)
+        customBatchCount = ownBatches.size
+        if (options.snapshot().customBridgesOnly) return ownBatches
+        val downloaded = Bridge.parseAll(paths.resource(BundledResources.BRIDGES).readText())
+            .filter { usable(it) && it !in own }
+        return ownBatches + BridgeSelector.batches(downloaded)
+    }
+
+    private var customBatchCount = 0
+
+    /** The user edited their bridges: use them right away unless tor is already connected. */
+    private suspend fun onCustomBridgesChanged() = bridgeLock.withLock {
+        if (phase.finishing) return@withLock
+        val batches = loadBridgeBatches()
+        if (batches.isEmpty()) {
+            tor.note("custom bridges: none usable, keeping the current sets")
+            return@withLock
+        }
+        tor.note("custom bridges: $customBatchCount own sets, ${batches.size} sets in all")
+        replaceBridgeBatches(batches)
+    }
+
+    private val appRules by lazy { AppRules(paths) }
+    private val options by lazy { Options(paths) }
+
+    @Volatile
+    private var ptProxy: SingBoxConfig.PtProxy? = null
+
+    @Volatile
+    private var whitelist: List<org.json.JSONObject> = emptyList()
+
+    @Volatile
+    private var share: SingBoxConfig.Share? = null
+
+    @Volatile
+    private var lanProxy = false
+
+    @Volatile
+    private var lanProxySources: List<String> = SingBoxConfig.LAN_PROXY_SOURCES
+
+    /** Hotspot-only: the current tethering subnets (none while the hotspot is off); else 192.168.0.0/16. */
+    private fun currentLanProxySources(): List<String> =
+        if (options.snapshot().lanProxyHotspotOnly) app.plastun.core.Tethering.addresses().map { it.subnet }.distinct().sorted()
+        else SingBoxConfig.LAN_PROXY_SOURCES
+
+    /** Follows the hotspot being turned on and off, for the hotspot-only proxy. */
+    private suspend fun tetheringLoop() {
+        while (!phase.finishing) {
+            kotlinx.coroutines.delay(10_000)
+            if (!lanProxy) continue
+            val now = try {
+                currentLanProxySources()
+            } catch (e: Exception) {
+                tor.logError("cannot refresh hotspot proxy settings: $e")
+                null
+            } ?: continue
+            if (now == lanProxySources) continue
+            lanProxySources = now
+            reloadSingBox("hotspot proxy accepts ${now.ifEmpty { listOf("nobody") }.joinToString()}")
+        }
+    }
+
+    /** Up to 20 usable VLESS servers from the white-list subscriptions, in list order. */
+    private fun loadWhitelist(): List<org.json.JSONObject> =
+        paths.resource(BundledResources.WHITELIST_VLESS).readLines()
+            .asSequence()
+            .mapIndexedNotNull { i, line -> app.plastun.vpn.VlessLink.parse(line, "wl-$i") }
+            .take(20)
+            .toList()
+
+    /**
+     * Starts lyrebird with the anti-DPI proxy; lyrebird tests the proxy at start,
+     * so retry a few times, and fall back to direct bridge connections rather
+     * than failing the whole connection.
+     */
+    private suspend fun startLyrebird(pt: Lyrebird): Map<String, String> = withContext(Dispatchers.IO) {
+        val proxy = ptProxy?.url ?: return@withContext pt.start(proxy = null)
+        val via = if (whitelist.isNotEmpty()) "white lists" else "anti-DPI"
+        var last: Throwable? = null
+        repeat(3) { attempt ->
+            val result = runCatching { pt.start(proxy = proxy) }
+            result.getOrNull()?.let { return@withContext it }
+            last = result.exceptionOrNull()
+            tor.note("lyrebird with $via failed (${attempt + 1}/3): ${last?.message}")
+            pt.stop()
+            kotlinx.coroutines.delay(1_000)
+        }
+        // On a white-list network direct bridge connections cannot work: say so.
+        check(whitelist.isEmpty()) {
+            "белые списки: транспорт мостов не смог подключиться через VLESS-серверы " +
+                "(${last?.message ?: "нет ответа"}). Проверьте мобильный интернет, обновите " +
+                "ресурсы на вкладке РЕСУРС или выключите режим белых списков."
+        }
+        tor.logError("anti-DPI unavailable, bridges connect directly")
+        pt.start(proxy = null)
+    }
+
+    /** A free local port and random credentials for the anti-DPI entry. */
+    private fun newPtProxy(): SingBoxConfig.PtProxy {
+        val port = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val random = java.security.SecureRandom()
+        fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        return SingBoxConfig.PtProxy(port, token(), token())
+    }
+
+    private val updater by lazy {
+        ResourceUpdater(paths, log = { tor.note(it) }) {
+            if (tor.state.value.ready) paths.torSocks.absolutePath else null
+        }
+    }
+    private val updateLock = kotlinx.coroutines.sync.Mutex()
+
+    /** Checks resources right away and then every 30 minutes while the VPN runs. */
+    private suspend fun resourceLoop() {
+        while (!phase.finishing) {
+            runResourceUpdate(force = false)
+            kotlinx.coroutines.delay(30 * 60_000L)
+        }
+    }
+
+    private suspend fun runResourceUpdate(force: Boolean) = updateLock.withLock {
+        val results = withContext(Dispatchers.IO) {
+            runCatching { updater.updateDue(force) }
+                .onFailure { tor.logError("resource update failed: $it") }
+                .getOrDefault(emptyList())
+        }
+        broadcast(currentStatus())
+        if (phase.finishing) return@withLock
+        val changed = results.filter { it.changed }.map { it.name }.toSet()
+        if (BundledResources.BRIDGES in changed) {
+            runCatching {
+                bridgeLock.withLock {
+                    if (!phase.finishing) {
+                        val batches = loadBridgeBatches()
+                        if (batches.isNotEmpty()) {
+                            replaceBridgeBatches(batches)
+                            tor.note("resources: new bridge list, ${batches.size} sets")
+                        }
+                    }
+                }
+            }.onFailure { tor.logError("cannot apply updated bridges: $it") }
+        }
+        if (changed.any { it.endsWith(".srs") }) reloadSingBox("rule-sets changed")
+    }
+
+    private fun batchLabel(index: Int, total: Int) =
+        (if (index < customBatchCount) "свои мосты, " else "") + "набор мостов ${index + 1} из $total"
+
+    private fun stopCore(source: String) {
+        if (dispatch(CoreEvent.Stop(source)) { CoreStatus(torSummary = it.torSummary) }) {
+            tearDown()
+        } else if (phase == CorePhase.IDLE) {
+            // Stop before any start (e.g. the notification of a dead process): just exit.
+            stopSelf()
+        }
+    }
+
+    /** Releases everything; runs once, after the move to STOPPING or FAILED. */
+    private fun tearDown() {
+        scope.launch {
+            reloadLock.withLock {
+                commandServer?.let { server ->
+                    runCatching { server.closeService() }
+                    runCatching { server.close() }
+                }
+                commandServer = null
+                platform.closeTun()
+            }
+            monitor.stop()
+            tor.stop()
+            lyrebird?.stop()
+            lyrebird = null
+            dispatch(CoreEvent.Stopped)
+            broadcast(currentStatus())
+            ServiceCompat.stopForeground(this@CoreService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    /** Set when a new connection must start once this process has exited. */
+    @Volatile
+    private var restartAfterExit = false
+
+    private fun onTorDied() {
+        val now = System.currentTimeMillis()
+        if (now - options.lastAutoRestart < AUTO_RESTART_MIN_MS) {
+            // It died again right after a restart: do not loop, show the error.
+            val message = "Tor остановился сам дважды за 2 минуты; подключитесь заново или пришлите журнал"
+            tor.logError("tor stopped again soon after a restart")
+            if (dispatch(CoreEvent.Fail(message)) { it.copy(error = message) }) tearDown()
+            return
+        }
+        try {
+            options.lastAutoRestart = now
+        } catch (e: Exception) {
+            val message = "Tor остановился, а настройки автоперезапуска недоступны; подключитесь заново"
+            tor.logError("cannot record the automatic restart: $e")
+            if (dispatch(CoreEvent.Fail(message)) { it.copy(error = message) }) tearDown()
+            return
+        }
+        tor.logError("tor stopped by itself; restarting the VPN")
+        restartAfterExit = true
+        stopCore("tor stopped, restarting")
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(queryReceiver) }
+        scope.cancel()
+        if (restartAfterExit) {
+            // The main process waits until this one has exited, then starts the VPN.
+            sendBroadcast(Intent(this, RestartReceiver::class.java).setAction(RestartReceiver.ACTION))
+        }
+        super.onDestroy()
+        // A fresh process for the next start: tor cannot be restarted in-process.
+        Process.killProcess(Process.myPid())
+    }
+
+    private fun currentStatus(): CoreStatus {
+        val s = status.value
+        if (!s.phase.active) return s
+        val t = tor.state.value
+        return s.copy(
+            torBootstrap = t.bootstrap,
+            torSummary = t.summary,
+            reconnectNeeded = s.phase.vpnUp && runCatching { currentConnectOptions() != connectOptions }.getOrDefault(false),
+        )
+    }
+
+    private fun broadcast(s: CoreStatus) {
+        sendBroadcast(s.toIntent(Intent(CoreStatus.ACTION_STATUS).setPackage(packageName)))
+    }
+
+    private val reloadLock = kotlinx.coroutines.sync.Mutex()
+
+    /** Rebuilds the config and reloads sing-box; serialized, and only after the first start. */
+    private suspend fun reloadSingBox(reason: String) {
+        // Before VPN_UP a reload would race with sing-box's first start.
+        if (!phase.vpnUp) return
+        reloadLock.withLock {
+            if (!phase.vpnUp) return
+            val server = commandServer ?: return
+            tor.note("reloading sing-box: $reason")
+            runCatching { server.startOrReloadService(singBoxConfig(), OverrideOptions()) }
+                .onFailure { tor.logError("sing-box reload failed: $it") }
+        }
+    }
+
+    /** IPv6 of the physical network the running config was built for. */
+    @Volatile
+    private var configIpv6 = false
+
+    /** Rebuilds the sing-box config when the network gains or loses IPv6 (e.g. Wi-Fi ↔ LTE). */
+    private fun onIpv6Changed() {
+        if (!phase.vpnUp || monitor.hasIpv6 == configIpv6) return
+        scope.launch { reloadSingBox("network IPv6 is now ${monitor.hasIpv6}") }
+    }
+
+    private fun singBoxConfig(): String = SingBoxConfig.build(
+        SingBoxConfig.Params(
+            torSocksSocket = paths.torSocks.absolutePath,
+            geoipRu = paths.resource(BundledResources.GEOIP_RU).absolutePath,
+            geositeRu = paths.resource(BundledResources.GEOSITE_RU).absolutePath,
+            geositeRuInside = paths.resource(BundledResources.GEOSITE_RU_INSIDE).absolutePath,
+            excludedPackages = listOf(packageName) + appRules.packages(AppRules.Mode.DIRECT),
+            torPackages = appRules.packages(AppRules.Mode.TOR),
+            logFile = paths.singBoxLog.absolutePath,
+            // Release: errors only, no list of visited sites on the phone.
+            // Debug (and the emulator test): every connection and its route.
+            logLevel = if (BuildConfig.DEBUG) "info" else "error",
+            cacheFile = java.io.File(paths.singBox, "cache.db").absolutePath,
+            ipv6 = monitor.hasIpv6.also { configIpv6 = it },
+            ptProxy = ptProxy,
+            whitelist = whitelist,
+            share = share,
+            lanProxy = lanProxy,
+            lanProxySources = lanProxySources,
+        ),
+    )
+
+    private fun setupLibbox() {
+        if (libboxReady) return
+        Libbox.setup(
+            SetupOptions().apply {
+                setBasePath(paths.singBox.absolutePath)
+                setWorkingPath(paths.singBox.absolutePath)
+                setTempPath(paths.tmp.absolutePath)
+                // 0 = command server on a unix socket in basePath, not on a TCP port.
+                setCommandServerListenPort(0)
+                setFixAndroidStack(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                setLogMaxLines(3000)
+                setDebug(BuildConfig.DEBUG)
+                setAppVersion(BuildConfig.VERSION_NAME)
+            },
+        )
+        libboxReady = true
+    }
+
+    private val commandHandler = object : CommandServerHandler {
+        override fun serviceStop() {
+            tor.note("stop requested by sing-box")
+            stopCore("sing-box")
+        }
+        override fun serviceReload() {
+            scope.launch { reloadSingBox("requested by sing-box") }
+        }
+        override fun getSystemProxyStatus() = SystemProxyStatus()
+        override fun setSystemProxyEnabled(enabled: Boolean) {}
+        override fun connectSSHAgent(): Int = throw UnsupportedOperationException()
+        override fun triggerNativeCrash() {}
+        override fun writeDebugMessage(message: String) = Log.d(TAG, message).let {}
+    }
+
+    /**
+     * Logs keep growing while the VPN runs (sing-box logs every connection);
+     * every few minutes each one over 1 MB is cut to its last 256 KB.
+     */
+    private suspend fun logTrimLoop() = withContext(Dispatchers.IO) {
+        while (!phase.finishing) {
+            kotlinx.coroutines.delay(LOG_TRIM_INTERVAL_MS)
+            val trimmed = buildList {
+                if (tor.trimLog()) add(paths.torLog.name)
+                for (f in listOf(paths.singBoxLog, paths.torDaemonLog, paths.lyrebirdState.resolve("lyrebird.log"))) {
+                    if (runCatching { app.plastun.core.LogTail.trim(f) }.getOrDefault(false)) add(f.name)
+                }
+            }
+            if (trimmed.isNotEmpty()) tor.note("logs trimmed to their last 256 KB: ${trimmed.joinToString()}")
+        }
+    }
+
+    @Volatile
+    private var speedText = ""
+
+    /**
+     * Download/upload speed for the notification. Every byte of the VPN goes
+     * through this app's own sockets (tor, lyrebird, direct connections), so
+     * the app's traffic counters are the real speed on the phone's network,
+     * tor's overhead included. Not updated while the screen is off.
+     */
+    private suspend fun speedLoop() {
+        val uid = android.os.Process.myUid()
+        val power = getSystemService(android.os.PowerManager::class.java)
+        var rx = android.net.TrafficStats.getUidRxBytes(uid)
+        var tx = android.net.TrafficStats.getUidTxBytes(uid)
+        var at = android.os.SystemClock.elapsedRealtime()
+        while (!phase.finishing) {
+            kotlinx.coroutines.delay(SPEED_INTERVAL_MS)
+            val nowRx = android.net.TrafficStats.getUidRxBytes(uid)
+            val nowTx = android.net.TrafficStats.getUidTxBytes(uid)
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (nowRx < 0 || nowTx < 0) return // counters not supported
+            val seconds = (now - at).coerceAtLeast(1) / 1000.0
+            speedText = "↓ ${formatSpeed((nowRx - rx) / seconds)} · ↑ ${formatSpeed((nowTx - tx) / seconds)}"
+            rx = nowRx; tx = nowTx; at = now
+            val s = currentStatus()
+            if (s.connected && power.isInteractive) updateNotification(s)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Подключение", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            },
+        )
+    }
+
+    private fun buildNotification(s: CoreStatus): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1,
+            Intent(this, CoreService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_SOURCE, "notification"),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val view = StatusView.of(s)
+        val text = if (s.connected && speedText.isNotEmpty()) "${view.notification} · $speedText" else view.notification
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .addAction(0, if (view.action == StatusView.Action.STOP) view.actionLabel else "Отключить", stop)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    private fun updateNotification(s: CoreStatus) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(s))
+    }
+
+    companion object {
+        const val ACTION_START = "app.plastun.action.START"
+        const val ACTION_STOP = "app.plastun.action.STOP"
+        const val ACTION_UPDATE_RESOURCES = "app.plastun.action.UPDATE_RESOURCES"
+        const val ACTION_APPS_CHANGED = "app.plastun.action.APPS_CHANGED"
+        const val ACTION_BRIDGES_CHANGED = "app.plastun.action.BRIDGES_CHANGED"
+        const val ACTION_SHARE_CHANGED = "app.plastun.action.SHARE_CHANGED"
+        private const val EXTRA_SOURCE = "source"
+        private const val TAG = "CoreService"
+        private const val CHANNEL_ID = "core"
+        private const val NOTIFICATION_ID = 1
+        private const val STALL_MS = 90_000L
+        private const val SPEED_INTERVAL_MS = 2_000L
+        private const val LOG_TRIM_INTERVAL_MS = 5 * 60_000L
+        private const val AUTO_RESTART_MIN_MS = 2 * 60_000L
+
+
+        /** Libbox.setup is process-wide and may run only once per process. */
+        @Volatile
+        private var libboxReady = false
+
+        fun start(context: Context) = ContextCompat.startForegroundService(
+            context, Intent(context, CoreService::class.java).setAction(ACTION_START),
+        )
+
+        /** [source] goes to the log: who asked to stop. */
+        fun stop(context: Context, source: String) {
+            context.startService(
+                Intent(context, CoreService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_SOURCE, source),
+            )
+        }
+    }
+}

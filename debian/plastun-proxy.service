@@ -1,0 +1,15 @@
+[Unit]
+Description=Plastun desktop system proxy
+
+Wants=plastun-resources.timer
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+ExecStart=/usr/lib/plastun/run --proxy
+ExecStopPost=/usr/lib/plastun/desktop-proxy restore
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=15s

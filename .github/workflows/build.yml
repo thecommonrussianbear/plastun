@@ -1,0 +1,490 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release version, e.g. 0.1.0 (creates tag v<version> and a GitHub release); empty = dev build"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      apk: ${{ steps.version.outputs.apk }}
+      deb: ${{ steps.version.outputs.deb }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shared policy and desktop packaging
+        run: |
+          python3 scripts/shared-policy.py --check
+          python3 -m unittest discover -s scripts/tests -p test_stage_desktop.py -v
+      - name: Resolve build versions
+        id: version
+        env:
+          RELEASE_INPUT: ${{ inputs.release }}
+        run: |
+          tag=
+          if [ -n "$RELEASE_INPUT" ]; then
+            [[ "$RELEASE_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
+            version="$RELEASE_INPUT"
+            tag="v$version"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tag="$GITHUB_REF_NAME"
+          else
+            version="0.1.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+
+          deb_version="$version"
+          if [ -z "$tag" ]; then
+            deb_version="0.1.0~dev.${GITHUB_RUN_NUMBER}"
+          fi
+          dpkg --validate-version "$deb_version"
+
+          # Version strings do not include the repository or commit hash.
+          {
+            echo "apk=$version"
+            echo "deb=$deb_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  apk:
+    needs: version
+    runs-on: ubuntu-24.04
+    outputs:
+      signed: ${{ steps.signing.outputs.available }}
+    env:
+      PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
+      PLASTUN_VERSION_CODE: ${{ github.run_number }}
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+
+      - name: Install Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # Native components are rebuilt only when their pinned versions or Android build scripts
+      # change (the Linux/Windows scripts have their own caches). Same key in e2e-apks.
+      - name: Cache native components
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: native/build
+          key: native-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
+
+      - name: Cache Go modules
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ hashFiles('native/versions.env') }}
+
+      - name: Build lyrebird
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: native/build-lyrebird.sh
+
+      - name: Build sing-box (libbox)
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: native/build-libbox.sh
+
+      - name: Fetch bundled resources (bridges, geoip, geosite)
+        run: scripts/fetch-bundled-resources.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing key
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PLASTUN_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PLASTUN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PLASTUN_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            # Tolerate line breaks, spaces and a UTF-8 BOM that copy-paste may add.
+            printf '%s' "$KEYSTORE_BASE64" | sed 's/^\xEF\xBB\xBF//' | tr -d ' \t\r\n' \
+              | base64 -d > "$RUNNER_TEMP/release.jks" \
+              || { echo "::error::PLASTUN_KEYSTORE_BASE64 is not valid base64"; exit 1; }
+            keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null \
+              || { echo "::error::Keystore, PLASTUN_KEYSTORE_PASSWORD or PLASTUN_KEY_ALIAS is wrong"; exit 1; }
+            echo "PLASTUN_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unit tests and lint
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
+
+      # Outside sites can be down for a while: a warning, not a broken build.
+      - name: Check resource sources
+        continue-on-error: true
+        run: scripts/check-sources.sh app/build/test-config/sources.tsv
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Build release APK
+        if: steps.signing.outputs.available == 'true'
+        env:
+          PLASTUN_KEYSTORE_PASSWORD: ${{ secrets.PLASTUN_KEYSTORE_PASSWORD }}
+          PLASTUN_KEY_ALIAS: ${{ secrets.PLASTUN_KEY_ALIAS }}
+          PLASTUN_KEY_PASSWORD: ${{ secrets.PLASTUN_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/plastun-${PLASTUN_VERSION_NAME//+/-}-debug.apk"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/plastun-${PLASTUN_VERSION_NAME//+/-}.apk"
+          fi
+          (cd dist && sha256sum *.apk > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastun-apk
+          path: dist/
+
+  deb:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: debian:13
+    steps:
+      - name: Install Debian 13 build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv libpython3.13 tor xz-utils binutils squashfs-tools patchelf libglib2.0-bin gsettings-desktop-schemas
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+      - name: Restore Linux native components
+        id: linux-native
+        uses: actions/cache/restore@v4
+        with:
+          path: native/build/linux
+          key: linux-amd64-${{ hashFiles('native/versions.env', 'native/build-linux.sh', 'native/patches/**') }}
+      - name: Build Linux binaries
+        if: steps.linux-native.outputs.cache-hit != 'true'
+        run: bash native/build-linux.sh
+      - name: Save Linux native components
+        if: steps.linux-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: native/build/linux
+          key: linux-amd64-${{ hashFiles('native/versions.env', 'native/build-linux.sh', 'native/patches/**') }}
+      - name: Fetch embedded Tor and resources
+        run: |
+          bash scripts/fetch-debian-tor.sh
+          bash scripts/fetch-bundled-resources.sh --debian
+      - name: Check runtime configuration
+        run: |
+          python3 -m py_compile debian/run debian/desktop-proxy debian/plastun debian/resources.py debian/vless.py
+          PYTHONPATH=debian python3 -m unittest discover -s debian/tests -v
+          python3 debian/run --check-build
+          python3 appimage/smoke_test.py
+      # The desktop resource list differs from Android's (e.g. Tor GeoIP for IPv6).
+      - name: Check desktop resource sources
+        continue-on-error: true
+        run: |
+          PYTHONPATH=debian python3 -c 'import resources
+          for r in resources.RESOURCES:
+              for group in r.mirrors:
+                  for url in group: print(f"{r.name}\t{url}")' > build/desktop-sources.tsv
+          bash scripts/check-sources.sh build/desktop-sources.tsv
+      - name: Build package
+        env:
+          DEB_VERSION: ${{ needs.version.outputs.deb }}
+        run: |
+          bash scripts/build-deb.sh "$DEB_VERSION"
+          dpkg-deb --info dist/*.deb
+      - name: Install and check Debian package
+        run: |
+          apt-get install -y --no-install-recommends ./dist/*.deb
+          /usr/lib/plastun/tor --version
+          /usr/lib/plastun/sing-box version
+          python3 -m py_compile /usr/lib/plastun/run /usr/lib/plastun/resources.py /usr/bin/plastun
+          systemd-analyze verify /usr/lib/systemd/system/plastun.service
+          systemd-analyze verify /usr/lib/systemd/system/plastun-resources@scheduled.service
+          dpkg --remove plastun
+      - name: Build and check AppImage
+        env:
+          APPIMAGE_VERSION: ${{ needs.version.outputs.apk }}
+        run: |
+          python3 -m venv build/appimage-venv
+          build/appimage-venv/bin/python -m pip install pyinstaller==6.16.0
+          build/appimage-venv/bin/python appimage/build.py "$APPIMAGE_VERSION"
+          rm -rf dist/plastun-system-data dist/plastun-data
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastun-appimage-x86_64
+          path: dist/*.AppImage
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastun-debian-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+      - name: Cache Windows native components
+        id: native
+        uses: actions/cache@v4
+        with:
+          path: native/build/windows
+          key: windows-amd64-${{ hashFiles('native/versions.env', 'native/build-windows.sh', 'native/patches/**') }}
+      - name: Build sing-box and lyrebird
+        if: steps.native.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash native/build-windows.sh
+      - name: Save Windows native components
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: native/build/windows
+          key: windows-amd64-${{ hashFiles('native/versions.env', 'native/build-windows.sh', 'native/patches/**') }}
+      - name: Download starter resources
+        shell: bash
+        env:
+          PYTHON: python
+        run: bash scripts/fetch-bundled-resources.sh --debian
+      - name: Install packaging dependencies
+        run: python -m pip install pyinstaller==6.16.0 windows-curses==2.4.1 Pillow==11.3.0
+      - name: Build portable executable
+        run: python windows/build.py
+      - name: Check Windows proxy and process ownership
+        run: python windows/smoke_test.py
+      - name: Check packaged configs
+        run: |
+          & .\dist\windows\Plastun.exe --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\windows\Plastun.exe --smoke
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content .\dist\windows\plastun-data\journal.log -ErrorAction SilentlyContinue
+            exit $LASTEXITCODE
+          }
+          Remove-Item -Recurse -Force .\dist\windows\plastun-data
+          Get-FileHash dist\windows\Plastun.exe -Algorithm SHA256 | Format-List | Out-File dist\windows\SHA256SUMS.txt -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastun-windows-x64
+          path: |
+            dist/windows/Plastun.exe
+            dist/windows/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: [version, apk, deb, windows, e2e]
+    if: needs.version.outputs.tag != '' && needs.apk.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-apk
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-debian-amd64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-appimage-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-windows-x64
+          path: dist
+
+      - name: Publish APK, Debian, AppImage and Windows executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
+          DEB_VERSION: ${{ needs.version.outputs.deb }}
+        run: |
+          apk="plastun-${PLASTUN_VERSION_NAME//+/-}.apk"
+          deb="plastun_${DEB_VERSION}_amd64.deb"
+          appimage="plastun-${PLASTUN_VERSION_NAME}-x86_64.AppImage"
+          windows="plastun-${PLASTUN_VERSION_NAME//+/-}-windows-x64.exe"
+          mv dist/Plastun.exe "dist/$windows"
+          (cd dist && sha256sum "$apk" "$deb" "$appimage" "$windows" > SHA256SUMS.release)
+          # Fixed notes: generated ones list commit authors and repository links.
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "::error::Release $RELEASE_TAG already exists. Use a new version."
+            exit 1
+          fi
+          # From a manual run the tag does not exist yet: --target creates it at this commit.
+          gh release create "$RELEASE_TAG" "dist/$apk" "dist/$deb" "dist/$appimage" "dist/$windows" dist/SHA256SUMS.release \
+            --target "$GITHUB_SHA" --title "Plastun $PLASTUN_VERSION_NAME" --notes "Plastun $PLASTUN_VERSION_NAME"
+
+  # Emulator test APKs, in parallel with the release build (its R8 step takes
+  # minutes), so the e2e job starts as soon as these are ready.
+  e2e-apks:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache native components
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: native/build
+          key: native-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
+
+      # Only when the native cache is cold (a version or build script changed).
+      - uses: actions/setup-go@v5
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: "1.25.x"
+          cache: false
+
+      - name: Build native components
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          native/build-lyrebird.sh
+          native/build-libbox.sh
+
+      - name: Fetch bundled resources
+        run: scripts/fetch-bundled-resources.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build emulator test APKs (x86_64)
+        run: |
+          ./gradlew --no-daemon :app:assembleDebug :probe:assembleDebug -Pplastun.abis=x86_64
+          mkdir -p e2e-apks
+          cp app/build/outputs/apk/debug/app-debug.apk e2e-apks/plastun-x86_64-debug.apk
+          cp probe/build/outputs/apk/debug/probe-debug.apk e2e-apks/probe.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-apks
+          path: e2e-apks/
+          retention-days: 7
+
+  e2e:
+    needs: e2e-apks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-apks
+          path: e2e-apks
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Resolve Android SDK path
+        id: sdk-path
+        run: echo "image=${ANDROID_HOME:?}/system-images/android-34/google_apis/x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Android system image
+        id: emulator-image
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-34-google_apis-x86_64-v1
+
+      - name: Prepare emulator SDK with retries
+        timeout-minutes: 15
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_prepare_emulator.py -v
+          python3 scripts/prepare-emulator.py
+
+      - name: Save verified Android system image
+        if: steps.emulator-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-34-google_apis-x86_64-v1
+
+      - name: Emulator test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: scripts/e2e.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-logs
+          path: e2e-out/
+

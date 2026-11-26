@@ -1,0 +1,19 @@
+[Unit]
+Description=Plastun resource update (%i)
+
+[Service]
+Type=oneshot
+RuntimeDirectory=plastun-updates
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Environment=PLASTUN_PUBLIC_STATUS=/run/plastun-updates
+LoadCredential=sources.json:/etc/plastun/sources.json
+DynamicUser=yes
+User=plastun
+StateDirectory=plastun
+StateDirectoryMode=0700
+ExecStart=/usr/lib/plastun/resources.py vpn %i
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077

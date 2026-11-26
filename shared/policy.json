@@ -1,0 +1,176 @@
+{
+  "routing": {
+    "ru_suffixes": [
+      "ru",
+      "su",
+      "xn--p1ai",
+      "xn--80adxhks",
+      "xn--p1acf",
+      "xn--d1acj3b",
+      "moscow",
+      "tatar"
+    ],
+    "ru_dns": "77.88.8.8",
+    "fakeip_ranges": [
+      "198.18.0.0/15",
+      "fc00::/18"
+    ]
+  },
+  "defaults": {
+    "obfuscated_only": false,
+    "custom_only": false,
+    "anti_dpi": true,
+    "whitelist": false
+  },
+  "mirrors": {
+    "igareck": [
+      "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/",
+      "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/",
+      "https://raw.githack.com/igareck/vpn-configs-for-russia/main/",
+      "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/",
+      "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/"
+    ],
+    "runet": [
+      "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/",
+      "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/"
+    ],
+    "tor": [
+      "https://tpo.pages.torproject.net/network-health/metrics/geoip-data/",
+      "https://gitlab.torproject.org/tpo/core/tor/-/raw/main/src/config/"
+    ]
+  },
+  "resources": [
+    {
+      "name": "bridges.txt",
+      "kind": "BRIDGES",
+      "hours": 6,
+      "min_bytes": 200,
+      "mirror_group": "igareck",
+      "parts": [
+        {
+          "path": "TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
+          "bootstrap_min_bytes": 500
+        },
+        {
+          "path": "TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
+          "bootstrap_min_bytes": 200
+        },
+        {
+          "path": "TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
+          "bootstrap_min_bytes": 500
+        }
+      ],
+      "android": "bridges.txt",
+      "desktop": true,
+      "android_timeout_seconds": 60,
+      "id": "BRIDGES"
+    },
+    {
+      "name": "whitelist-vless.txt",
+      "kind": "VLESS",
+      "hours": 6,
+      "min_bytes": 200,
+      "mirror_group": "igareck",
+      "parts": [
+        {
+          "path": "WHITE-CIDR-RU-checked.txt",
+          "bootstrap_min_bytes": 100
+        },
+        {
+          "path": "Vless-Reality-White-Lists-Rus-Mobile.txt",
+          "bootstrap_min_bytes": 1000
+        }
+      ],
+      "android": "whitelist-vless.txt",
+      "desktop": true,
+      "android_timeout_seconds": 60,
+      "id": "WHITELIST_VLESS",
+      "desktop_optional": true
+    },
+    {
+      "name": "geoip-ru.srs",
+      "kind": "RULE_SET",
+      "hours": 24,
+      "min_bytes": 20000,
+      "mirror_group": "runet",
+      "parts": [
+        {
+          "path": "rule-set-geoip/geoip-ru.srs",
+          "bootstrap_min_bytes": 20000
+        }
+      ],
+      "android": "geoip-ru.srs",
+      "desktop": true,
+      "android_timeout_seconds": 60,
+      "id": "GEOIP_RU"
+    },
+    {
+      "name": "geosite-category-ru.srs",
+      "kind": "RULE_SET",
+      "hours": 24,
+      "min_bytes": 2000,
+      "mirror_group": "runet",
+      "parts": [
+        {
+          "path": "rule-set-geosite/geosite-category-ru.srs",
+          "bootstrap_min_bytes": 2000
+        }
+      ],
+      "android": "geosite-category-ru.srs",
+      "desktop": true,
+      "android_timeout_seconds": 60,
+      "id": "GEOSITE_RU"
+    },
+    {
+      "name": "geosite-ru-available-only-inside.srs",
+      "kind": "RULE_SET",
+      "hours": 24,
+      "min_bytes": 200,
+      "mirror_group": "runet",
+      "parts": [
+        {
+          "path": "rule-set-geosite/geosite-ru-available-only-inside.srs",
+          "bootstrap_min_bytes": 200
+        }
+      ],
+      "android": "geosite-ru-available-only-inside.srs",
+      "desktop": true,
+      "android_timeout_seconds": 60,
+      "id": "GEOSITE_RU_INSIDE"
+    },
+    {
+      "name": "tor/geoip",
+      "kind": "TOR_GEOIP",
+      "hours": 168,
+      "min_bytes": 1000000,
+      "mirror_group": "tor",
+      "parts": [
+        {
+          "path": "geoip",
+          "bootstrap_min_bytes": 1000000
+        }
+      ],
+      "android": "tor-geoip",
+      "desktop": true,
+      "android_timeout_seconds": 300,
+      "id": "TOR_GEOIP"
+    },
+    {
+      "name": "tor/geoip6",
+      "kind": "TOR_GEOIP",
+      "hours": 168,
+      "min_bytes": 1000000,
+      "mirror_group": "tor",
+      "parts": [
+        {
+          "path": "geoip6",
+          "bootstrap_min_bytes": 1000000
+        }
+      ],
+      "android": false,
+      "desktop": true,
+      "android_timeout_seconds": 300,
+      "id": "TOR_GEOIP6"
+    }
+  ]
+}

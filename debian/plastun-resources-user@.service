@@ -1,0 +1,7 @@
+[Unit]
+Description=Plastun resource update (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/plastun/resources.py proxy %i
+UMask=0077

@@ -1,0 +1,348 @@
+#!/usr/bin/python3
+"""Update the same bridge lists and routing data used by Android."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime
+import os
+from contextlib import contextmanager
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+import ipaddress
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from shared_policy import DEFAULTS, RESOURCES as RESOURCE_ROWS
+from vless import outbound
+
+LIB = Path("/usr/lib/plastun")
+CURL = "/usr/bin/curl"
+PACKAGED = Path("/usr/share/plastun")
+TRANSPORTS = ("obfs4", "webtunnel", "snowflake", "meek_lite")
+MAX_BYTES = 32 * 1024 * 1024
+RETRY = 30 * 60
+
+@dataclass(frozen=True)
+class Resource:
+    name: str
+    interval: int
+    min_bytes: int
+    mirrors: tuple[tuple[str, ...], ...]
+
+
+RESOURCES = tuple(Resource(*row) for row in RESOURCE_ROWS)
+NAMES = {resource.name for resource in RESOURCES}
+
+
+def proxy_config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "plastun"
+
+
+def proxy_state_dir():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "plastun"
+
+
+def settings(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        value = {}
+    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist"}:
+        raise ValueError("Неизвестное поле настроек")
+    for key, default in DEFAULTS.items():
+        if not isinstance(value.get(key, default), bool):
+            raise ValueError(f"{key} должен быть true или false")
+        value.setdefault(key, default)
+    value.pop("lan_proxy", None)
+    applications = value.get("applications", {})
+    if not isinstance(applications, dict) or any(
+        not isinstance(path, str) or not Path(path).is_absolute() or mode not in ("tor", "direct")
+        for path, mode in applications.items()
+    ):
+        raise ValueError("applications: укажите абсолютные пути и режим tor или direct")
+    mirrors = value.get("mirrors", {})
+    if not isinstance(mirrors, dict) or set(mirrors) - NAMES:
+        raise ValueError("Неизвестный ресурс в mirrors")
+    for name, urls in mirrors.items():
+        if not isinstance(urls, list) or not urls:
+            raise ValueError(f"{name}: укажите непустой список URL")
+        for url in urls:
+            if not isinstance(url, str) or any(ch.isspace() for ch in url):
+                raise ValueError(f"{name}: некорректный URL")
+            try:
+                parsed = urlsplit(url)
+                port = parsed.port
+            except ValueError:
+                raise ValueError(f"{name}: некорректный адрес или порт") from None
+            if port is not None and not 1 <= port <= 65535:
+                raise ValueError(f"{name}: порт должен быть от 1 до 65535")
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+                raise ValueError(f"{name}: нужен HTTP(S) URL без учётных данных")
+    return value
+
+
+def bridge_lines(text, obfuscated_only=False):
+    bridges = {}
+    for raw in text.splitlines():
+        line = raw.strip().removeprefix("Bridge ").strip()
+        parts = line.split()
+        if not parts or line.startswith("#") or "\\" in line:
+            continue
+        transport = parts[0] if parts[0] in TRANSPORTS else None
+        if obfuscated_only and transport is None:
+            continue
+        parts = parts[1:] if transport else parts
+        if not parts:
+            continue
+        host, sep, port = parts[0].rpartition(":")
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            if not sep or not 1 <= int(port) <= 65535:
+                continue
+        except ValueError:
+            continue
+        if not transport and (len(parts) > 2 or len(parts) == 2 and not re.fullmatch(r"[a-fA-F0-9]{40}", parts[1])):
+            continue
+        bridges[line] = None
+    return list(bridges)
+
+
+def save(path, content):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        dest = Path(temporary.name)
+        try:
+            temporary.write(content)
+            temporary.close()
+            dest.replace(path)
+        finally:
+            dest.unlink(missing_ok=True)
+
+
+def cache_file(directory, name):
+    cached = directory / name
+    bundled = PACKAGED / name
+    if not cached.is_file():
+        return bundled
+    if name.startswith("tor/") or not bundled.is_file():
+        return cached
+    try:
+        timestamp = datetime.fromisoformat((PACKAGED / "fetched-at").read_text().strip()).timestamp()
+        return bundled if cached.stat().st_mtime < timestamp else cached
+    except (OSError, ValueError):
+        return cached
+
+
+def read_state(directory, *, strict=False):
+    """Read update history; writers must not replace damaged JSON with defaults."""
+    try:
+        state = json.loads((directory / "updates.json").read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("updates.json должен содержать объект")
+        result = {}
+        for key, entry in state.items():
+            if key not in NAMES:
+                # Unknown records belong to newer versions and are preserved on update.
+                result[key] = entry
+                continue
+            valid = isinstance(entry, dict) and all(
+                type(entry.get(field, 0)) is int and 0 <= entry.get(field, 0) <= 4_102_444_800
+                for field in ("attempt", "updated")
+            ) and entry.get("result", "ok") in ("ok", "failed") and isinstance(
+                entry.get("mirrors", []), list
+            ) and all(type(host) is str for host in entry.get("mirrors", []))
+            if valid:
+                result[key] = entry
+            elif strict:
+                raise ValueError(f"updates.json: повреждена запись {key}")
+        return result
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+
+
+def validate(resource, path):
+    if not resource.min_bytes <= path.stat().st_size <= MAX_BYTES:
+        raise ValueError("некорректный размер")
+    if resource.name == "bridges.txt":
+        lines = bridge_lines(path.read_text(encoding="utf-8"))
+        if len(lines) < 5:
+            raise ValueError("меньше пяти корректных мостов")
+        return ("\n".join(lines) + "\n").encode()
+    if resource.name == "whitelist-vless.txt":
+        links = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if outbound(line, "check")]
+        if not links:
+            raise ValueError("нет поддерживаемых VLESS-серверов")
+        return ("\n".join(links) + "\n").encode()
+    if resource.name.endswith(".srs"):
+        # os.devnull: "/dev/null" does not exist on Windows, so every rule-set update failed there.
+        subprocess.run([LIB / ("sing-box.exe" if os.name == "nt" else "sing-box"), "rule-set", "decompile", path, "-o", os.devnull],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True)
+    else:
+        with path.open(encoding="ascii", errors="replace") as handle:
+            samples = [line.strip() for _, line in zip(range(120), handle) if not line.startswith("#")]
+        pattern = r"[\d]+,[\d]+,[A-Z?]{2}" if resource.name == "tor/geoip" else r"[0-9A-Fa-f:]+,[0-9A-Fa-f:]+,[A-Z?]{2}"
+        if sum(bool(re.fullmatch(pattern, line)) for line in samples) < 3:
+            raise ValueError("некорректная база Tor GeoIP")
+    return path.read_bytes()
+
+
+def download(resource, mirrors, socks, dest):
+    # Tor GeoIP is ~10 MB: through Tor bridges it needs minutes, as on Android.
+    timeout = 300 if resource.name.startswith("tor/") else 20
+    if isinstance(socks, str):
+        proxies = ("", socks) if socks else ("",)
+    else:
+        proxies = ("", f"socks5h://localhost{socks}") if socks.is_socket() else ("",)
+    for proxy in proxies:
+        for url in mirrors:
+            try:
+                subprocess.run(
+                    [CURL, "--disable", "--globoff", "--fail", "--silent", "--location",
+                     "--proto", "=http,https", "--proto-redir", "=http,https",
+                     "--connect-timeout", "6", "--max-time", str(timeout), "--max-filesize", str(MAX_BYTES),
+                     "--proxy", proxy, "--noproxy", "" if proxy else "*", "--output", dest, "--url", url],
+                    timeout=timeout + 2, check=True,
+                )
+                return validate(resource, dest), urlsplit(url).hostname
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+    return None, None
+
+
+def refresh(resource, sources, socks, directory):
+    groups = (sources[resource.name],) if resource.name in sources else resource.mirrors
+    payloads, hosts = [], []
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        dest = Path(temp) / "download"
+        for mirrors in groups:
+            data, host = download(resource, mirrors, socks, dest)
+            if data is not None:
+                payloads.append(data)
+                hosts.append(host)
+    if not payloads:
+        return []
+    content = payloads[0]
+    if resource.name == "bridges.txt":
+        content = ("\n".join(bridge_lines(b"".join(payloads).decode())) + "\n").encode()
+    if resource.name == "whitelist-vless.txt":
+        content = b"\n".join(dict.fromkeys(b"".join(payloads).splitlines())) + b"\n"
+    save(directory / resource.name, content)
+    return list(dict.fromkeys(hosts))
+
+
+def publish_status(state):
+    directory = os.environ.get("PLASTUN_PUBLIC_STATUS")
+    if not directory:
+        return
+    summary = {
+        name: {key: record[key] for key in ("attempt", "updated", "result") if key in record}
+        for name, record in state.items() if name in NAMES
+    }
+    path = Path(directory) / "updates.json"
+    # This summary contains timestamps and results only, with no mirror URLs.
+    save(path, json.dumps(summary, indent=2).encode())
+    path.chmod(0o644)
+
+
+@contextmanager
+def update_lock(path):
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            if path.stat().st_size == 0:
+                lock.write(b"0")
+                lock.flush()
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def update(directory, settings_path, socks, force):
+    sources = settings(settings_path).get("mirrors", {})
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with update_lock(directory / "updates.lock"):
+        state = read_state(directory, strict=True)
+        now = int(time.time())
+        due = []
+        for resource in RESOURCES:
+            previous = state.get(resource.name, {})
+            delay = RETRY if previous.get("result") == "failed" else resource.interval
+            attempt = previous.get("attempt", 0)
+            missing = not cache_file(directory, resource.name).is_file()
+            if force or attempt > now or now - attempt >= delay or missing and previous.get("result") != "failed":
+                due.append(resource)
+        if not due:
+            publish_status(state)
+            return False
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = {pool.submit(refresh, item, sources, socks, directory): item for item in due}
+            for job in as_completed(jobs):
+                item = jobs[job]
+                try:
+                    hosts = job.result()
+                except OSError:
+                    hosts = []
+                entry = state.setdefault(item.name, {})
+                entry.update(attempt=int(time.time()), result="ok" if hosts else "failed")
+                if hosts:
+                    entry.update(updated=int(time.time()), mirrors=hosts)
+                print(f"{item.name}: " + (", ".join(hosts) if hosts else "загрузка не удалась"), flush=True)
+                save(directory / "updates.json", json.dumps(state, indent=2).encode())
+                publish_status(state)
+        return any(state[item.name]["result"] == "failed" for item in due)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("scope", choices=("proxy", "vpn"))
+    parser.add_argument("action", choices=("scheduled", "force", "validate", "normalize"))
+    parser.add_argument("file", nargs="?", type=Path)
+    args = parser.parse_args()
+    if args.action in ("validate", "normalize"):
+        if args.file is None:
+            parser.error("укажите файл настроек")
+        value = settings(args.file)
+        if args.action == "normalize":
+            value.setdefault("mirrors", {})
+            save(args.file, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode())
+        return
+    if args.scope == "proxy":
+        base = proxy_state_dir()
+        config = proxy_config_dir() / "sources.json"
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "plastun-proxy"
+    else:
+        base = Path(os.environ["STATE_DIRECTORY"])
+        config = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
+        runtime = Path("/run/plastun")
+    failed = update(base / "resources", config, runtime / "tor.sock", args.action == "force")
+    if failed and args.action == "force":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+

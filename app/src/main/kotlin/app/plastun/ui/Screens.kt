@@ -1,0 +1,974 @@
+package app.plastun.ui
+
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.VpnService
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import app.plastun.BuildConfig
+import app.plastun.ComponentInfo
+import app.plastun.ComponentStatus
+import app.plastun.core.Battery
+import app.plastun.core.CustomBridges
+import app.plastun.core.LogTail
+import app.plastun.core.Paths
+import app.plastun.core.Tethering
+import app.plastun.core.ResourceUpdater
+import app.plastun.core.SourceSettings
+import app.plastun.vpn.CoreService
+import app.plastun.vpn.CorePhase
+import app.plastun.vpn.CoreStatus
+import app.plastun.vpn.Reconnector
+import app.plastun.vpn.StatusView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class Tab(val label: String) { HOME("СЕТЬ"), RESOURCES("РЕСУРС"), APPS("ПРИЛ"), LOG("ЖУРНАЛ"), SETTINGS("НАСТР") }
+
+@Composable
+fun PlastunApp() {
+    val status = rememberCoreStatus()
+    var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Px.Bg)
+            .safeDrawingPadding(),
+    ) {
+        Header(status)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (tab) {
+                Tab.HOME -> HomeScreen(status)
+                Tab.RESOURCES -> ResourcesScreen(status)
+                Tab.APPS -> AppsScreen()
+                Tab.LOG -> LogScreen()
+                Tab.SETTINGS -> SettingsScreen()
+            }
+        }
+        TabBar(tab) { tab = it }
+    }
+}
+
+@Composable
+private fun Header(status: CoreStatus) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("PLASTUN", style = MaterialTheme.typography.headlineMedium)
+        BlinkingCursor()
+        Spacer(Modifier.weight(1f))
+        Lamp(lampColor(status), 14.dp)
+    }
+}
+
+@Composable
+private fun TabBar(current: Tab, onSelect: (Tab) -> Unit) {
+    Row(Modifier.fillMaxWidth().border(2.dp, Px.Border)) {
+        for (t in Tab.entries) {
+            val selected = t == current
+            Box(
+                Modifier
+                    .weight(1f)
+                    .background(if (selected) Px.Green else Px.Bg)
+                    .clickable { onSelect(t) }
+                    .padding(vertical = 16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    t.label,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        color = if (selected) Px.Bg else Px.Text,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+private fun lampColor(s: CoreStatus) = when (StatusView.of(s).lamp) {
+    StatusView.Lamp.OK -> Px.Green
+    StatusView.Lamp.ERROR -> Px.Red
+    StatusView.Lamp.OFF -> Px.Border
+    StatusView.Lamp.BUSY -> Px.Amber
+}
+
+@Composable
+private fun ScreenColumn(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        content = content,
+    )
+}
+
+// ---------------------------------------------------------------- home
+
+@Composable
+private fun HomeScreen(status: CoreStatus) {
+    val context = LocalContext.current
+    val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK) CoreService.start(context)
+    }
+    fun connect() {
+        // First connect: also ask once to run without battery restrictions (Settings → Background activity for subsequent requests).
+        val options = app.plastun.core.Options(Paths(context))
+        val batteryAsked = runCatching { options.batteryAsked }.getOrDefault(false)
+        if (!batteryAsked && !Battery.isUnrestricted(context)) {
+            saveOption(context) { options.batteryAsked = true }
+            runCatching { context.startActivity(Battery.requestIntent(context)) }
+        }
+        val request = VpnService.prepare(context)
+        if (request != null) vpnPermission.launch(request) else CoreService.start(context)
+    }
+
+    ScreenColumn {
+        val view = StatusView.of(status)
+        val reconnecting by Reconnector.busy.collectAsState()
+        PixelPanel("СТАТУС", accent = if (status.phase == CorePhase.FAILED) Px.Red else Px.GreenDim) {
+            Text(view.title, style = MaterialTheme.typography.titleMedium)
+            when {
+                status.phase.active -> {
+                    Text("TOR", style = MaterialTheme.typography.titleSmall)
+                    PixelProgress(status.torBootstrap)
+                    Text("> ${status.torSummary.ifEmpty { "..." }}", style = MaterialTheme.typography.bodySmall)
+                    if (status.phase == CorePhase.CONNECTING) {
+                        Text("> российские сайты уже работают, зарубежные ждут Tor", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (status.detail.isNotEmpty() && !status.connected) {
+                        Text("> ${status.detail}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                status.phase == CorePhase.FAILED -> Text(
+                    "! ${status.error.orEmpty()}",
+                    style = MaterialTheme.typography.bodyMedium.copy(color = Px.Red),
+                )
+                status.phase == CorePhase.STOPPING -> Text("> останавливаю tor и sing-box", style = MaterialTheme.typography.bodySmall)
+                else -> Text("> туннель выключен", style = MaterialTheme.typography.bodySmall)
+            }
+            if (status.phase.active && !remember(status.phase) { Battery.isUnrestricted(context) }) {
+                Text(
+                    "! Android может усыпить VPN: НАСТР → РАБОТА В ФОНЕ → «Разрешить»",
+                    style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
+                )
+            }
+            if (reconnecting) {
+                Text("> переподключаюсь, чтобы применить настройки", style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber))
+            } else if (status.reconnectNeeded) {
+                // Only if the automatic reconnect could not run (e.g. the app went to the background).
+                Text(
+                    "! анти-DPI или белые списки изменены — переподключитесь, чтобы применить",
+                    style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
+                )
+            }
+        }
+
+        when (view.action) {
+            StatusView.Action.CONNECT ->
+                PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
+            StatusView.Action.NONE ->
+                PixelButton(view.actionLabel, {}, Modifier.fillMaxWidth(), enabled = false)
+            StatusView.Action.STOP -> PixelButton(
+                view.actionLabel,
+                { CoreService.stop(context, "app button") },
+                Modifier.fillMaxWidth(),
+                kind = PixelButtonKind.DANGER,
+            )
+        }
+
+        PixelPanel("МАРШРУТЫ") {
+            RouteLine("RU-домены, RU-IP, локальная сеть", "НАПРЯМУЮ")
+            RouteLine("всё остальное (TCP)", "TOR")
+            RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
+            RouteLine("прочий UDP", "НАПРЯМУЮ")
+            Text("выходы TOR в RU/BY исключены", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun RouteLine(what: String, how: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("> $what", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Text(how, style = MaterialTheme.typography.titleSmall)
+    }
+}
+
+// ---------------------------------------------------------------- resources
+
+private val RESOURCE_LABELS = listOf(
+    "bridges.txt" to "Мосты Tor",
+    "geoip-ru.srs" to "IP-адреса РФ",
+    "geosite-category-ru.srs" to "Российские сайты",
+    "geosite-ru-available-only-inside.srs" to "Сайты только для РФ",
+    "tor-geoip" to "GeoIP для Tor",
+    "whitelist-vless.txt" to "VLESS для белых списков",
+)
+
+@Composable
+private fun ResourcesScreen(status: CoreStatus) {
+    val context = LocalContext.current
+    val paths = remember { Paths(context) }
+    var state by remember { mutableStateOf(JSONObject()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            state = withContext(Dispatchers.IO) {
+                runCatching { JSONObject(File(paths.resources, "state.json").readText()) }.getOrDefault(JSONObject())
+            }
+            delay(2_000)
+        }
+    }
+    val time = remember { SimpleDateFormat("dd.MM HH:mm", Locale.ROOT) }
+    val running = status.phase.vpnUp
+    ScreenColumn {
+        PixelPanel("РЕСУРСЫ") {
+            for ((name, label) in RESOURCE_LABELS) {
+                val entry = state.optJSONObject(name)
+                val ok = entry?.has("okAt") == true
+                val failed = entry?.has("error") == true
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Lamp(
+                        when {
+                            ok && !failed -> Px.Green
+                            failed -> Px.Amber
+                            else -> Px.Border
+                        },
+                        10.dp,
+                    )
+                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                }
+                val detail = when {
+                    entry == null -> null
+                    !ok -> "${entry.optString("summary")} · не обновлялись: ${entry.optString("error")}"
+                    else -> "${entry.optString("summary")} · ${time.format(Date(entry.optLong("okAt")))} · ${entry.optString("source")}" +
+                        if (failed) " · последняя попытка не удалась" else ""
+                }
+                if (detail != null) Text("  $detail", style = MaterialTheme.typography.bodySmall)
+            }
+            if (RESOURCE_LABELS.any { state.optJSONObject(it.first) == null }) {
+                Text("> без записи об обновлении — встроены в приложение", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        PixelButton(
+            "Обновить сейчас",
+            {
+                context.sendBroadcast(Intent(CoreService.ACTION_UPDATE_RESOURCES).setPackage(context.packageName))
+                Toast.makeText(context, "Проверяю обновления…", Toast.LENGTH_SHORT).show()
+            },
+            Modifier.fillMaxWidth(),
+            enabled = running,
+        )
+        Text(
+            if (running) "> мосты: раз в 6 ч · геобазы: раз в сутки · GeoIP: раз в неделю"
+            else "> обновление работает, пока VPN включён",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text("> источники меняются в НАСТР", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+// ---------------------------------------------------------------- log
+
+private enum class LogKind(val label: String) { TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD") }
+
+@Composable
+private fun LogScreen() {
+    val context = LocalContext.current
+    val paths = remember { Paths(context) }
+    var kind by rememberSaveable { mutableStateOf(LogKind.TOR) }
+    var text by remember { mutableStateOf("") }
+    LaunchedEffect(kind) {
+        while (true) {
+            val file = when (kind) {
+                LogKind.TOR -> paths.torLog
+                LogKind.DAEMON -> paths.torDaemonLog
+                LogKind.SINGBOX -> paths.singBoxLog
+                LogKind.PT -> File(paths.lyrebirdState, "lyrebird.log")
+            }
+            text = withContext(Dispatchers.IO) {
+                runCatching { LogTail.lines(file, 150).joinToString("\n") }.getOrDefault("")
+            }
+            delay(2_000)
+        }
+    }
+    val scroll = rememberScrollState()
+    var followEnd by remember { mutableStateOf(true) }
+    // Follow new output only while the reader is already at the end.
+    LaunchedEffect(text) { if (followEnd) scroll.scrollTo(scroll.maxValue) }
+    LaunchedEffect(scroll.isScrollInProgress) {
+        if (!scroll.isScrollInProgress) followEnd = scroll.value >= scroll.maxValue - 32
+    }
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (k in LogKind.entries) {
+                val selected = k == kind
+                Box(
+                    Modifier
+                        .border(2.dp, if (selected) Px.Green else Px.Border)
+                        .background(if (selected) Px.Green else Px.Bg)
+                        .clickable { kind = k }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                ) {
+                    Text(k.label, style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
+                }
+            }
+        }
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .border(2.dp, Px.Border)
+                .background(Color0)
+                .verticalScroll(scroll)
+                .padding(8.dp),
+        ) {
+            Text(
+                text.ifEmpty { "> пусто" },
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Text),
+            )
+        }
+        PixelButton("Копировать журнал", { copyLogs(context, paths) }, Modifier.fillMaxWidth())
+    }
+}
+
+private val Color0 = androidx.compose.ui.graphics.Color(0xFF000000)
+
+private fun copyLogs(context: Context, paths: Paths) {
+    fun tail(file: File, n: Int, filter: (String) -> Boolean = { true }) =
+        runCatching { LogTail.lines(file, 5_000).filter(filter).takeLast(n).joinToString("\n") }.getOrDefault("нет")
+    val text = buildString {
+        appendLine("Plastun ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
+        appendLine("--- tor"); appendLine(tail(paths.torLog, 400))
+        appendLine("--- tor daemon"); appendLine(tail(paths.torDaemonLog, 300))
+        appendLine("--- lyrebird"); appendLine(tail(File(paths.lyrebirdState, "lyrebird.log"), 100))
+        appendLine("--- sing-box errors"); appendLine(tail(paths.singBoxLog, 60) { "ERROR" in it || "WARN" in it })
+        appendLine("--- sing-box"); appendLine(tail(paths.singBoxLog, 120))
+    }
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun log", text))
+    Toast.makeText(context, "Журнал скопирован", Toast.LENGTH_SHORT).show()
+}
+
+// ---------------------------------------------------------------- settings
+
+@Composable
+private fun SettingsScreen() {
+    val context = LocalContext.current
+    val paths = remember { Paths(context) }
+    val settings = remember { SourceSettings(paths) }
+    ScreenColumn {
+        AntiDpiPanel(paths)
+        WhitelistPanel(paths)
+        CustomBridgesPanel(paths)
+        SettingsSection("РАЗДАЧА И ДОСТУП") {
+            SharePanel(paths)
+            LanProxyPanel(paths)
+        }
+        SettingsSection("ИСТОЧНИКИ РЕСУРСОВ") {
+            Text(
+                "Одна строка — один адрес, зеркал можно указать сколько угодно. Сначала напрямую, " +
+                    "если не вышло — через Tor.\nМосты и VLESS-серверы собираются со ВСЕХ адресов " +
+                    "и объединяются без повторов (порядок строк = приоритет).\nОстальные файлы " +
+                    "берутся целиком с первого ответившего адреса.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            for (resource in ResourceUpdater.RESOURCES) {
+                SourceEditor(settings, resource.name, RESOURCE_LABELS.first { it.first == resource.name }.second)
+            }
+        }
+        SettingsSection("СИСТЕМА И СВЕДЕНИЯ") {
+            BatteryPanel()
+            NotificationPanel()
+            AboutPanel()
+        }
+    }
+}
+
+/** A failed write must not update the switch or trigger a reconnect. */
+private fun saveOption(context: Context, change: () -> Unit): Boolean {
+    return try {
+        change()
+        true
+    } catch (_: Exception) {
+        Toast.makeText(context, "Не удалось сохранить настройку: файл повреждён или недоступен", Toast.LENGTH_LONG).show()
+        false
+    }
+}
+
+private fun optionError(context: Context) {
+    Toast.makeText(context, "Настройки повреждены или недоступны", Toast.LENGTH_LONG).show()
+}
+
+/** Rare settings stay out of the main flow until explicitly requested. */
+@Composable
+private fun SettingsSection(title: String, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PixelButton(
+            "${if (expanded) "−" else "+"} $title",
+            { expanded = !expanded },
+            Modifier.fillMaxWidth(),
+            height = 40.dp,
+        )
+        if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@Composable
+private fun CustomBridgesPanel(paths: Paths) {
+    val context = LocalContext.current
+    val store = remember { CustomBridges(paths) }
+    val options = remember { app.plastun.core.Options(paths) }
+    var text by remember { mutableStateOf(store.text()) }
+    var count by remember { mutableIntStateOf(CustomBridges.parse(text).bridges.size) }
+    var only by remember { mutableStateOf(options.customBridgesOnly) }
+    fun apply(newText: String) {
+        val parsed = try {
+            store.save(newText)
+        } catch (_: java.io.IOException) {
+            Toast.makeText(context, "Не удалось сохранить мосты", Toast.LENGTH_LONG).show()
+            return
+        }
+        text = store.text()
+        count = parsed.bridges.size
+        if (count == 0 && only) {
+            if (!saveOption(context) { options.customBridgesOnly = false }) {
+                context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+                return
+            }
+            only = false
+        }
+        context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+        val message = buildString {
+            append("Мостов: ${parsed.bridges.size}")
+            if (parsed.rejected.isNotEmpty()) append("\nНе распознано: ${parsed.rejected.size} (${parsed.rejected.first().take(40)}…)")
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+    PixelPanel("СВОИ МОСТЫ", accent = if (count > 0) Px.Amber else Px.GreenDim) {
+        Text(
+            if (count == 0) "> нет — используются скачанные" else "> $count шт. · пробуются первыми" + if (only) " · ТОЛЬКО СВОИ" else "",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "> по одному на строку, как выдают @GetBridgesBot или bridges.torproject.org: " +
+                "obfs4 …, webtunnel …, snowflake …, IP:порт отпечаток. Слово «Bridge» в начале можно оставить.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PixelTextField(text, { text = it })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PixelButton("Сохранить", { apply(text) }, Modifier.weight(1f), height = 40.dp)
+            PixelButton(
+                "Вставить",
+                {
+                    val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+                    val pasted = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                    if (pasted.isBlank()) {
+                        Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                    } else {
+                        apply(listOf(text.trim(), pasted.trim()).filter { it.isNotEmpty() }.joinToString("\n"))
+                    }
+                },
+                Modifier.weight(1f),
+                kind = PixelButtonKind.SECONDARY,
+                height = 40.dp,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PixelButton(
+                if (only) "Все мосты" else "Только свои",
+                {
+                    if (!only && count == 0) {
+                        Toast.makeText(context, "Сначала добавьте свои мосты", Toast.LENGTH_SHORT).show()
+                    } else if (saveOption(context) { options.customBridgesOnly = !only }) {
+                        only = !only
+                        context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+                    }
+                },
+                Modifier.weight(1f),
+                kind = PixelButtonKind.SECONDARY,
+                height = 40.dp,
+            )
+            PixelButton("Очистить", { apply("") }, Modifier.weight(1f), kind = PixelButtonKind.DANGER, height = 40.dp)
+        }
+    }
+}
+
+/**
+ * Android requires a visible notification while a VPN runs in the background;
+ * Plastun shows the connection state and a Disconnect button. Without the
+ * permission the notification is hidden, the VPN works all the same, so the
+ * app does not ask for it on start.
+ */
+@Composable
+private fun BatteryPanel() {
+    val context = LocalContext.current
+    var unrestricted by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            unrestricted = Battery.isUnrestricted(context)
+            delay(2_000)
+        }
+    }
+    PixelPanel("РАБОТА В ФОНЕ", accent = if (unrestricted) Px.GreenDim else Px.Amber) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (unrestricted) Px.Green else Px.Amber)
+            Text(if (unrestricted) "БЕЗ ОГРАНИЧЕНИЙ" else "ОГРАНИЧЕНА", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> чтобы Android не усыплял VPN на спящем телефоне (Tor теряет связь, страницы не грузятся)." +
+                if (unrestricted) "" else "\n> Xiaomi, Huawei, Honor, Samsung: в настройках приложения ещё включи " +
+                    "«Автозапуск» и «Без ограничений» / «Не оптимизировать».",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (!unrestricted) {
+            PixelButton(
+                "Разрешить",
+                { runCatching { context.startActivity(Battery.requestIntent(context)) } },
+                Modifier.fillMaxWidth(),
+                kind = PixelButtonKind.PRIMARY,
+                height = 40.dp,
+            )
+        }
+        PixelButton(
+            "Настройки приложения",
+            { runCatching { context.startActivity(Battery.appSettingsIntent(context)) } },
+            Modifier.fillMaxWidth(),
+            kind = PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+    }
+}
+
+@Composable
+private fun NotificationPanel() {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            enabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
+            delay(2_000)
+        }
+    }
+    fun openSettings() = context.startActivity(
+        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName),
+    )
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) openSettings()
+    }
+    PixelPanel("УВЕДОМЛЕНИЕ", accent = Px.GreenDim) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (enabled) Px.Green else Px.Border)
+            Text(if (enabled) "ПОКАЗЫВАЕТСЯ" else "СКРЫТО", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> пока VPN работает, Android требует постоянное уведомление: в нём состояние Tor и " +
+                "кнопка «Отключить». Других уведомлений Plastun не шлёт. Без разрешения оно " +
+                "скрыто — VPN работает так же.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (!enabled) {
+            PixelButton(
+                "Показывать",
+                {
+                    if (Build.VERSION.SDK_INT >= 33) request.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    else openSettings()
+                },
+                Modifier.fillMaxWidth(),
+                kind = PixelButtonKind.SECONDARY,
+                height = 40.dp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourceEditor(settings: SourceSettings, name: String, label: String) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf(settings.text(name)) }
+    var custom by remember { mutableStateOf(settings.isCustom(name)) }
+    PixelPanel(label.uppercase(), accent = if (custom) Px.Amber else Px.GreenDim) {
+        Text(if (custom) "> свои источники" else "> по умолчанию", style = MaterialTheme.typography.bodySmall)
+        PixelTextField(text, { text = it })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PixelButton(
+                "Сохранить",
+                {
+                    val error = settings.save(name, text)
+                    if (error != null) {
+                        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                    } else {
+                        custom = settings.isCustom(name)
+                        text = settings.text(name)
+                        Toast.makeText(context, "Сохранено", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                Modifier.weight(1f),
+                height = 40.dp,
+            )
+            PixelButton(
+                "Сброс",
+                {
+                    val error = settings.reset(name)
+                    if (error != null) {
+                        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                    } else {
+                        custom = false
+                        text = settings.text(name)
+                    }
+                },
+                Modifier.weight(1f),
+                kind = PixelButtonKind.DANGER,
+                height = 40.dp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WhitelistPanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(paths) }
+    var on by remember { mutableStateOf(options.whitelistMode) }
+    PixelPanel("БЕЛЫЕ СПИСКИ", accent = if (on) Px.Amber else Px.GreenDim) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (on) Px.Amber else Px.Border)
+            Text(if (on) "ВКЛЮЧЁН" else "ВЫКЛЮЧЕН", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> для мобильного интернета, где работают только российские сервисы: Tor ходит к мостам " +
+                "через VLESS-серверы из белых списков igareck (обновляются сами). Без vanilla-мостов: " +
+                "obfs4, webtunnel, snowflake и meek_lite.\n> если VPN включён, Plastun сам переподключится",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PixelButton(
+            if (on) "Выключить" else "Включить",
+            {
+                if (saveOption(context) { options.whitelistMode = !on }) {
+                    on = !on
+                    Reconnector.settingsChanged(context, "white lists ${if (on) "on" else "off"}")
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = if (on) PixelButtonKind.DANGER else PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+    }
+}
+
+@Composable
+private fun SharePanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(paths) }
+    var on by remember { mutableStateOf(options.shareEnabled) }
+    var credentials by remember { mutableStateOf(runCatching { options.share }.getOrNull()) }
+    var port by remember { mutableIntStateOf(credentials?.first ?: 0) }
+    var addresses by remember { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            addresses = withContext(Dispatchers.IO) { tetherAddresses() }
+            delay(3_000)
+        }
+    }
+    fun changed() = context.sendBroadcast(Intent(CoreService.ACTION_SHARE_CHANGED).setPackage(context.packageName))
+    PixelPanel("РАЗДАЧА НА КОМПЬЮТЕР", accent = if (on) Px.Green else Px.GreenDim) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (on) Px.Green else Px.Border)
+            Text(if (on) "ВКЛЮЧЕНА · порт ${if (port > 0) port else "—"}" else "ВЫКЛЮЧЕНА", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> компьютер подключается к точке доступа или USB-модему телефона, на нём работает " +
+                "sing-box, и весь его трафик идёт по тем же правилам: RU напрямую, остальное через Tor.\n" +
+                "> 1. включи раздачу  2. отправь файлы на компьютер  3. Debian/Ubuntu: sudo bash plastun-linux.sh, " +
+                "Windows: plastun-windows.ps1 от администратора",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            if (addresses.isEmpty()) "> точка доступа / USB-модем: не включены"
+            else "> телефон в локальной сети: ${addresses.joinToString()}",
+            style = MaterialTheme.typography.bodySmall.copy(color = if (addresses.isEmpty()) Px.Amber else Px.Text),
+        )
+        PixelButton(
+            if (on) "Выключить" else "Включить",
+            {
+                if (saveOption(context) { options.shareEnabled = !on }) {
+                    on = !on
+                    changed()
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = if (on) PixelButtonKind.DANGER else PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+        PixelButton(
+            "Отправить файлы на компьютер",
+            {
+                val current = credentials
+                if (current == null) optionError(context) else sharePcFiles(context, current)
+            },
+            Modifier.fillMaxWidth(),
+            height = 40.dp,
+        )
+        PixelButton(
+            "Новый ключ",
+            {
+                val generated = runCatching { options.regenerateShare() }.getOrNull()
+                if (generated == null) {
+                    optionError(context)
+                } else {
+                    credentials = generated
+                    port = generated.first
+                    changed()
+                    Toast.makeText(context, "Ключ заменён — отправь файлы заново", Toast.LENGTH_LONG).show()
+                }
+            },
+            Modifier.fillMaxWidth(),
+            height = 40.dp,
+        )
+    }
+}
+
+@Composable
+private fun LanProxyPanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(paths) }
+    var on by remember { mutableStateOf(options.lanProxy) }
+    var hotspotOnly by remember { mutableStateOf(options.lanProxyHotspotOnly) }
+    var addresses by remember { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(hotspotOnly) {
+        while (true) {
+            addresses = withContext(Dispatchers.IO) { if (hotspotOnly) tetherAddresses() else lanAddresses() }
+            delay(3_000)
+        }
+    }
+    val port = app.plastun.vpn.SingBoxConfig.LAN_PROXY_PORT
+    val host = addresses.firstOrNull()?.substringBefore(' ') ?: "IP-телефона"
+    PixelPanel("ПРОКСИ ДЛЯ ТОЧКИ ДОСТУПА", accent = if (on) Px.Green else Px.GreenDim) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (on) Px.Green else Px.Border)
+            Text(if (on) "ВКЛЮЧЁН · порт $port" else "ВЫКЛЮЧЕН", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> без установки: на компьютере или другом телефоне в настройках Wi-Fi → прокси → вручную " +
+                "укажи адрес телефона и порт $port. Браузеры и большинство программ пойдут по правилам " +
+                "Plastun: RU напрямую, остальное через Tor. Это HTTP- и SOCKS5-прокси на одном порту.\n" +
+                "> работает, пока Plastun подключён. Без пароля, поэтому пускает только " +
+                (if (hotspotOnly) "устройства в точке доступа и USB-модеме телефона" else "адреса 192.168.x.x: точку доступа, USB-модем и домашний Wi-Fi") +
+                ".\n" +
+                "> git: git config --global http.proxy http://$host:$port\n" +
+                "> ssh: ssh -o ProxyCommand='nc -X 5 -x $host:$port %h %p' …\n" +
+                "> всё целиком, вместе с ssh и UDP, — «Раздача на компьютер»",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            if (addresses.isEmpty()) {
+                if (hotspotOnly) "> точка доступа / USB-модем: не включены" else "> точка доступа / USB-модем / Wi-Fi 192.168.x.x: не найдены"
+            }
+            else "> адрес телефона: ${addresses.joinToString()}",
+            style = MaterialTheme.typography.bodySmall.copy(color = if (addresses.isEmpty()) Px.Amber else Px.Text),
+        )
+        PixelButton(
+            if (on) "Выключить" else "Включить",
+            {
+                if (saveOption(context) { options.lanProxy = !on }) {
+                    on = !on
+                    context.sendBroadcast(Intent(CoreService.ACTION_SHARE_CHANGED).setPackage(context.packageName))
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = if (on) PixelButtonKind.DANGER else PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+        PixelButton(
+            if (hotspotOnly) "Пускать и домашний Wi-Fi" else "Только точка доступа и USB",
+            {
+                if (saveOption(context) { options.lanProxyHotspotOnly = !hotspotOnly }) {
+                    hotspotOnly = !hotspotOnly
+                    context.sendBroadcast(Intent(CoreService.ACTION_SHARE_CHANGED).setPackage(context.packageName))
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+    }
+}
+
+/** The phone's 192.168.x.x addresses (hotspot, USB/Bluetooth tethering, Wi-Fi), the ones the LAN proxy accepts. */
+private fun lanAddresses(): List<String> = runCatching {
+    java.net.NetworkInterface.getNetworkInterfaces().toList()
+        .filter { it.isUp && !it.isLoopback }
+        .flatMap { ni ->
+            ni.inetAddresses.toList().filterIsInstance<java.net.Inet4Address>()
+                .filter { it.hostAddress?.startsWith("192.168.") == true }
+                .map { "${it.hostAddress} (${ni.name})" }
+        }
+}.getOrDefault(emptyList())
+
+/** IPv4 addresses of the phone on its hotspot / USB / Bluetooth tethering interfaces. */
+private fun tetherAddresses(): List<String> = Tethering.addresses().map { "${it.ip} (${it.interfaceName})" }
+
+/** Writes the computer's config and installers and opens the share sheet. */
+private fun sharePcFiles(context: Context, credentials: Pair<Int, String>) {
+    val (port, key) = credentials
+    val dir = File(context.cacheDir, "share").apply { deleteRecursively(); mkdirs() }
+    val files = listOf(
+        File(dir, "plastun-linux.sh").apply { writeText(app.plastun.share.PcConfig.linuxScript(port, key)) },
+        // CRLF for Windows PowerShell.
+        File(dir, "plastun-windows.ps1").apply {
+            writeText(app.plastun.share.PcConfig.windowsScript(port, key).replace("\n", "\r\n"))
+        },
+        File(dir, "plastun-pc.json").apply { writeText(app.plastun.share.PcConfig.json(port, key)) },
+    )
+    val authority = "${context.packageName}.share"
+    val uris = ArrayList(files.map { androidx.core.content.FileProvider.getUriForFile(context, authority, it) })
+    val send = Intent(Intent.ACTION_SEND_MULTIPLE)
+        .setType("*/*")
+        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        .putExtra(Intent.EXTRA_SUBJECT, "Plastun: файлы для компьютера")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(Intent.createChooser(send, "Отправить на компьютер").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+}
+
+@Composable
+private fun AntiDpiPanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(paths) }
+    var on by remember { mutableStateOf(options.antiDpi) }
+    PixelPanel("АНТИ-DPI", accent = if (on) Px.GreenDim else Px.Amber) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Lamp(if (on) Px.Green else Px.Border)
+            Text(if (on) "ВКЛЮЧЁН" else "ВЫКЛЮЧЕН", style = MaterialTheme.typography.titleSmall)
+        }
+        Text(
+            "> подключения мостов webtunnel/obfs4/snowflake/meek идут через sing-box, " +
+                "TLS ClientHello режется на фрагменты — DPI не видит SNI. " +
+                "Vanilla-мосты tor подключает сам.\n> если VPN включён, Plastun сам переподключится",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PixelButton(
+            if (on) "Выключить" else "Включить",
+            {
+                if (saveOption(context) { options.antiDpi = !on }) {
+                    on = !on
+                    Reconnector.settingsChanged(context, "anti-DPI ${if (on) "on" else "off"}")
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = if (on) PixelButtonKind.DANGER else PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+    }
+}
+
+@Composable
+private fun AboutPanel() {
+    val context = LocalContext.current
+    var components by remember { mutableStateOf<List<ComponentStatus>?>(null) }
+    LaunchedEffect(Unit) {
+        components = withContext(Dispatchers.IO) { ComponentInfo.probe(context.applicationContext) }
+    }
+    PixelPanel("О ПРИЛОЖЕНИИ") {
+        Text("plastun ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium)
+        val list = components
+        if (list == null) {
+            Text("> проверка компонентов…", style = MaterialTheme.typography.bodySmall)
+        } else {
+            for (c in list) {
+                Text(
+                    "> ${c.name}: ${c.version ?: "ошибка: ${c.error}"}",
+                    style = MaterialTheme.typography.bodySmall.copy(color = if (c.version != null) Px.TextDim else Px.Red),
+                )
+            }
+        }
+        Text("> шрифты: Press Start 2P, DotGothic16 (SIL OFL 1.1)", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+// ---------------------------------------------------------------- status
+
+/**
+ * Follows the :core process status broadcasts. The UI asks again every few
+ * seconds; if a process that was on stops answering (crashed or killed by
+ * Android), it is shown as off instead of hanging in its last state.
+ */
+@Composable
+fun rememberCoreStatus(): CoreStatus {
+    val context = LocalContext.current
+    var status by remember { mutableStateOf(CoreStatus()) }
+    var answeredAt by remember { mutableLongStateOf(0L) }
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                status = CoreStatus.fromIntent(intent)
+                answeredAt = android.os.SystemClock.elapsedRealtime()
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(CoreStatus.ACTION_STATUS), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val askedAt = android.os.SystemClock.elapsedRealtime()
+            // A running core answers with its current status; with no core nobody answers.
+            context.sendBroadcast(Intent(CoreStatus.ACTION_QUERY).setPackage(context.packageName))
+            delay(STATUS_REPLY_MS)
+            if (answeredAt < askedAt && !status.phase.off) status = CoreStatus()
+            delay(STATUS_POLL_MS - STATUS_REPLY_MS)
+        }
+    }
+    return status
+}
+
+private const val STATUS_POLL_MS = 5_000L
+private const val STATUS_REPLY_MS = 3_000L

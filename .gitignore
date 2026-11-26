@@ -1,0 +1,17 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+/native/build/
+/native/work/
+*.jks
+*.keystore
+__pycache__/
+/dist/
+*.jks.b64
+*.keystore.b64
+*.p12
+*.p12.b64

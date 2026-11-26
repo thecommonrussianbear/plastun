@@ -1,0 +1,47 @@
+package app.plastun.vpn
+
+import android.content.Intent
+
+/** State of the :core process, sent to the UI as a package-local broadcast. */
+data class CoreStatus(
+    val phase: CorePhase = CorePhase.STOPPED,
+    val torBootstrap: Int = 0,
+    val torSummary: String = "",
+    /** Why the start failed; set only in [CorePhase.FAILED]. */
+    val error: String? = null,
+    /** The bridge batch Tor is trying, e.g. "bridge batch 2 of 16". */
+    val detail: String = "",
+    /** Settings that apply only at connect time (anti-DPI, white lists) changed since this connection started. */
+    val reconnectNeeded: Boolean = false,
+) {
+    val connected: Boolean get() = phase == CorePhase.CONNECTED
+
+    fun toIntent(intent: Intent): Intent = intent
+        .putExtra(EXTRA_PHASE, phase.name)
+        .putExtra(EXTRA_TOR_BOOTSTRAP, torBootstrap)
+        .putExtra(EXTRA_TOR_SUMMARY, torSummary)
+        .putExtra(EXTRA_ERROR, error)
+        .putExtra(EXTRA_DETAIL, detail)
+        .putExtra(EXTRA_RECONNECT, reconnectNeeded)
+
+    companion object {
+        const val ACTION_STATUS = "app.plastun.action.STATUS"
+        const val ACTION_QUERY = "app.plastun.action.QUERY_STATUS"
+
+        private const val EXTRA_PHASE = "phase"
+        private const val EXTRA_TOR_BOOTSTRAP = "tor_bootstrap"
+        private const val EXTRA_TOR_SUMMARY = "tor_summary"
+        private const val EXTRA_ERROR = "error"
+        private const val EXTRA_DETAIL = "detail"
+        private const val EXTRA_RECONNECT = "reconnect_needed"
+
+        fun fromIntent(intent: Intent) = CoreStatus(
+            phase = runCatching { CorePhase.valueOf(intent.getStringExtra(EXTRA_PHASE)!!) }.getOrDefault(CorePhase.STOPPED),
+            torBootstrap = intent.getIntExtra(EXTRA_TOR_BOOTSTRAP, 0),
+            torSummary = intent.getStringExtra(EXTRA_TOR_SUMMARY).orEmpty(),
+            error = intent.getStringExtra(EXTRA_ERROR),
+            detail = intent.getStringExtra(EXTRA_DETAIL).orEmpty(),
+            reconnectNeeded = intent.getBooleanExtra(EXTRA_RECONNECT, false),
+        )
+    }
+}

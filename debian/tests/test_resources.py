@@ -1,0 +1,113 @@
+"""Regression checks for Debian configuration and resource updates."""
+
+from pathlib import Path
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import resources
+from vless import outbound
+
+
+class ResourceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "sources.json"
+        self.directory = self.root / "resources"
+        self.directory.mkdir()
+        self.resource = resources.Resource("bridges.txt", 3600, 1, (("https://default.example/list",),))
+
+    def test_defaults_preserve_explicit_choices(self):
+        self.assertTrue(resources.settings(self.config)["anti_dpi"])
+        self.assertFalse(resources.settings(self.config)["whitelist"])
+        self.config.write_text('{"anti_dpi":false,"whitelist":true}', encoding="utf-8")
+        options = resources.settings(self.config)
+        self.assertFalse(options["anti_dpi"])
+        self.assertTrue(options["whitelist"])
+
+    def test_invalid_mirror_ports(self):
+        for port in ("zero", "0", "65536"):
+            with self.subTest(port=port):
+                self.config.write_text(json.dumps({"mirrors": {"bridges.txt": [f"https://example.org:{port}/list"]}}))
+                with self.assertRaises(ValueError):
+                    resources.settings(self.config)
+
+    def test_failed_refresh_preserves_last_copy_and_retry_delay(self):
+        target = self.directory / "bridges.txt"
+        target.write_bytes(b"last validated copy")
+        self.config.write_text(json.dumps({"mirrors": {"bridges.txt": ["https://custom.example/list"]}}))
+        with patch.object(resources, "RESOURCES", (self.resource,)), patch.object(
+            resources, "download", return_value=(None, None)
+        ) as download:
+            self.assertTrue(resources.update(self.directory, self.config, self.root / "sock", True))
+            self.assertEqual(download.call_args.args[1], ["https://custom.example/list"])
+            self.assertEqual(target.read_bytes(), b"last validated copy")
+            download.reset_mock()
+            self.assertFalse(resources.update(self.directory, self.config, self.root / "sock", False))
+            download.assert_not_called()
+
+    def test_clock_rollback_does_not_block_updates(self):
+        resources.save(self.directory / "updates.json", json.dumps({
+            "bridges.txt": {"attempt": 2000, "result": "ok"}
+        }).encode())
+        with patch.object(resources, "RESOURCES", (self.resource,)), patch.object(
+            resources.time, "time", return_value=1000
+        ), patch.object(resources, "refresh", return_value=["example.org"]) as refresh:
+            self.assertFalse(resources.update(self.directory, self.config, self.root / "sock", False))
+            refresh.assert_called_once()
+
+    def test_corrupt_record_does_not_discard_good_records(self):
+        (self.directory / "updates.json").write_text(json.dumps({
+            "bridges.txt": {"attempt": "invalid"},
+            "geoip-ru.srs": {"attempt": 1, "result": "ok"},
+        }))
+        self.assertEqual(resources.read_state(self.directory), {"geoip-ru.srs": {"attempt": 1, "result": "ok"}})
+
+    def test_damaged_history_is_preserved_before_any_download(self):
+        state = self.directory / "updates.json"
+        state.write_text("{ damaged", encoding="utf-8")
+        with patch.object(resources, "RESOURCES", (self.resource,)), patch.object(
+            resources, "download"
+        ) as download:
+            with self.assertRaises(ValueError):
+                resources.update(self.directory, self.config, self.root / "sock", True)
+            download.assert_not_called()
+        self.assertEqual(state.read_text(encoding="utf-8"), "{ damaged")
+
+    def test_wrong_history_types_are_preserved_before_any_download(self):
+        state = self.directory / "updates.json"
+        original = json.dumps({"bridges.txt": {"attempt": "invalid"}})
+        state.write_text(original, encoding="utf-8")
+        self.assertEqual(resources.read_state(self.directory), {})
+        with patch.object(resources, "RESOURCES", (self.resource,)), patch.object(
+            resources, "download"
+        ) as download:
+            with self.assertRaises(ValueError):
+                resources.update(self.directory, self.config, self.root / "sock", True)
+            download.assert_not_called()
+        self.assertEqual(state.read_text(encoding="utf-8"), original)
+
+    def test_public_summary_does_not_include_mirrors(self):
+        with patch.dict(os.environ, {"PLASTUN_PUBLIC_STATUS": str(self.root)}):
+            resources.publish_status({"bridges.txt": {
+                "attempt": 1, "updated": 1, "result": "ok", "mirrors": ["private.example/token"]
+            }})
+        record = json.loads((self.root / "updates.json").read_text())
+        self.assertEqual(record, {"bridges.txt": {"attempt": 1, "updated": 1, "result": "ok"}})
+        self.assertEqual((self.root / "updates.json").stat().st_mode & 0o777, 0o644)
+
+    def test_vless_early_data_keeps_other_query_parameters(self):
+        link = ("vless://00000000-0000-4000-8000-000000000001@example.org:443"
+                "?security=tls&type=ws&path=%2F%3Fed%3D2048%26token%3Dabc")
+        config = outbound(link, "test")
+        self.assertEqual(config["transport"]["path"], "/?token=abc")
+        self.assertEqual(config["transport"]["max_early_data"], 2048)
+        self.assertNotIn("insecure", config["tls"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,197 @@
+package app.plastun.core
+
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+
+/** Simple switches shared by both processes (files/settings/options.json). */
+class Options(settingsDir: File) {
+    constructor(paths: Paths) : this(paths.settings)
+
+    private val file = File(settingsDir, "options.json")
+
+    /**
+     * Anti-DPI: bridge connections of lyrebird (webtunnel, obfs4, snowflake,
+     * meek) go through sing-box, which splits the TLS ClientHello into small
+     * fragments so DPI cannot read the SNI. Applied at the next connect.
+     */
+    var antiDpi: Boolean
+        get() = read().optBoolean(ANTI_DPI, SharedPolicy.ANTI_DPI)
+        set(value) = setOption(ANTI_DPI, value)
+
+    /**
+     * White-list mode (mobile internet that only lets Russian services through):
+     * lyrebird reaches the bridges through VLESS servers from the white-list
+     * subscriptions; vanilla bridges are not used. Applied at the next connect.
+     */
+    var whitelistMode: Boolean
+        get() = read().optBoolean(WHITELIST, SharedPolicy.WHITELIST)
+        set(value) = setOption(WHITELIST, value)
+
+    /** Use only the user's own bridges ([CustomBridges]), never the downloaded ones. */
+    var customBridgesOnly: Boolean
+        get() = read().optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY)
+        set(value) = setOption(CUSTOM_ONLY, value)
+
+    /** Plain HTTP/SOCKS proxy for devices on the hotspot (no setup on them). */
+    var lanProxy: Boolean
+        get() = read().optBoolean(LAN_PROXY, false)
+        set(value) = setOption(LAN_PROXY, value)
+
+    /** The "no battery restrictions" dialog was shown once on connect; subsequent requests are available in Settings. */
+    var batteryAsked: Boolean
+        get() = read().optBoolean(BATTERY_ASKED, false)
+        set(value) = setOption(BATTERY_ASKED, value)
+
+    /** Settings applied only when connecting: anti-DPI and white-list mode, in one read. */
+    fun connectTime(): Pair<Boolean, Boolean> =
+        read().let { it.optBoolean(ANTI_DPI, SharedPolicy.ANTI_DPI) to it.optBoolean(WHITELIST, SharedPolicy.WHITELIST) }
+
+    /**
+     * The hotspot proxy accepts only the hotspot / USB / Bluetooth tethering
+     * subnets, not the home Wi-Fi the phone is connected to. On by default.
+     */
+    var lanProxyHotspotOnly: Boolean
+        get() = read().optBoolean(LAN_PROXY_HOTSPOT_ONLY, true)
+        set(value) = setOption(LAN_PROXY_HOTSPOT_ONLY, value)
+
+    /** When the VPN last restarted itself after tor stopped (ms), to avoid restart loops. */
+    var lastAutoRestart: Long
+        get() = read().optLong(LAST_AUTO_RESTART, 0)
+        set(value) = setOption(LAST_AUTO_RESTART, value)
+
+    /** Sharing to a computer over the phone's hotspot or USB tethering. */
+    var shareEnabled: Boolean
+        get() = read().optBoolean(SHARE, false)
+        set(value) = setOption(SHARE, value)
+
+    /** Port and Shadowsocks-2022 key of the share entry, generated once. */
+    val share: Pair<Int, String>
+        get() {
+            val json = read()
+            return shareFrom(json) ?: edit { shareFrom(it) ?: generateShare(it) }
+        }
+
+    fun regenerateShare(): Pair<Int, String> = edit(::generateShare)
+
+    /**
+     * Settings used by the core process. Unlike the display-only getters, this
+     * read is strict: a damaged file must not silently change routing policy.
+     */
+    internal data class Snapshot(
+        val antiDpi: Boolean,
+        val whitelistMode: Boolean,
+        val customBridgesOnly: Boolean,
+        val lanProxy: Boolean,
+        val lanProxyHotspotOnly: Boolean,
+        val shareEnabled: Boolean,
+        val share: Pair<Int, String>?,
+    )
+
+    internal fun snapshot(): Snapshot {
+        val json = readStrict()
+        val shareEnabled = json.optBoolean(SHARE, false)
+        val credentials = if (shareEnabled) {
+            shareFrom(json) ?: edit { shareFrom(it) ?: generateShare(it) }
+        } else {
+            null
+        }
+        return Snapshot(
+            antiDpi = json.optBoolean(ANTI_DPI, SharedPolicy.ANTI_DPI),
+            whitelistMode = json.optBoolean(WHITELIST, SharedPolicy.WHITELIST),
+            customBridgesOnly = json.optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY),
+            lanProxy = json.optBoolean(LAN_PROXY, false),
+            lanProxyHotspotOnly = json.optBoolean(LAN_PROXY_HOTSPOT_ONLY, true),
+            shareEnabled = shareEnabled,
+            share = credentials,
+        )
+    }
+
+    private fun shareFrom(json: JSONObject): Pair<Int, String>? =
+        if (json.has(SHARE_PORT) && json.has(SHARE_KEY)) json.getInt(SHARE_PORT) to json.getString(SHARE_KEY)
+        else null
+
+    private fun generateShare(json: JSONObject): Pair<Int, String> {
+        val random = java.security.SecureRandom()
+        val port = 20_000 + random.nextInt(30_000)
+        val key = android.util.Base64.encodeToString(ByteArray(16).also(random::nextBytes), android.util.Base64.NO_WRAP)
+        json.put(SHARE_PORT, port).put(SHARE_KEY, key)
+        return port to key
+    }
+
+    /** Display fallback; writes and core policy reads use [readStrict]. */
+    private fun read(): JSONObject = runCatching { readStrict() }.getOrDefault(JSONObject())
+
+    private fun readStrict(): JSONObject {
+        if (!file.exists()) return JSONObject()
+        try {
+            val json = JSONObject(file.readText())
+            validate(json)
+            return json
+        } catch (e: org.json.JSONException) {
+            throw IOException("cannot parse ${file.name}", e)
+        }
+    }
+
+    /** Unknown keys stay forward-compatible; every key understood here must have a valid value. */
+    private fun validate(json: JSONObject) {
+        for (key in BOOLEAN_KEYS) {
+            if (json.has(key) && json.opt(key) !is Boolean) invalid(key)
+        }
+        if (json.has(LAST_AUTO_RESTART)) {
+            val value = json.opt(LAST_AUTO_RESTART)
+            if (!isInteger(value) || (value as Number).toLong() < 0) invalid(LAST_AUTO_RESTART)
+        }
+        if (json.has(SHARE_PORT)) {
+            val value = json.opt(SHARE_PORT)
+            if (!isInteger(value) || (value as Number).toLong() !in 1..65_535) invalid(SHARE_PORT)
+        }
+        if (json.has(SHARE_KEY) && (json.opt(SHARE_KEY) as? String).isNullOrBlank()) invalid(SHARE_KEY)
+    }
+
+    private fun invalid(key: String): Nothing = throw IOException("invalid $key in ${file.name}")
+
+    private fun setOption(name: String, value: Any) {
+        edit { it.put(name, value) }
+    }
+
+    private fun <T> edit(change: (JSONObject) -> T): T = synchronized(processLock) {
+        val dir = checkNotNull(file.parentFile)
+        dir.mkdirs()
+        // Keep the lock on a separate file because the JSON file is replaced on every write.
+        RandomAccessFile(File(dir, "options.lock"), "rw").use { lockFile ->
+            lockFile.channel.lock().use {
+                // Never turn an existing damaged file into an empty settings object.
+                val json = readStrict()
+                val result = change(json)
+                val tmp = File(dir, "${file.name}.tmp")
+                try {
+                    tmp.writeText(json.toString(2))
+                    check(tmp.renameTo(file)) { "cannot replace ${file.name}" }
+                } finally {
+                    tmp.delete()
+                }
+                result
+            }
+        }
+    }
+
+    private companion object {
+        // FileChannel cannot acquire overlapping locks within one process.
+        val processLock = Any()
+        const val ANTI_DPI = "anti_dpi"
+        const val WHITELIST = "whitelist_mode"
+        const val SHARE = "share"
+        const val CUSTOM_ONLY = "custom_bridges_only"
+        const val LAN_PROXY = "lan_proxy"
+        const val LAST_AUTO_RESTART = "last_auto_restart"
+        const val LAN_PROXY_HOTSPOT_ONLY = "lan_proxy_hotspot_only"
+        const val BATTERY_ASKED = "battery_asked"
+        const val SHARE_PORT = "share_port"
+        const val SHARE_KEY = "share_key"
+        val BOOLEAN_KEYS = listOf(ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED)
+
+        fun isInteger(value: Any?): Boolean = value is Byte || value is Short || value is Int || value is Long
+    }
+}

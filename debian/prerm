@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop plastun.service 'plastun-resources@*.service' plastun-resources.timer || true
+            # User managers have separate instances of the proxy and updater.
+            for runtime in /run/user/[0-9]*; do
+                [ -S "$runtime/bus" ] || continue
+                uid=${runtime##*/}
+                user=$(getent passwd "$uid" | cut -d: -f1)
+                [ -n "$user" ] || continue
+                runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime" \
+                    systemctl --user stop plastun-proxy.service \
+                    'plastun-resources@*.service' plastun-resources.timer || true
+            done
+        fi
+        ;;
+esac
