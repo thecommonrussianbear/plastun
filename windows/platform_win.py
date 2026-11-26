@@ -1,30 +1,61 @@
 """Windows process ownership and reversible per-user proxy settings."""
 
+import atexit
 import ctypes
 from ctypes import wintypes as W
 import json
+import os
 from pathlib import Path
 import winreg
 
 
-def short_path(path):
-    """Return an ASCII 8.3 path for native programs with ANSI-only path handling."""
-    source = str(Path(path).resolve())
-    if source.isascii():
-        return Path(source)
+# A per-user DOS drive mapping works even when the volume has no 8.3 names.
+_aliases = {}
+
+
+def _dos_api():
     api = ctypes.WinDLL("kernel32", use_last_error=True)
-    api.GetShortPathNameW.argtypes = [W.LPCWSTR, W.LPWSTR, W.DWORD]
-    api.GetShortPathNameW.restype = W.DWORD
-    size = api.GetShortPathNameW(source, None, 0)
-    if not size:
-        raise ctypes.WinError(ctypes.get_last_error())
-    buffer = ctypes.create_unicode_buffer(size)
-    if not api.GetShortPathNameW(source, buffer, size):
-        raise ctypes.WinError(ctypes.get_last_error())
-    result = Path(buffer.value)
-    if not str(result).isascii():
-        raise ValueError("Windows не предоставила короткий ASCII-путь. Включите 8.3-имена для этого тома.")
-    return result
+    api.DefineDosDeviceW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR]
+    api.DefineDosDeviceW.restype = W.BOOL
+    api.GetLogicalDrives.restype = W.DWORD
+    return api
+
+
+def release_aliases():
+    """Remove only the exact drive mappings created by this process."""
+    api = _dos_api()
+    for device, target in reversed(list(_aliases.values())):
+        api.DefineDosDeviceW(0x0001 | 0x0002 | 0x0004 | 0x0008, device, target)
+    _aliases.clear()
+
+
+atexit.register(release_aliases)
+
+
+def ascii_alias(path):
+    """Map a directory to an ASCII drive for native ANSI-only path handling."""
+    target = Path(path).resolve()
+    if str(target).isascii():
+        return target
+    key = os.path.normcase(str(target))
+    if key in _aliases:
+        return Path(_aliases[key][0] + "/")
+    text = str(target)
+    native = "\\??\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\??\\" + text
+    api = _dos_api()
+    drives = api.GetLogicalDrives()
+    error = 0
+    for index in range(25, 2, -1):
+        if drives & (1 << index):
+            continue
+        device = f"{chr(ord('A') + index)}:"
+        ctypes.set_last_error(0)
+        if api.DefineDosDeviceW(0x0001 | 0x0008, device, native):
+            _aliases[key] = (device, native)
+            return Path(device + "/")
+        error = ctypes.get_last_error()
+    detail = f": {ctypes.WinError(error)}" if error else ""
+    raise ValueError("Не удалось создать ASCII-диск для Tor" + detail)
 
 
 class BasicLimits(ctypes.Structure):

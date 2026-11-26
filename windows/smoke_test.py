@@ -6,13 +6,18 @@ import sys
 import tempfile
 import time
 
-from platform_win import Job, Proxy, short_path
+from platform_win import Job, Proxy, ascii_alias, release_aliases
 
 with tempfile.TemporaryDirectory() as temp:
     unicode_directory = Path(temp) / "кириллица"
     unicode_directory.mkdir()
-    assert str(short_path(unicode_directory)).isascii()
-    assert short_path(unicode_directory).is_dir()
+    (unicode_directory / "marker.txt").write_bytes(b"persistent data")
+    alias = ascii_alias(unicode_directory)
+    assert str(alias).isascii()
+    assert (alias / "marker.txt").read_bytes() == b"persistent data"
+    assert ascii_alias(unicode_directory) == alias
+    release_aliases()
+    assert not alias.exists()
 
     proxy = Proxy(Path(temp))
     proxy.enable(12334)

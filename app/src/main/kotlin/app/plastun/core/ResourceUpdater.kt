@@ -6,6 +6,7 @@ import app.plastun.vpn.VlessLink
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -26,6 +27,9 @@ class ResourceUpdater(
     /** tor's SOCKS unix socket when tor is ready, else null. */
     private val torSocks: () -> String?,
 ) {
+    internal var fetch: (url: String, socks: String, timeoutSeconds: Int, maxBytes: Long) -> ByteArray =
+        { url, socks, timeoutSeconds, maxBytes -> Libbox.plastunFetch(url, socks, timeoutSeconds, maxBytes) }
+
     enum class Kind { BRIDGES, RULE_SET, TOR_GEOIP, VLESS }
 
     data class Resource(
@@ -45,6 +49,18 @@ class ResourceUpdater(
 
     /** Updates every resource that is due (all of them with [force]). */
     fun updateDue(force: Boolean = false): List<Result> {
+        paths.resources.mkdirs()
+        // The UI process can update without the VPN while :core is starting its own update.
+        RandomAccessFile(File(paths.resources, "update.lock"), "rw").use { stream ->
+            stream.channel.use { channel ->
+                channel.lock().use {
+                    return updateDueLocked(force)
+                }
+            }
+        }
+    }
+
+    private fun updateDueLocked(force: Boolean): List<Result> {
         // A damaged state file must not be replaced by an empty update history.
         val state = readStateStrict()
         val now = System.currentTimeMillis()
@@ -77,7 +93,7 @@ class ResourceUpdater(
         return results
     }
 
-    private fun update(resource: Resource): Result {
+    internal fun update(resource: Resource): Result {
         val urls = settings.urlsForUpdate(resource.name)
         val viaTor = torSocks()
         val routes = listOfNotNull("" to "напрямую", viaTor?.let { it to "через Tor" })
@@ -108,7 +124,7 @@ class ResourceUpdater(
     /** Binary resources: the first URL that answers with a valid file. */
     private fun firstAnswer(resource: Resource, urls: List<String>, socks: String, how: String): Pair<ByteArray, String>? {
         for (url in urls) {
-            val data = runCatching { Libbox.plastunFetch(url, socks, resource.timeoutSeconds, MAX_BYTES) }
+            val data = runCatching { fetch(url, socks, resource.timeoutSeconds, MAX_BYTES) }
                 .onFailure { log("resources: ${resource.name} ${host(url)} $how: ${it.message}") }
                 .getOrNull() ?: continue
             if (validate(resource, data) == null) return data to host(url)
@@ -137,7 +153,7 @@ class ResourceUpdater(
             for (batch in urls.chunked(MIRROR_CONCURRENCY)) {
                 val downloads = batch.map { url ->
                     pool.submit<ByteArray?> {
-                        runCatching { Libbox.plastunFetch(url, socks, 40, MAX_BYTES) }.getOrNull()
+                        runCatching { fetch(url, socks, 40, MAX_BYTES) }.getOrNull()
                     }
                 }
                 for ((index, download) in downloads.withIndex()) {

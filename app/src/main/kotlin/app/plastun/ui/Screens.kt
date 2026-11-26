@@ -51,6 +51,7 @@ import app.plastun.BuildConfig
 import app.plastun.ComponentInfo
 import app.plastun.ComponentStatus
 import app.plastun.core.Battery
+import app.plastun.core.BundledResources
 import app.plastun.core.CustomBridges
 import app.plastun.core.LogTail
 import app.plastun.core.Paths
@@ -62,14 +63,19 @@ import app.plastun.vpn.CorePhase
 import app.plastun.vpn.CoreStatus
 import app.plastun.vpn.Reconnector
 import app.plastun.vpn.StatusView
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 private enum class Tab(val label: String) { HOME("СЕТЬ"), RESOURCES("РЕСУРС"), APPS("ПРИЛ"), LOG("ЖУРНАЛ"), SETTINGS("НАСТР") }
 
@@ -253,6 +259,52 @@ private val RESOURCE_LABELS = listOf(
     "whitelist-vless.txt" to "VLESS для белых списков",
 )
 
+private val directUpdateRunning = MutableStateFlow(false)
+private val directUpdateStarted = AtomicBoolean(false)
+private val directUpdateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private fun requestResourceUpdate(context: Context, vpnRunning: Boolean) {
+    val app = context.applicationContext
+    if (vpnRunning) {
+        app.sendBroadcast(Intent(CoreService.ACTION_UPDATE_RESOURCES).setPackage(app.packageName))
+        Toast.makeText(app, "Проверяю обновления…", Toast.LENGTH_SHORT).show()
+        return
+    }
+    if (!directUpdateStarted.compareAndSet(false, true)) {
+        Toast.makeText(app, "Обновление уже выполняется", Toast.LENGTH_SHORT).show()
+        return
+    }
+    directUpdateRunning.value = true
+    Toast.makeText(app, "Скачиваю напрямую, без VPN…", Toast.LENGTH_SHORT).show()
+    // Process lifetime: switching tabs must not cancel a direct download.
+    directUpdateScope.launch {
+        val message = try {
+            val paths = Paths(app)
+            BundledResources.install(app, paths)
+            val results = ResourceUpdater(paths, log = { android.util.Log.i("Plastun", it) }) { null }
+                .updateDue(force = true)
+            val succeeded = results.count { it.source != null }
+            val changed = results.count { it.changed }
+            when {
+                results.isEmpty() -> "Нет ресурсов для обновления"
+                succeeded == 0 -> "Не удалось скачать: все источники недоступны"
+                succeeded < results.size -> "Готово напрямую: $succeeded из ${results.size}; изменено файлов: $changed"
+                changed > 0 -> "Готово напрямую: изменено файлов: $changed"
+                else -> "Все ресурсы уже актуальны"
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("Plastun", "direct resource update failed", e)
+            "Обновление не выполнено: ${e.message ?: "ошибка настроек или файлов"}"
+        } finally {
+            directUpdateRunning.value = false
+            directUpdateStarted.set(false)
+        }
+        withContext(Dispatchers.Main) {
+            Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
 @Composable
 private fun ResourcesScreen(status: CoreStatus) {
     val context = LocalContext.current
@@ -268,6 +320,7 @@ private fun ResourcesScreen(status: CoreStatus) {
     }
     val time = remember { SimpleDateFormat("dd.MM HH:mm", Locale.ROOT) }
     val running = status.phase.vpnUp
+    val directUpdating by directUpdateRunning.collectAsState()
     ScreenColumn {
         PixelPanel("РЕСУРСЫ") {
             for ((name, label) in RESOURCE_LABELS) {
@@ -298,17 +351,14 @@ private fun ResourcesScreen(status: CoreStatus) {
             }
         }
         PixelButton(
-            "Обновить сейчас",
-            {
-                context.sendBroadcast(Intent(CoreService.ACTION_UPDATE_RESOURCES).setPackage(context.packageName))
-                Toast.makeText(context, "Проверяю обновления…", Toast.LENGTH_SHORT).show()
-            },
+            if (directUpdating) "Скачивание…" else "Обновить сейчас",
+            { requestResourceUpdate(context, running) },
             Modifier.fillMaxWidth(),
-            enabled = running,
+            enabled = !directUpdating,
         )
         Text(
-            if (running) "> мосты: раз в 6 ч · геобазы: раз в сутки · GeoIP: раз в неделю"
-            else "> обновление работает, пока VPN включён",
+            "> без VPN — напрямую; с VPN — сначала напрямую, затем через Tor\n" +
+                "> мосты: раз в 6 ч · геобазы: раз в сутки · GeoIP: раз в неделю",
             style = MaterialTheme.typography.bodySmall,
         )
         Text("> источники меняются в НАСТР", style = MaterialTheme.typography.bodySmall)

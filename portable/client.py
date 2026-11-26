@@ -22,7 +22,7 @@ import resources
 from vless import outbound
 if os.name == "nt":
     import msvcrt
-    from platform_win import Job, Proxy, short_path
+    from platform_win import Job, Proxy, ascii_alias
 else:
     import fcntl
     from platform_linux import Job, Proxy
@@ -44,10 +44,7 @@ def sing_box_command(config, action="run"):
 
 def tor_command(config):
     if WINDOWS:
-        if not str(config).isascii():
-            # Tor expands torrc to an absolute ANSI path even when given a relative name.
-            config = short_path(config)
-            return [native("tor"), "--defaults-torrc", "NUL", "-f", config], config.parent
+        # prepare() places torrc on an ASCII drive when the installation path needs it.
         return [native("tor"), "--defaults-torrc", "NUL", "-f", config.name], config.parent
     return [native("tor"), "--defaults-torrc", "/dev/null", "-f", config], LIB
 
@@ -60,14 +57,16 @@ def tor_layout(runtime, state, updated):
     if not WINDOWS or all(str(path).isascii() for path in paths):
         return runtime, state, lyrebird, PACKAGED / "tor", updated, runtime / "control.authcookie"
 
-    # Tor's Windows configuration parser is not reliably Unicode-aware. Stage
-    # its few runtime dependencies under ASCII names and use only relative paths.
+    # Tor's Windows configuration parser is not reliably Unicode-aware. Expose
+    # the existing data directory through an ASCII drive and stage its dependencies.
+    alias = ascii_alias(runtime.parent)
     support = runtime / "tor-support"
     support.mkdir(exist_ok=True)
     for source, name in ((lyrebird, "lyrebird.exe"), (ipv4, "geoip"), (ipv6, "geoip6")):
         shutil.copy2(source, support / name)
-    return (Path("."), Path("../state"), Path("tor-support/lyrebird.exe"), Path("tor-support"),
-            None, Path("control.authcookie"))
+    tor_runtime = alias / runtime.name
+    return (tor_runtime, alias / state.name, tor_runtime / "tor-support/lyrebird.exe",
+            tor_runtime / "tor-support", None, tor_runtime / "control.authcookie")
 
 
 def administrator():
@@ -147,7 +146,7 @@ def prepare(mode, config):
     torrc += f'CookieAuthFile {json.dumps(str(cookie))}\n'
     # Tor paths are portable across Windows and POSIX when using forward slashes.
     torrc = torrc.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
-    tor_file = runtime / "torrc"
+    tor_file = tor_runtime / "torrc"
     tor_file.write_text(torrc, encoding="utf-8")
     return config_file, tor_file, tor_port, control_port, batches, transport
 

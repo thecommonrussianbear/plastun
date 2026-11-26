@@ -51,12 +51,6 @@ command, cwd = client['tor_command'](torrc)
 assert command[0].name == 'tor.exe'
 assert command[-2:] == ['-f', 'torrc']
 assert cwd == torrc.parent
-short = Path('C:/ASCII~1/plastun-data/runtime/torrc')
-client['tor_command'].__globals__['short_path'] = lambda path: short
-command, cwd = client['tor_command'](Path('кириллица/runtime/torrc'))
-assert command[-1] == short and cwd == short.parent
-assert all(str(item).isascii() for item in command[1:])
-assert str(cwd).isascii()
 """], cwd=root, check=True)
 
 
@@ -72,6 +66,8 @@ layout = client['tor_layout']
 g = layout.__globals__
 g['WINDOWS'] = True
 root = Path.cwd()
+alias = root / 'ascii-drive'
+g['ascii_alias'] = lambda path: alias
 g['LIB'] = root / 'bin'
 g['PACKAGED'] = root / 'packaged'
 g['resources'].PACKAGED = g['PACKAGED']
@@ -88,6 +84,9 @@ assert not (ascii_runtime / 'tor-support').exists()
 runtime = root / 'кириллица/runtime'
 runtime.mkdir(parents=True)
 result = layout(runtime, root / 'кириллица/state', updated)
+assert result[0] == alias / 'runtime'
+assert result[1] == alias / 'state'
+assert result[5] == alias / 'runtime/control.authcookie'
 assert all(str(item).isascii() for item in result if item is not None)
 support = runtime / 'tor-support'
 assert (support / 'lyrebird.exe').read_bytes() == b'transport'
@@ -96,6 +95,11 @@ assert (support / 'geoip6').read_bytes() == b'ipv6'
 text = client['core'].tor_config(result[0], result[1], ['obfs4 1.2.3.4:443 ' + '0' * 40],
                                  result[2], result[3], result[4])
 assert text.isascii()
+command, cwd = client['tor_command'](result[0] / 'torrc')
+assert command[-2:] == ['-f', 'torrc']
+assert cwd == result[0]
+assert all(str(item).isascii() for item in command[1:])
+assert str(cwd).isascii()
 """], cwd=root, check=True)
 
 

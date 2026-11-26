@@ -91,6 +91,34 @@ class SourceSettingsTest {
         assertEquals(original, file.readText())
     }
 
+    @Test
+    fun `manual resource update downloads directly without tor`() {
+        val files = directory.newFolder()
+        val paths = paths(files)
+        paths.ensure()
+        assertEquals(null, SourceSettings(paths).save("bridges.txt", "https://example.org/bridges"))
+        val calls = mutableListOf<String>()
+        val payload = (1..5).joinToString("\n", postfix = "\n") {
+            "obfs4 10.0.0.$it:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=abc iat-mode=0"
+        }.toByteArray()
+        val updater = ResourceUpdater(paths, log = {}, torSocks = { null })
+        updater.fetch = { _, socks, _, _ ->
+            calls += socks
+            payload
+        }
+        val resource = ResourceUpdater.Resource(
+            "bridges.txt", ResourceUpdater.Kind.BRIDGES, 0,
+            listOf("https://example.org/bridges"), 1,
+        )
+
+        val result = updater.update(resource)
+
+        assertEquals(listOf(""), calls)
+        assertTrue(result.source.orEmpty().contains("напрямую"))
+        assertTrue(result.changed)
+        assertEquals(5, app.plastun.tor.Bridge.parseAll(paths.resource("bridges.txt").readText()).size)
+    }
+
     private fun paths(files: File): Paths {
         val context = object : ContextWrapper(null) {
             override fun getFilesDir(): File = files
