@@ -28,6 +28,71 @@ class StageDesktopTests(unittest.TestCase):
                            cwd=root / "portable", check=True)
 
 
+    def test_windows_sing_box_config_argument_is_relative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage_core(root, portable=True)
+            subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import runpy
+client = runpy.run_path('plastun.py')
+config = Path('runtime/sing-box.json')
+command, cwd = client['sing_box_command'](config)
+assert command[-1] == config and cwd == client['LIB']
+torrc = Path('runtime/torrc')
+command, cwd = client['tor_command'](torrc)
+assert command[-1] == torrc and cwd == client['LIB']
+client['sing_box_command'].__globals__['WINDOWS'] = True
+command, cwd = client['sing_box_command'](config)
+assert command[0].name == 'sing-box.exe'
+assert command[-2:] == ['-c', 'sing-box.json']
+assert cwd == config.parent
+command, cwd = client['tor_command'](torrc)
+assert command[0].name == 'tor.exe'
+assert command[-2:] == ['-f', 'torrc']
+assert cwd == torrc.parent
+"""], cwd=root, check=True)
+
+
+    def test_windows_tor_runtime_escapes_only_non_ascii_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage_core(root, portable=True)
+            subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import runpy
+client = runpy.run_path('plastun.py')
+layout = client['tor_layout']
+g = layout.__globals__
+g['WINDOWS'] = True
+root = Path.cwd()
+g['LIB'] = root / 'bin'
+g['PACKAGED'] = root / 'packaged'
+g['resources'].PACKAGED = g['PACKAGED']
+(g['LIB']).mkdir()
+(g['LIB'] / 'lyrebird.exe').write_bytes(b'transport')
+(g['PACKAGED'] / 'tor').mkdir(parents=True)
+(g['PACKAGED'] / 'tor/geoip').write_bytes(b'ipv4')
+(g['PACKAGED'] / 'tor/geoip6').write_bytes(b'ipv6')
+updated = root / 'ascii/resources'
+ascii_runtime = root / 'ascii/runtime'
+result = layout(ascii_runtime, root / 'ascii/state', updated)
+assert result[0] == ascii_runtime
+assert not (ascii_runtime / 'tor-support').exists()
+runtime = root / 'кириллица/runtime'
+runtime.mkdir(parents=True)
+result = layout(runtime, root / 'кириллица/state', updated)
+assert all(str(item).isascii() for item in result if item is not None)
+support = runtime / 'tor-support'
+assert (support / 'lyrebird.exe').read_bytes() == b'transport'
+assert (support / 'geoip').read_bytes() == b'ipv4'
+assert (support / 'geoip6').read_bytes() == b'ipv6'
+text = client['core'].tor_config(result[0], result[1], ['obfs4 1.2.3.4:443 ' + '0' * 40],
+                                 result[2], result[3], result[4])
+assert text.isascii()
+"""], cwd=root, check=True)
+
+
     def test_catalog_addition_is_packaged_and_optional_resource_can_be_missing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

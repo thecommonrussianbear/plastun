@@ -181,14 +181,20 @@ ${json(port, key)}
 
 ${'$'}start = @'
 # The phone is the default gateway of the hotspot / USB tethering network.
-${'$'}gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Where-Object { ${'$'}_.NextHop -ne '0.0.0.0' } |
-    Sort-Object RouteMetric | Select-Object -First 1).NextHop
-if (-not ${'$'}gw) { Write-Host 'No default gateway: connect to the phone hotspot or USB tethering'; Read-Host; exit 1 }
-${'$'}utf8 = New-Object System.Text.UTF8Encoding ${'$'}false
-${'$'}cfg = [IO.File]::ReadAllText((Join-Path ${'$'}PSScriptRoot 'config.template.json')).Replace('$GATEWAY', ${'$'}gw)
-[IO.File]::WriteAllText((Join-Path ${'$'}PSScriptRoot 'config.json'), ${'$'}cfg, ${'$'}utf8)
-Write-Host "Plastun: traffic goes through the phone ${'$'}gw. Close this window to stop."
-& (Join-Path ${'$'}PSScriptRoot 'sing-box.exe') run -c (Join-Path ${'$'}PSScriptRoot 'config.json')
+Push-Location -LiteralPath ${'$'}PSScriptRoot
+try {
+    ${'$'}gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Where-Object { ${'$'}_.NextHop -ne '0.0.0.0' } |
+        Sort-Object RouteMetric | Select-Object -First 1).NextHop
+    if (-not ${'$'}gw) { Write-Host 'No default gateway: connect to the phone hotspot or USB tethering'; Read-Host; exit 1 }
+    ${'$'}utf8 = New-Object System.Text.UTF8Encoding ${'$'}false
+    ${'$'}cfg = [IO.File]::ReadAllText((Join-Path ${'$'}PSScriptRoot 'config.template.json')).Replace('$GATEWAY', ${'$'}gw)
+    [IO.File]::WriteAllText((Join-Path ${'$'}PSScriptRoot 'config.json'), ${'$'}cfg, ${'$'}utf8)
+    Write-Host "Plastun: traffic goes through the phone ${'$'}gw. Close this window to stop."
+    # Relative ASCII names avoid lossy native argument conversion in Windows PowerShell.
+    & '.\sing-box.exe' run -c '.\config.json'
+} finally {
+    Pop-Location
+}
 '@
 [IO.File]::WriteAllText((Join-Path ${'$'}dir 'plastun-start.ps1'), ${'$'}start, ${'$'}utf8)
 

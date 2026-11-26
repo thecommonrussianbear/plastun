@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -32,6 +33,37 @@ PROCESS_OPTIONS = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else
 
 def native(name):
     return LIB / (name + ".exe" if WINDOWS else name)
+
+
+def sing_box_command(config, action="run"):
+    # Do not pass a non-ASCII configuration path through a Windows command line.
+    if WINDOWS:
+        return [native("sing-box"), action, "-c", config.name], config.parent
+    return [native("sing-box"), action, "-c", config], LIB
+
+
+def tor_command(config):
+    if WINDOWS:
+        return [native("tor"), "--defaults-torrc", "NUL", "-f", config.name], config.parent
+    return [native("tor"), "--defaults-torrc", "/dev/null", "-f", config], LIB
+
+
+def tor_layout(runtime, state, updated):
+    lyrebird = native("lyrebird")
+    ipv4 = resources.cache_file(updated, "tor/geoip")
+    ipv6 = resources.cache_file(updated, "tor/geoip6")
+    paths = (runtime, state, lyrebird, ipv4, ipv6)
+    if not WINDOWS or all(str(path).isascii() for path in paths):
+        return runtime, state, lyrebird, PACKAGED / "tor", updated, runtime / "control.authcookie"
+
+    # Tor's Windows configuration parser is not reliably Unicode-aware. Stage
+    # its few runtime dependencies under ASCII names and use only relative paths.
+    support = runtime / "tor-support"
+    support.mkdir(exist_ok=True)
+    for source, name in ((lyrebird, "lyrebird.exe"), (ipv4, "geoip"), (ipv6, "geoip6")):
+        shutil.copy2(source, support / name)
+    return (Path("."), Path("../state"), Path("tor-support/lyrebird.exe"), Path("tor-support"),
+            None, Path("control.authcookie"))
 
 
 def administrator():
@@ -103,14 +135,14 @@ def prepare(mode, config):
             rule["tls_fragment"] = policy["anti_dpi"]
     config_file = runtime / "sing-box.json"
     config_file.write_text(json.dumps(sb), encoding="utf-8")
-    torrc = core.tor_config(runtime, state, batches[0], native("lyrebird"), PACKAGED / "tor",
-                            updated, transport)
+    tor_runtime, tor_state, lyrebird, geoip, tor_updated, cookie = tor_layout(runtime, state, updated)
+    torrc = core.tor_config(tor_runtime, tor_state, batches[0], lyrebird, geoip, tor_updated, transport)
     torrc = "\n".join(line for line in torrc.splitlines()
                        if not line.startswith(("SocksPort ", "ControlSocket ", "CookieAuthFile ")))
     torrc += f'\nSocksPort 127.0.0.1:{tor_port} IsolateSOCKSAuth\nControlPort 127.0.0.1:{control_port}\n'
-    torrc += f'CookieAuthFile {json.dumps(str(runtime / "control.authcookie"))}\n'
+    torrc += f'CookieAuthFile {json.dumps(str(cookie))}\n'
     # Tor paths are portable across Windows and POSIX when using forward slashes.
-    torrc = torrc.replace(str(native("lyrebird")), '"' + (native("lyrebird")).as_posix() + '"')
+    torrc = torrc.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
     tor_file = runtime / "torrc"
     tor_file.write_text(torrc, encoding="utf-8")
     return config_file, tor_file, tor_port, control_port, batches, transport
@@ -135,8 +167,8 @@ class Application:
         self.index = 0
         self.last_sample = 0
 
-    def spawn(self, args):
-        child = subprocess.Popen([str(arg) for arg in args], cwd=LIB, stdout=self.log,
+    def spawn(self, args, cwd=LIB):
+        child = subprocess.Popen([str(arg) for arg in args], cwd=cwd, stdout=self.log,
                                  stderr=subprocess.STDOUT, **PROCESS_OPTIONS)
         self.job.add(child)
         self.children.append(child)
@@ -163,10 +195,12 @@ class Application:
         self.job = Job()
         self.log = (DATA / "journal.log").open("w", encoding="utf-8")
         try:
-            self.spawn([native("sing-box"), "run", "-c", config])
+            command, cwd = sing_box_command(config)
+            self.spawn(command, cwd=cwd)
             if transport:
                 self.wait_listener(transport[0])
-            self.spawn([native("tor"), "--defaults-torrc", "NUL" if WINDOWS else "/dev/null", "-f", torrc])
+            command, cwd = tor_command(torrc)
+            self.spawn(command, cwd=cwd)
             if self.mode == "proxy":
                 self.wait_listener(PORT)
                 self.proxy.enable(PORT)
@@ -429,8 +463,10 @@ def main():
     if args.check:
         for mode in ("proxy", "vpn"):
             cfg, torrc, *_ = prepare(mode, config)
-            subprocess.run([native("sing-box"), "check", "-c", cfg], cwd=LIB, check=True)
-            subprocess.run([native("tor"), "--defaults-torrc", "NUL" if WINDOWS else "/dev/null", "-f", torrc, "--verify-config"], cwd=LIB, check=True)
+            command, cwd = sing_box_command(cfg, "check")
+            subprocess.run(command, cwd=cwd, check=True)
+            command, cwd = tor_command(torrc)
+            subprocess.run([*command, "--verify-config"], cwd=cwd, check=True)
         print("Конфигурации System Proxy и TUN проверены")
         return
     if args.smoke:

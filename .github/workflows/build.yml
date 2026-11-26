@@ -1,16 +1,11 @@
 name: Build
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
     inputs:
       release:
-        description: "Release version, e.g. 0.1.0 (creates tag v<version> and a GitHub release); empty = dev build"
-        required: false
-        default: ""
+        description: "Release version in X.Y.Z format (creates tag v<version> and a GitHub release)"
+        required: true
 
 permissions:
   contents: read
@@ -39,22 +34,10 @@ jobs:
         env:
           RELEASE_INPUT: ${{ inputs.release }}
         run: |
-          tag=
-          if [ -n "$RELEASE_INPUT" ]; then
-            [[ "$RELEASE_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
-            version="$RELEASE_INPUT"
-            tag="v$version"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            tag="$GITHUB_REF_NAME"
-          else
-            version="0.1.0-dev.${GITHUB_RUN_NUMBER}"
-          fi
-
+          [[ "$RELEASE_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
+          version="$RELEASE_INPUT"
+          tag="v$version"
           deb_version="$version"
-          if [ -z "$tag" ]; then
-            deb_version="0.1.0~dev.${GITHUB_RUN_NUMBER}"
-          fi
           dpkg --validate-version "$deb_version"
 
           # Version strings do not include the repository or commit hash.
@@ -303,14 +286,18 @@ jobs:
         run: python windows/smoke_test.py
       - name: Check packaged configs
         run: |
-          & .\dist\windows\Plastun.exe --check
+          $unicode = Join-Path (Get-Location) 'build\windows-кириллица'
+          New-Item -ItemType Directory -Force $unicode | Out-Null
+          $exe = Join-Path $unicode 'Plastun.exe'
+          Copy-Item .\dist\windows\Plastun.exe $exe
+          & $exe --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\dist\windows\Plastun.exe --smoke
+          & $exe --smoke
           if ($LASTEXITCODE -ne 0) {
-            Get-Content .\dist\windows\plastun-data\journal.log -ErrorAction SilentlyContinue
+            Get-Content (Join-Path $unicode 'plastun-data\journal.log') -ErrorAction SilentlyContinue
             exit $LASTEXITCODE
           }
-          Remove-Item -Recurse -Force .\dist\windows\plastun-data
+          Remove-Item -Recurse -Force $unicode
           Get-FileHash dist\windows\Plastun.exe -Algorithm SHA256 | Format-List | Out-File dist\windows\SHA256SUMS.txt -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:

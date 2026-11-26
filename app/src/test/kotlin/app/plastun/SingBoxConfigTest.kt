@@ -131,6 +131,14 @@ class SingBoxConfigTest {
     }
 
     @Test
+    fun `computer Windows starter uses ASCII relative config arguments`() {
+        val script = app.plastun.share.PcConfig.windowsScript(40001, SHARE_KEY)
+        assertTrue(script.contains("Push-Location -LiteralPath \$PSScriptRoot"))
+        assertTrue(script.contains("& '.\\sing-box.exe' run -c '.\\config.json'"))
+        assertTrue(!script.contains("run -c (Join-Path"))
+    }
+
+    @Test
     fun `hotspot proxy accepts only 192_168 clients`() {
         val c = JSONObject(SingBoxConfig.build(params.copy(lanProxy = true)))
         val inbound = c.getJSONArray("inbounds").getJSONObject(0)
