@@ -37,14 +37,36 @@ class SingBoxConfigTest {
         File(dir, "sing-box-lanproxy.json").writeText(
             SingBoxConfig.build(params.copy(lanProxy = true, share = SingBoxConfig.Share(40001, SHARE_KEY))),
         )
-        // White-list mode with every usable link of the bundled igareck lists (when fetched).
+        // A stable, full-size whitelist group must not depend on today's public subscription.
+        val whitelist = List(12) { i ->
+            app.plastun.vpn.VlessLink.parse(
+                "vless://11111111-2222-3333-4444-555555555555@host-$i.example:443?security=tls&type=tcp",
+                "wl-$i",
+            )!!
+        }
+        val whitelistJson = SingBoxConfig.build(
+            params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"), whitelist = whitelist),
+        )
+        File(dir, "sing-box-whitelist.json").writeText(whitelistJson)
+        val outbounds = JSONObject(whitelistJson).getJSONArray("outbounds")
+        val group = (0 until outbounds.length()).map { outbounds.getJSONObject(it) }.first { it.optString("tag") == "wl" }
+        assertEquals(whitelist.size, group.getJSONArray("outbounds").length())
+
+        // Also expose every usable bundled link for external validation, without testing remote data here.
         val bundled = File("../build/bundled-assets/bundled/whitelist-vless.txt")
+        val bundledConfig = File(dir, "sing-box-whitelist-bundled.json")
+        bundledConfig.delete()
         if (bundled.exists()) {
-            val outbounds = bundled.readLines().mapIndexedNotNull { i, l -> app.plastun.vpn.VlessLink.parse(l, "wl-$i") }
-            assertTrue("no usable VLESS links", outbounds.size >= 10)
-            File(dir, "sing-box-whitelist.json").writeText(
-                SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"), whitelist = outbounds)),
-            )
+            val bundledOutbounds = bundled.readLines().mapIndexedNotNull { i, l ->
+                app.plastun.vpn.VlessLink.parse(l, "wl-$i")
+            }
+            if (bundledOutbounds.isNotEmpty()) {
+                bundledConfig.writeText(
+                    SingBoxConfig.build(
+                        params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"), whitelist = bundledOutbounds),
+                    ),
+                )
+            }
         }
         File(dir, "pc.json").writeText(app.plastun.share.PcConfig.json(40001, SHARE_KEY))
         File(dir, "plastun-linux.sh").writeText(app.plastun.share.PcConfig.linuxScript(40001, SHARE_KEY))
