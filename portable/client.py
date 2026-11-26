@@ -22,7 +22,7 @@ import resources
 from vless import outbound
 if os.name == "nt":
     import msvcrt
-    from platform_win import Job, Proxy
+    from platform_win import Job, Proxy, short_path
 else:
     import fcntl
     from platform_linux import Job, Proxy
@@ -44,6 +44,10 @@ def sing_box_command(config, action="run"):
 
 def tor_command(config):
     if WINDOWS:
+        if not str(config).isascii():
+            # Tor expands torrc to an absolute ANSI path even when given a relative name.
+            config = short_path(config)
+            return [native("tor"), "--defaults-torrc", "NUL", "-f", config], config.parent
         return [native("tor"), "--defaults-torrc", "NUL", "-f", config.name], config.parent
     return [native("tor"), "--defaults-torrc", "/dev/null", "-f", config], LIB
 

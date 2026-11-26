@@ -51,6 +51,12 @@ command, cwd = client['tor_command'](torrc)
 assert command[0].name == 'tor.exe'
 assert command[-2:] == ['-f', 'torrc']
 assert cwd == torrc.parent
+short = Path('C:/ASCII~1/plastun-data/runtime/torrc')
+client['tor_command'].__globals__['short_path'] = lambda path: short
+command, cwd = client['tor_command'](Path('кириллица/runtime/torrc'))
+assert command[-1] == short and cwd == short.parent
+assert all(str(item).isascii() for item in command[1:])
+assert str(cwd).isascii()
 """], cwd=root, check=True)
 
 

@@ -7,6 +7,26 @@ from pathlib import Path
 import winreg
 
 
+def short_path(path):
+    """Return an ASCII 8.3 path for native programs with ANSI-only path handling."""
+    source = str(Path(path).resolve())
+    if source.isascii():
+        return Path(source)
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetShortPathNameW.argtypes = [W.LPCWSTR, W.LPWSTR, W.DWORD]
+    api.GetShortPathNameW.restype = W.DWORD
+    size = api.GetShortPathNameW(source, None, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size)
+    if not api.GetShortPathNameW(source, buffer, size):
+        raise ctypes.WinError(ctypes.get_last_error())
+    result = Path(buffer.value)
+    if not str(result).isascii():
+        raise ValueError("Windows не предоставила короткий ASCII-путь. Включите 8.3-имена для этого тома.")
+    return result
+
+
 class BasicLimits(ctypes.Structure):
     _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
                 ("LimitFlags", W.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),

@@ -6,9 +6,14 @@ import sys
 import tempfile
 import time
 
-from platform_win import Job, Proxy
+from platform_win import Job, Proxy, short_path
 
 with tempfile.TemporaryDirectory() as temp:
+    unicode_directory = Path(temp) / "кириллица"
+    unicode_directory.mkdir()
+    assert str(short_path(unicode_directory)).isascii()
+    assert short_path(unicode_directory).is_dir()
+
     proxy = Proxy(Path(temp))
     proxy.enable(12334)
     assert proxy.path.is_file()
