@@ -84,11 +84,11 @@ In the desktop interface, press `Enter` to connect or disconnect, `M` to switch 
 
 **System Proxy** listens on `127.0.0.1:12334` for HTTP and SOCKS5. On Linux, automatic configuration uses GSettings and a user D-Bus session. On Windows, it uses the current user's proxy settings. Under i3, you can configure apps that do not use GSettings to connect to this address manually. **TUN** changes system routes and requires elevated privileges. To use it with the AppImage, run the file with `sudo`.
 
-Tor carries TCP traffic. Plastun rejects QUIC for destinations routed through Tor so apps can fall back to TCP. Other UDP traffic goes directly. On Android, an app set to **TOR** sends all of its external traffic through Tor, including Russian destinations; private and local network addresses remain direct. An app set to **DIRECT** bypasses the VPN entirely. Desktop TUN behavior after a crash has yet to be verified in end-to-end testing.
+Tor carries TCP traffic. Plastun rejects QUIC for destinations routed through Tor so apps can fall back to TCP. Other UDP traffic goes directly by default; **Strict UDP** rejects it instead. **LAN access** controls whether private and local addresses may bypass Tor. On Android, an app set to **TOR** sends external TCP through Tor, including Russian destinations, while its UDP is rejected. **DIRECT** bypasses the VPN entirely, and **BLOCK** rejects both traffic and DNS before DNS hijacking. Desktop TUN supports the same `block` process rule. Desktop TUN behavior after a crash has yet to be verified in end-to-end testing.
 
 ## Configuration
 
-- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, computer sharing, resource sources, and system information.
+- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recorded Tor bootstrap outcomes and never reorders custom bridges. **New Tor circuits** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
 - **DEB.** In the Resources tab, press `U` to download updates or `E` to configure mirrors. System Proxy reads `${XDG_CONFIG_HOME:-~/.config}/plastun/sources.json`. TUN reads `/etc/plastun/sources.json`.
 - **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `E` to open settings or `U` to download updates.
 
@@ -100,6 +100,11 @@ Example desktop configuration:
   "whitelist": false,
   "custom_only": false,
   "obfuscated_only": false,
+  "strict_udp": false,
+  "allow_lan": true,
+  "applications": {
+    "/usr/bin/example": "block"
+  },
   "mirrors": {
     "bridges.txt": ["https://mirror.example.net/tor/bridges.txt"]
   }

@@ -33,9 +33,10 @@ class AppRulesTest {
     fun `rule updates replace the file and remove the temporary copy`() {
         val files = directory.newFolder()
         val rules = rules(files)
-        rules.update(mapOf("one" to AppRules.Mode.DIRECT, "two" to AppRules.Mode.TOR))
+        rules.update(mapOf("one" to AppRules.Mode.DIRECT, "two" to AppRules.Mode.TOR, "three" to AppRules.Mode.BLOCK))
         rules.update(mapOf("one" to AppRules.Mode.RULES))
-        assertEquals(mapOf("two" to AppRules.Mode.TOR), rules.all())
+        assertEquals(mapOf("two" to AppRules.Mode.TOR, "three" to AppRules.Mode.BLOCK), rules.all())
+        assertEquals(listOf("three"), rules.packages(AppRules.Mode.BLOCK))
         assertFalse(File(files, "settings/apps.json.tmp").exists())
     }
 
@@ -121,6 +122,38 @@ class OptionsTest {
             }
         } finally {
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `network policy persists and snapshot has compatible defaults`() {
+        val settings = directory.newFolder()
+        val defaults = Options(settings).snapshot()
+        assertFalse(defaults.strictUdp)
+        assertTrue(defaults.allowLan)
+        assertTrue(defaults.captivePortalBypass)
+        assertTrue(defaults.adaptiveBridges)
+
+        val options = Options(settings)
+        options.strictUdp = true
+        options.allowLan = false
+        options.captivePortalBypass = false
+        options.adaptiveBridges = false
+        val saved = Options(settings).snapshot()
+        assertTrue(saved.strictUdp)
+        assertFalse(saved.allowLan)
+        assertFalse(saved.captivePortalBypass)
+        assertFalse(saved.adaptiveBridges)
+    }
+
+    @Test
+    fun `network policy rejects wrong types without replacing the file`() {
+        for (key in listOf("strict_udp", "allow_lan", "captive_portal", "adaptive_bridges")) {
+            val settings = directory.newFolder()
+            val original = """{"$key":"true"}"""
+            val file = File(settings, "options.json").apply { writeText(original) }
+            assertThrows(IOException::class.java) { Options(settings).snapshot() }
+            assertEquals(original, file.readText())
         }
     }
 

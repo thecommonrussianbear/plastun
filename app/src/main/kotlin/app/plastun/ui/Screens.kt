@@ -161,6 +161,9 @@ private fun ScreenColumn(content: @Composable androidx.compose.foundation.layout
 @Composable
 private fun HomeScreen(status: CoreStatus) {
     val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(Paths(context)) }
+    val strictUdp = remember { runCatching { options.strictUdp }.getOrDefault(false) }
+    val allowLan = remember { runCatching { options.allowLan }.getOrDefault(true) }
     val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) CoreService.start(context)
     }
@@ -230,11 +233,23 @@ private fun HomeScreen(status: CoreStatus) {
             )
         }
 
+        if (status.connected) {
+            PixelButton(
+                "Новые цепочки Tor",
+                {
+                    context.sendBroadcast(Intent(CoreService.ACTION_NEW_IDENTITY).setPackage(context.packageName))
+                    Toast.makeText(context, "Запрос отправлен; результат — в журнале", Toast.LENGTH_SHORT).show()
+                },
+                Modifier.fillMaxWidth(),
+            )
+        }
+
         PixelPanel("МАРШРУТЫ") {
-            RouteLine("RU-домены, RU-IP, локальная сеть", "НАПРЯМУЮ")
+            RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
+            RouteLine("локальная сеть", if (allowLan) "НАПРЯМУЮ" else "БЛОК")
             RouteLine("всё остальное (TCP)", "TOR")
             RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
-            RouteLine("прочий UDP", "НАПРЯМУЮ")
+            RouteLine("прочий UDP", if (strictUdp) "БЛОК" else "НАПРЯМУЮ")
             Text("выходы TOR в RU/BY исключены", style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -457,6 +472,8 @@ private fun SettingsScreen() {
         AntiDpiPanel(paths)
         WhitelistPanel(paths)
         CustomBridgesPanel(paths)
+        NetworkPolicyPanel(paths)
+        AlwaysOnPanel()
         SettingsSection("РАЗДАЧА И ДОСТУП") {
             SharePanel(paths)
             LanProxyPanel(paths)
@@ -720,6 +737,90 @@ private fun SourceEditor(settings: SourceSettings, name: String, label: String) 
                 height = 40.dp,
             )
         }
+    }
+}
+
+@Composable
+private fun NetworkPolicyPanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember { app.plastun.core.Options(paths) }
+    fun changed() = context.sendBroadcast(
+        Intent(CoreService.ACTION_NETWORK_POLICY_CHANGED).setPackage(context.packageName),
+    )
+    SettingsSection("ЗАЩИТА И МАРШРУТИЗАЦИЯ") {
+        PolicySwitch(
+            "СТРОГИЙ UDP",
+            "Блокировать зарубежный UDP вместо выхода напрямую. QUIC блокируется всегда; приложениям может понадобиться TCP.",
+            remember { runCatching { options.strictUdp }.getOrDefault(false) },
+            { options.strictUdp = it }, ::changed,
+        )
+        PolicySwitch(
+            "ДОСТУП К LAN",
+            "Разрешить локальные адреса напрямую. Выключите, чтобы приложения в туннеле не видели роутер и устройства сети.",
+            remember { runCatching { options.allowLan }.getOrDefault(true) },
+            { options.allowLan = it }, ::changed,
+        )
+        PolicySwitch(
+            "ВХОД В CAPTIVE PORTAL",
+            "Когда Android обнаружит портал, временно пустить только системное окно авторизации вне VPN.",
+            remember { runCatching { options.captivePortalBypass }.getOrDefault(true) },
+            { options.captivePortalBypass = it }, ::changed,
+        )
+        PolicySwitch(
+            "АДАПТИВНЫЕ МОСТЫ",
+            "Ставить скачанные наборы с успешным bootstrap Tor выше; неудачные — ниже. Порядок своих мостов не меняется.",
+            remember { runCatching { options.adaptiveBridges }.getOrDefault(true) },
+            { options.adaptiveBridges = it }, ::changed,
+        )
+    }
+}
+
+@Composable
+private fun PolicySwitch(
+    title: String,
+    description: String,
+    initial: Boolean,
+    save: (Boolean) -> Unit,
+    changed: () -> Unit,
+) {
+    val context = LocalContext.current
+    var on by remember { mutableStateOf(initial) }
+    PixelPanel(title, accent = if (on) Px.GreenDim else Px.Border) {
+        Text(description, style = MaterialTheme.typography.bodySmall)
+        PixelButton(
+            if (on) "Выключить" else "Включить",
+            {
+                if (saveOption(context) { save(!on) }) {
+                    on = !on
+                    changed()
+                }
+            },
+            Modifier.fillMaxWidth(),
+            kind = PixelButtonKind.SECONDARY,
+            height = 40.dp,
+        )
+    }
+}
+
+@Composable
+private fun AlwaysOnPanel() {
+    val context = LocalContext.current
+    PixelPanel("ЗАЩИТА ОТ УТЕЧЕК ПРИ ОТКЛЮЧЕНИИ") {
+        Text(
+            "В системных настройках VPN включите «Постоянная VPN» и «Блокировать соединения без VPN». " +
+                "Тогда Android не выпустит трафик наружу при остановке или перезапуске Plastun.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PixelButton(
+            "Системные настройки VPN",
+            {
+                runCatching {
+                    context.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
+                }.onFailure { Toast.makeText(context, "Настройки VPN недоступны", Toast.LENGTH_LONG).show() }
+            },
+            Modifier.fillMaxWidth(),
+            height = 40.dp,
+        )
     }
 }
 

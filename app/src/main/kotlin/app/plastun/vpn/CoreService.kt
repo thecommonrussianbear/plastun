@@ -36,6 +36,7 @@ import app.plastun.core.libbox.SetupOptions
 import app.plastun.core.libbox.SystemProxyStatus
 import app.plastun.tor.Bridge
 import app.plastun.tor.BridgeSelector
+import app.plastun.tor.BridgeStats
 import app.plastun.tor.Lyrebird
 import app.plastun.tor.TorConfig
 import app.plastun.tor.TorController
@@ -109,6 +110,24 @@ class CoreService : VpnService() {
                     }
                 }
                 ACTION_APPS_CHANGED -> scope.launch { reloadSingBox("per-app rules changed") }
+                ACTION_NETWORK_POLICY_CHANGED -> scope.launch {
+                    runCatching {
+                        val snapshot = options.snapshot()
+                        strictUdp = snapshot.strictUdp
+                        allowLan = snapshot.allowLan
+                        captivePortalBypass = snapshot.captivePortalBypass
+                        adaptiveBridges = snapshot.adaptiveBridges
+                        bridgeLock.withLock {
+                            val batches = loadBridgeBatches(snapshot)
+                            if (batches.isNotEmpty()) replaceBridgeBatches(batches)
+                        }
+                        reloadSingBox("network policy changed")
+                    }.onFailure { tor.logError("cannot apply network policy: $it") }
+                }
+                ACTION_NEW_IDENTITY -> scope.launch {
+                    val accepted = if (tor.state.value.ready) tor.newIdentity() else false
+                    tor.note("new Tor circuits requested: ${if (accepted) "accepted" else "unavailable"}")
+                }
                 ACTION_SHARE_CHANGED -> scope.launch {
                     try {
                         val snapshot = options.snapshot()
@@ -134,7 +153,7 @@ class CoreService : VpnService() {
         tor = TorController(this, paths.torLog)
         monitor = DefaultNetworkMonitor(this, log = { tor.note(it) }) { network ->
             runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }
-            onIpv6Changed()
+            onNetworkChanged()
         }
         platform = CorePlatform(this, monitor) { tor.note(it) }
         guardTorServiceThreads()
@@ -146,6 +165,8 @@ class CoreService : VpnService() {
                 addAction(ACTION_APPS_CHANGED)
                 addAction(ACTION_BRIDGES_CHANGED)
                 addAction(ACTION_SHARE_CHANGED)
+                addAction(ACTION_NETWORK_POLICY_CHANGED)
+                addAction(ACTION_NEW_IDENTITY)
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
@@ -159,6 +180,9 @@ class CoreService : VpnService() {
         scope.launch {
             tor.state.map { it.ready }.distinctUntilChanged().collect { ready ->
                 dispatch(if (ready) CoreEvent.TorReady else CoreEvent.TorLost)
+                if (ready) bridgeLock.withLock {
+                    bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = true) }
+                }
             }
         }
         // tor stopped by itself while the VPN runs: start everything again in a new process.
@@ -233,12 +257,16 @@ class CoreService : VpnService() {
             try {
                 val snapshot = options.snapshot()
                 val (antiDpi, whitelistMode) = (snapshot.antiDpi to snapshot.whitelistMode).also { connectOptions = it }
+                strictUdp = snapshot.strictUdp
+                allowLan = snapshot.allowLan
+                captivePortalBypass = snapshot.captivePortalBypass
+                adaptiveBridges = snapshot.adaptiveBridges
                 BundledResources.install(this@CoreService, paths)
 
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
                 whitelist = if (whitelistMode) loadWhitelist() else emptyList()
                 if (whitelistMode) check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
-                val batches = loadBridgeBatches()
+                val batches = loadBridgeBatches(snapshot)
                 check(batches.isNotEmpty()) {
                     when {
                         snapshot.customBridgesOnly -> "включено «только свои мосты», но своих мостов нет"
@@ -281,7 +309,7 @@ class CoreService : VpnService() {
                 // Stopped while sing-box was starting: the stop tears everything down.
                 if (!dispatch(CoreEvent.VpnUp)) return@launch
                 // The network may have changed while sing-box was starting.
-                onIpv6Changed()
+                onNetworkChanged()
 
                 paths.torSocks.delete()
                 paths.torDaemonLog.delete()
@@ -347,6 +375,7 @@ class CoreService : VpnService() {
                 val t = tor.state.value
                 if (phase.finishing || !t.running || t.ready) return@withLock
                 if (android.os.SystemClock.elapsedRealtime() - t.lastProgressAt < STALL_MS) return@withLock
+                bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = false) }
                 val next = (batchIndex + 1) % bridgeBatches.size
                 applyBridgeBatch(next)
             }
@@ -377,15 +406,17 @@ class CoreService : VpnService() {
      * ones, unless the user chose to use only their own. In white-list mode only
      * pluggable-transport bridges (they go through VLESS; vanilla ones cannot).
      */
-    private fun loadBridgeBatches(): List<List<Bridge>> {
+    private fun loadBridgeBatches(snapshot: Options.Snapshot = options.snapshot()): List<List<Bridge>> {
         fun usable(b: Bridge) = whitelist.isEmpty() || !b.isVanilla
         val own = CustomBridges(paths).bridges().filter(::usable)
+        // Explicit user order always wins over learned statistics.
         val ownBatches = BridgeSelector.batches(own)
         customBatchCount = ownBatches.size
-        if (options.snapshot().customBridgesOnly) return ownBatches
+        if (snapshot.customBridgesOnly) return ownBatches
         val downloaded = Bridge.parseAll(paths.resource(BundledResources.BRIDGES).readText())
             .filter { usable(it) && it !in own }
-        return ownBatches + BridgeSelector.batches(downloaded)
+        val downloadedBatches = bridgeStats.prioritize(BridgeSelector.batches(downloaded), snapshot.adaptiveBridges)
+        return ownBatches + downloadedBatches
     }
 
     private var customBatchCount = 0
@@ -404,6 +435,19 @@ class CoreService : VpnService() {
 
     private val appRules by lazy { AppRules(paths) }
     private val options by lazy { Options(paths) }
+    private val bridgeStats by lazy { BridgeStats(java.io.File(paths.settings, "bridge-stats.json")) }
+
+    @Volatile
+    private var strictUdp = false
+
+    @Volatile
+    private var allowLan = true
+
+    @Volatile
+    private var captivePortalBypass = true
+
+    @Volatile
+    private var adaptiveBridges = true
 
     @Volatile
     private var ptProxy: SingBoxConfig.PtProxy? = null
@@ -631,10 +675,19 @@ class CoreService : VpnService() {
     @Volatile
     private var configIpv6 = false
 
-    /** Rebuilds the sing-box config when the network gains or loses IPv6 (e.g. Wi-Fi ↔ LTE). */
-    private fun onIpv6Changed() {
-        if (!phase.vpnUp || monitor.hasIpv6 == configIpv6) return
-        scope.launch { reloadSingBox("network IPv6 is now ${monitor.hasIpv6}") }
+    @Volatile
+    private var configCaptivePortal = false
+
+    /** Rebuilds when IPv6 or the system captive-portal state changes. */
+    private fun onNetworkChanged() {
+        if (!phase.vpnUp) return
+        val captive = captivePortalBypass && monitor.captivePortal
+        if (monitor.hasIpv6 == configIpv6 && captive == configCaptivePortal) return
+        scope.launch {
+            reloadSingBox(
+                "network IPv6=${monitor.hasIpv6}, captive portal bypass=${captivePortalBypass && monitor.captivePortal}",
+            )
+        }
     }
 
     private fun singBoxConfig(): String = SingBoxConfig.build(
@@ -643,15 +696,21 @@ class CoreService : VpnService() {
             geoipRu = paths.resource(BundledResources.GEOIP_RU).absolutePath,
             geositeRu = paths.resource(BundledResources.GEOSITE_RU).absolutePath,
             geositeRuInside = paths.resource(BundledResources.GEOSITE_RU_INSIDE).absolutePath,
-            excludedPackages = listOf(packageName) + appRules.packages(AppRules.Mode.DIRECT),
+            excludedPackages = (
+                listOf(packageName) + appRules.packages(AppRules.Mode.DIRECT) +
+                    if (captivePortalBypass && monitor.captivePortal) CAPTIVE_PORTAL_PACKAGES else emptyList()
+                ).distinct(),
             torPackages = appRules.packages(AppRules.Mode.TOR),
+            blockedPackages = appRules.packages(AppRules.Mode.BLOCK),
+            strictUdp = strictUdp,
+            allowLan = allowLan,
             logFile = paths.singBoxLog.absolutePath,
             // Release: errors only, no list of visited sites on the phone.
             // Debug (and the emulator test): every connection and its route.
             logLevel = if (BuildConfig.DEBUG) "info" else "error",
             cacheFile = java.io.File(paths.singBox, "cache.db").absolutePath,
             ipv6 = monitor.hasIpv6.also { configIpv6 = it },
-            ptProxy = ptProxy,
+            ptProxy = ptProxy.also { configCaptivePortal = captivePortalBypass && monitor.captivePortal },
             whitelist = whitelist,
             share = share,
             lanProxy = lanProxy,
@@ -782,6 +841,14 @@ class CoreService : VpnService() {
         const val ACTION_APPS_CHANGED = "app.plastun.action.APPS_CHANGED"
         const val ACTION_BRIDGES_CHANGED = "app.plastun.action.BRIDGES_CHANGED"
         const val ACTION_SHARE_CHANGED = "app.plastun.action.SHARE_CHANGED"
+        const val ACTION_NETWORK_POLICY_CHANGED = "app.plastun.action.NETWORK_POLICY_CHANGED"
+        const val ACTION_NEW_IDENTITY = "app.plastun.action.NEW_IDENTITY"
+        private val CAPTIVE_PORTAL_PACKAGES = listOf(
+            "com.android.captiveportallogin",
+            "com.android.networkstack",
+            "com.android.networkstack.tethering",
+            "com.google.android.networkstack",
+        )
         private const val EXTRA_SOURCE = "source"
         private const val TAG = "CoreService"
         private const val CHANNEL_ID = "core"

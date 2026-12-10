@@ -8,13 +8,14 @@ import org.json.JSONObject
  * Generates the sing-box configuration.
  *
  * Routing, in order:
- *  1. DNS queries from apps are answered by sing-box itself (hijack-dns).
- *  2. Local networks go direct, including for apps explicitly assigned to Tor.
- *  3. Apps explicitly assigned to Tor use it for external destinations, Russian ones too.
- *  4. Russian domains (TLD and geosite lists) and Russian IPs (geoip) go direct.
- *  5. QUIC to everything else is rejected, so apps fall back to TCP via Tor.
- *  6. Other UDP goes direct: Tor cannot carry UDP.
- *  7. Everything else goes to Tor.
+ *  1. Apps assigned to BLOCK are rejected before DNS hijacking.
+ *  2. DNS queries from apps are answered by sing-box itself (hijack-dns).
+ *  3. Local networks go direct or are rejected, according to allowLan.
+ *  4. Apps explicitly assigned to Tor use it for external TCP, Russian ones too; their UDP is rejected.
+ *  5. Russian domains (TLD and geosite lists) and Russian IPs (geoip) go direct.
+ *  6. QUIC to everything else is rejected, so apps fall back to TCP via Tor.
+ *  7. Other UDP goes direct or is rejected, according to strictUdp.
+ *  8. Everything else goes to Tor.
  *
  * DNS: Russian names are resolved by a Russian resolver, directly. Every other
  * name gets a fake IP (A/AAAA) or an empty answer (other types); sing-box maps it back to the name and hands the name to
@@ -58,8 +59,14 @@ object SingBoxConfig {
         val geositeRuInside: String,
         /** Apps that bypass the tunnel entirely; must contain this app. */
         val excludedPackages: List<String>,
-        /** Apps whose external traffic goes through tor, Russian sites included; local networks stay direct. */
+        /** Apps whose external TCP goes through tor, Russian sites included; UDP is rejected. */
         val torPackages: List<String> = emptyList(),
+        /** Apps whose traffic and DNS are rejected. */
+        val blockedPackages: List<String> = emptyList(),
+        /** Reject non-Russian UDP instead of sending it outside Tor. */
+        val strictUdp: Boolean = SharedPolicy.STRICT_UDP,
+        /** Whether private/local addresses may bypass Tor. */
+        val allowLan: Boolean = SharedPolicy.ALLOW_LAN,
         /** Anti-DPI SOCKS entry for lyrebird's bridge connections, or null. */
         val ptProxy: PtProxy? = null,
         /** White-list mode: VLESS outbounds that carry lyrebird's bridge connections. */
@@ -227,18 +234,34 @@ object SingBoxConfig {
                         )
                     }
                 ),
+                // BLOCK precedes DNS hijacking: a blocked app must not even resolve names.
+                *(
+                    if (p.blockedPackages.isEmpty()) emptyArray()
+                    else arrayOf(obj("package_name" to arr(*p.blockedPackages.toTypedArray()), "action" to "reject"))
+                ),
                 obj("action" to "sniff"),
                 obj("protocol" to "dns", "action" to "hijack-dns"),
-                obj("ip_is_private" to true, "outbound" to "direct"),
+                // The fake IPv6 range is inside fc00::/7: it is not a LAN destination.
+                *(
+                    if (p.allowLan) emptyArray()
+                    else arrayOf(obj("ip_cidr" to arr(*FAKEIP_RANGES.toTypedArray()), "outbound" to "tor"))
+                ),
+                if (p.allowLan) obj("ip_is_private" to true, "outbound" to "direct")
+                else obj("ip_is_private" to true, "action" to "reject"),
                 // Per-app choice "always through tor" comes before the Russian rules.
+                // Tor cannot carry UDP, so do not leak it directly for these apps.
                 *(
                     if (p.torPackages.isEmpty()) emptyArray()
-                    else arrayOf(obj("package_name" to arr(*p.torPackages.toTypedArray()), "outbound" to "tor"))
+                    else arrayOf(
+                        obj("package_name" to arr(*p.torPackages.toTypedArray()), "network" to "udp", "action" to "reject"),
+                        obj("package_name" to arr(*p.torPackages.toTypedArray()), "outbound" to "tor"),
+                    )
                 ),
                 obj("domain_suffix" to arr(*RU_DOMAIN_SUFFIXES.toTypedArray()), "outbound" to "direct"),
                 obj("rule_set" to arr("geosite-ru", "geosite-ru-inside", "geoip-ru"), "outbound" to "direct"),
                 obj("network" to "udp", "port" to 443, "action" to "reject"),
-                obj("network" to "udp", "outbound" to "direct"),
+                if (p.strictUdp) obj("network" to "udp", "action" to "reject")
+                else obj("network" to "udp", "outbound" to "direct"),
             ),
             "final" to "tor",
             "auto_detect_interface" to true,

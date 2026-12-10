@@ -12,10 +12,11 @@ import java.util.Locale
  *    enters the tunnel; banks and government apps prefer that).
  *  - [Mode.TOR]: external traffic goes through tor, Russian sites too; local
  *    networks stay direct like they do for every app.
+ *  - [Mode.BLOCK]: all traffic, including DNS, is rejected inside the tunnel.
  *  - [Mode.RULES] (default): Russian traffic direct, the rest through tor.
  */
 class AppRules(paths: Paths) {
-    enum class Mode { RULES, DIRECT, TOR }
+    enum class Mode { RULES, DIRECT, TOR, BLOCK }
 
     private val file = File(paths.settings, "apps.json")
 

@@ -198,10 +198,12 @@ class SingBoxConfigTest {
         val c = JSONObject(SingBoxConfig.build(params.copy(torPackages = listOf("com.termux"))))
         val rules = c.getJSONObject("route").getJSONArray("rules")
         val texts = (0 until rules.length()).map { rules.getJSONObject(it).toString() }
-        val app = texts.indexOfFirst { it.contains("com.termux") }
+        val app = texts.indexOfFirst { it.contains("com.termux") && it.contains("\"outbound\":\"tor\"") }
+        val udp = texts.indexOfFirst { it.contains("com.termux") && it.contains("\"network\":\"udp\"") }
         val ru = texts.indexOfFirst { it.contains("geoip-ru") }
         assertTrue(app in 0 until ru)
-        assertTrue(texts[app].contains("\"outbound\":\"tor\""))
+        assertTrue(udp in 0 until app)
+        assertTrue(texts[udp].contains("\"action\":\"reject\""))
         // No package rule at all when nothing is chosen.
         assertTrue(!json.contains("package_name"))
     }
@@ -231,6 +233,49 @@ class SingBoxConfigTest {
     }
 
     @Test
+    fun `strict UDP is opt in and rejects the remaining UDP`() {
+        fun lastUdp(strict: Boolean): JSONObject {
+            val rules = JSONObject(SingBoxConfig.build(params.copy(strictUdp = strict)))
+                .getJSONObject("route").getJSONArray("rules")
+            return rules.getJSONObject(rules.length() - 1)
+        }
+        assertEquals("direct", lastUdp(false).getString("outbound"))
+        assertEquals("reject", lastUdp(true).getString("action"))
+        File("build/test-config").mkdirs()
+        File("build/test-config/sing-box-strict-udp.json")
+            .writeText(SingBoxConfig.build(params.copy(strictUdp = true)))
+    }
+
+    @Test
+    fun `LAN access can be blocked without changing russian routes`() {
+        val allowed = config.getJSONObject("route").getJSONArray("rules").toString()
+        assertTrue(allowed.contains("\"ip_is_private\":true,\"outbound\":\"direct\""))
+        val blocked = JSONObject(SingBoxConfig.build(params.copy(allowLan = false)))
+        val rules = blocked.getJSONObject("route").getJSONArray("rules")
+        assertTrue(rules.toString().contains("\"ip_is_private\":true,\"action\":\"reject\""))
+        val fake = (0 until rules.length()).indexOfFirst { rules.getJSONObject(it).has("ip_cidr") }
+        val lan = (0 until rules.length()).indexOfFirst { rules.getJSONObject(it).has("ip_is_private") }
+        assertTrue("fake IPv6 must not be treated as LAN", fake in 0 until lan)
+        assertEquals("tor", rules.getJSONObject(fake).getString("outbound"))
+        File("build/test-config").mkdirs()
+        File("build/test-config/sing-box-no-lan.json").writeText(blocked.toString(2))
+    }
+
+    @Test
+    fun `blocked apps are rejected before sniff and DNS hijack`() {
+        val rules = JSONObject(SingBoxConfig.build(params.copy(blockedPackages = listOf("com.blocked"))))
+            .getJSONObject("route").getJSONArray("rules")
+        val blocked = rules.getJSONObject(0)
+        assertEquals("com.blocked", blocked.getJSONArray("package_name").getString(0))
+        assertEquals("reject", blocked.getString("action"))
+        assertEquals("sniff", rules.getJSONObject(1).getString("action"))
+        assertEquals("hijack-dns", rules.getJSONObject(2).getString("action"))
+        File("build/test-config").mkdirs()
+        File("build/test-config/sing-box-blocked-app.json")
+            .writeText(SingBoxConfig.build(params.copy(blockedPackages = listOf("com.blocked"))))
+    }
+
+    @Test
     fun `foreign names get fake IPs, russian names a russian resolver`() {
         val dns = config.getJSONObject("dns")
         val rules = dns.getJSONArray("rules")
@@ -248,6 +293,4 @@ class SingBoxConfigTest {
         val withV6 = JSONObject(SingBoxConfig.build(params.copy(ipv6 = true)))
         assertEquals("dns-ru", withV6.getJSONObject("dns").getJSONArray("rules").getJSONObject(0).getString("server"))
         assertTrue(!withV6.toString().contains("\"strategy\""))
-        assertTrue(!config.toString().contains("\"strategy\""))
-    }
-}
+        assertTrue(!config.to

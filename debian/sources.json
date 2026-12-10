@@ -3,5 +3,9 @@
   "custom_only": false,
   "anti_dpi": true,
   "whitelist": false,
+  "strict_udp": false,
+  "allow_lan": true,
+  "captive_portal": true,
+  "adaptive_bridges": true,
   "mirrors": {}
 }

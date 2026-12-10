@@ -33,6 +33,28 @@ class RunTests(unittest.TestCase):
             route(ZERO, "00", "lo") + route(ZERO, "00", "plastun0") + route("fe80" + "0" * 28, "40", "wlan0"))))
         self.assertFalse(run.has_ipv6(Path("/nonexistent/ipv6_route")))
 
+    def test_network_policy_controls_udp_and_lan(self):
+        def rules(policy):
+            return run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), policy=policy)["route"]["rules"]
+        default = rules({})
+        self.assertIn({"network": "udp", "outbound": "direct"}, default)
+        self.assertIn({"ip_is_private": True, "outbound": "direct"}, default)
+        strict = rules({"strict_udp": True, "allow_lan": False})
+        self.assertIn({"network": "udp", "action": "reject"}, strict)
+        self.assertIn({"ip_is_private": True, "action": "reject"}, strict)
+        self.assertNotIn({"network": "udp", "outbound": "direct"}, strict)
+        self.assertLess(strict.index({"ip_cidr": run.FAKEIP_RANGES, "outbound": "tor"}),
+                        strict.index({"ip_is_private": True, "action": "reject"}))
+
+    def test_blocked_process_is_rejected_before_dns_hijack(self):
+        policy = {"applications": {"/usr/bin/blocked": "block", "/usr/bin/curl": "tor"}}
+        rules = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), policy=policy)["route"]["rules"]
+        blocked = rules[0]
+        self.assertEqual(["/usr/bin/blocked"], blocked["process_path"])
+        self.assertEqual("reject", blocked["action"])
+        self.assertEqual("sniff", rules[1]["action"])
+        self.assertEqual("hijack-dns", rules[2]["action"])
+
     def test_russian_aaaa_only_with_ipv6(self):
         def aaaa_rules(ipv6):
             config = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), ipv6=ipv6)

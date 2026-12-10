@@ -22,12 +22,27 @@ class ResourceTests(unittest.TestCase):
         self.resource = resources.Resource("bridges.txt", 3600, 1, (("https://default.example/list",),))
 
     def test_defaults_preserve_explicit_choices(self):
+        generated = Path(__file__).resolve().parents[1] / "sources.json"
+        resources.settings(generated)
         self.assertTrue(resources.settings(self.config)["anti_dpi"])
         self.assertFalse(resources.settings(self.config)["whitelist"])
         self.config.write_text('{"anti_dpi":false,"whitelist":true}', encoding="utf-8")
         options = resources.settings(self.config)
         self.assertFalse(options["anti_dpi"])
         self.assertTrue(options["whitelist"])
+
+    def test_network_policy_and_block_mode_are_validated(self):
+        self.config.write_text(json.dumps({
+            "strict_udp": True, "allow_lan": False,
+            "applications": {"/usr/bin/example": "block"},
+        }), encoding="utf-8")
+        options = resources.settings(self.config)
+        self.assertTrue(options["strict_udp"])
+        self.assertFalse(options["allow_lan"])
+        self.assertEqual("block", options["applications"]["/usr/bin/example"])
+        self.config.write_text('{"strict_udp":"yes"}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            resources.settings(self.config)
 
     def test_invalid_mirror_ports(self):
         for port in ("zero", "0", "65536"):

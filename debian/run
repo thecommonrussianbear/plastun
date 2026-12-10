@@ -73,6 +73,12 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
         transport_outbounds.append({"type": "urltest", "tag": "bridge-vless",
                                     "outbounds": [item["tag"] for item in vless],
                                     "url": "https://www.gstatic.com/generate_204", "interval": "5m"})
+    blocked_rules = []
+    if not proxy:
+        blocked = [path for path, action in policy.get("applications", {}).items() if action == "block"]
+        if blocked:
+            # Before DNS hijacking: blocked processes must not resolve names either.
+            blocked_rules.append({"inbound": ["tun-in"], "process_path": blocked, "action": "reject"})
     app_rules = []
     for mode in (() if proxy else ("tor", "direct")):
         paths = [path for path, action in policy.get("applications", {}).items() if action == mode]
@@ -116,14 +122,19 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             ],
             "rules": [
                 *transport_rules,
+                *blocked_rules,
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
-                {"ip_is_private": True, "outbound": "direct"},
+                # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
+                *([] if policy.get("allow_lan", True) else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
+                ({"ip_is_private": True, "outbound": "direct"} if policy.get("allow_lan", True)
+                 else {"ip_is_private": True, "action": "reject"}),
                 *app_rules,
                 {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
                 {"rule_set": RULE_SETS, "outbound": "direct"},
                 {"network": "udp", "port": 443, "action": "reject"},
-                {"network": "udp", "outbound": "direct"},
+                ({"network": "udp", "action": "reject"} if policy.get("strict_udp", False)
+                 else {"network": "udp", "outbound": "direct"}),
             ],
             "final": "tor",
             "auto_detect_interface": True,

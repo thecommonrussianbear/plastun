@@ -34,6 +34,26 @@ class Options(settingsDir: File) {
         get() = read().optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY)
         set(value) = setOption(CUSTOM_ONLY, value)
 
+    /** Reject non-Russian UDP instead of sending it outside Tor. */
+    var strictUdp: Boolean
+        get() = read().optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP)
+        set(value) = setOption(STRICT_UDP, value)
+
+    /** Allow apps in the tunnel to reach private/local addresses directly. */
+    var allowLan: Boolean
+        get() = read().optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN)
+        set(value) = setOption(ALLOW_LAN, value)
+
+    /** Exclude the system captive-portal login while Android reports a portal. */
+    var captivePortalBypass: Boolean
+        get() = read().optBoolean(CAPTIVE_PORTAL, SharedPolicy.CAPTIVE_PORTAL)
+        set(value) = setOption(CAPTIVE_PORTAL, value)
+
+    /** Prefer downloaded bridge sets that recently completed Tor bootstrap. */
+    var adaptiveBridges: Boolean
+        get() = read().optBoolean(ADAPTIVE_BRIDGES, SharedPolicy.ADAPTIVE_BRIDGES)
+        set(value) = setOption(ADAPTIVE_BRIDGES, value)
+
     /** Plain HTTP/SOCKS proxy for devices on the hotspot (no setup on them). */
     var lanProxy: Boolean
         get() = read().optBoolean(LAN_PROXY, false)
@@ -83,6 +103,10 @@ class Options(settingsDir: File) {
         val antiDpi: Boolean,
         val whitelistMode: Boolean,
         val customBridgesOnly: Boolean,
+        val strictUdp: Boolean,
+        val allowLan: Boolean,
+        val captivePortalBypass: Boolean,
+        val adaptiveBridges: Boolean,
         val lanProxy: Boolean,
         val lanProxyHotspotOnly: Boolean,
         val shareEnabled: Boolean,
@@ -101,6 +125,10 @@ class Options(settingsDir: File) {
             antiDpi = json.optBoolean(ANTI_DPI, SharedPolicy.ANTI_DPI),
             whitelistMode = json.optBoolean(WHITELIST, SharedPolicy.WHITELIST),
             customBridgesOnly = json.optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY),
+            strictUdp = json.optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP),
+            allowLan = json.optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN),
+            captivePortalBypass = json.optBoolean(CAPTIVE_PORTAL, SharedPolicy.CAPTIVE_PORTAL),
+            adaptiveBridges = json.optBoolean(ADAPTIVE_BRIDGES, SharedPolicy.ADAPTIVE_BRIDGES),
             lanProxy = json.optBoolean(LAN_PROXY, false),
             lanProxyHotspotOnly = json.optBoolean(LAN_PROXY_HOTSPOT_ONLY, true),
             shareEnabled = shareEnabled,
@@ -184,13 +212,20 @@ class Options(settingsDir: File) {
         const val WHITELIST = "whitelist_mode"
         const val SHARE = "share"
         const val CUSTOM_ONLY = "custom_bridges_only"
+        const val STRICT_UDP = "strict_udp"
+        const val ALLOW_LAN = "allow_lan"
+        const val CAPTIVE_PORTAL = "captive_portal"
+        const val ADAPTIVE_BRIDGES = "adaptive_bridges"
         const val LAN_PROXY = "lan_proxy"
         const val LAST_AUTO_RESTART = "last_auto_restart"
         const val LAN_PROXY_HOTSPOT_ONLY = "lan_proxy_hotspot_only"
         const val BATTERY_ASKED = "battery_asked"
         const val SHARE_PORT = "share_port"
         const val SHARE_KEY = "share_key"
-        val BOOLEAN_KEYS = listOf(ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED)
+        val BOOLEAN_KEYS = listOf(
+            ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, STRICT_UDP, ALLOW_LAN,
+            CAPTIVE_PORTAL, ADAPTIVE_BRIDGES, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED,
+        )
 
         fun isInteger(value: Any?): Boolean = value is Byte || value is Short || value is Int || value is Long
     }

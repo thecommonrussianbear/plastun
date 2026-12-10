@@ -46,6 +46,12 @@ class DefaultNetworkMonitor(
     @Volatile
     var hasIpv6: Boolean = false
         private set
+
+    /** Android currently requires the user to log in to this network. */
+    @Volatile
+    var captivePortal: Boolean = false
+        private set
+
     private var registered = false
 
     /**
@@ -114,10 +120,12 @@ class DefaultNetworkMonitor(
         val caps = network?.let { cm.getNetworkCapabilities(it) }
         val ipv6 = lp?.let(::globalIpv6) ?: false
         val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
-        val key = "$network|${lp?.interfaceName}|$ipv6|$metered"
+        val captive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+        val key = "$network|${lp?.interfaceName}|$ipv6|$metered|$captive"
         if (!force && key == published) return
         published = key
         hasIpv6 = ipv6
+        captivePortal = captive
         firstPublish.complete(Unit)
         onNetworkChanged(network)
         val l = listener ?: return

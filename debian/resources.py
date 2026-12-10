@@ -56,7 +56,7 @@ def settings(path):
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         value = {}
-    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist"}:
+    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges"}:
         raise ValueError("Неизвестное поле настроек")
     for key, default in DEFAULTS.items():
         if not isinstance(value.get(key, default), bool):
@@ -65,10 +65,10 @@ def settings(path):
     value.pop("lan_proxy", None)
     applications = value.get("applications", {})
     if not isinstance(applications, dict) or any(
-        not isinstance(path, str) or not Path(path).is_absolute() or mode not in ("tor", "direct")
+        not isinstance(path, str) or not Path(path).is_absolute() or mode not in ("tor", "direct", "block")
         for path, mode in applications.items()
     ):
-        raise ValueError("applications: укажите абсолютные пути и режим tor или direct")
+        raise ValueError("applications: укажите абсолютные пути и режим tor, direct или block")
     mirrors = value.get("mirrors", {})
     if not isinstance(mirrors, dict) or set(mirrors) - NAMES:
         raise ValueError("Неизвестный ресурс в mirrors")

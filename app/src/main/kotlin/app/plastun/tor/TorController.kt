@@ -137,6 +137,12 @@ class TorController(private val context: Context, private val logFile: File) {
         return applied
     }
 
+    /** Asks Tor to build new circuits; it does not guarantee a different exit or IP. */
+    suspend fun newIdentity(): Boolean = call("SIGNAL NEWNYM") {
+        it.signal("NEWNYM")
+        true
+    } ?: false
+
     /** Asks tor for its bootstrap phase directly, in case events were missed. */
     suspend fun pollBootstrap() {
         call("GETINFO status/bootstrap-phase") { it.getInfo("status/bootstrap-phase") }?.let { parseBootstrap(it) }

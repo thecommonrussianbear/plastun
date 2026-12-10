@@ -9,6 +9,10 @@ internal object SharedPolicy {
     const val CUSTOM_ONLY = false
     const val ANTI_DPI = true
     const val WHITELIST = false
+    const val STRICT_UDP = false
+    const val ALLOW_LAN = true
+    const val CAPTIVE_PORTAL = true
+    const val ADAPTIVE_BRIDGES = true
     const val BRIDGES = "bridges.txt"
     const val WHITELIST_VLESS = "whitelist-vless.txt"
     const val GEOIP_RU = "geoip-ru.srs"

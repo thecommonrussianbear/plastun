@@ -50,7 +50,7 @@ import kotlinx.coroutines.withContext
 
 private data class AppEntry(val pkg: String, val label: String, val system: Boolean)
 
-private enum class AppFilter(val label: String) { ALL("ВСЕ"), DIRECT("НАПРЯМУЮ"), TOR("TOR") }
+private enum class AppFilter(val label: String) { ALL("ВСЕ"), DIRECT("НАПРЯМУЮ"), TOR("TOR"), BLOCK("БЛОК") }
 
 @Composable
 fun AppsScreen() {
@@ -78,8 +78,8 @@ fun AppsScreen() {
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-            "> касание режима: ПРАВИЛА → НАПРЯМУЮ → TOR\n" +
-                "НАПРЯМУЮ — приложение вне VPN; TOR — внешний трафик через Tor, российский тоже; локальные сети — напрямую.",
+            "> касание режима: ПРАВИЛА → НАПРЯМУЮ → TOR → БЛОК\n" +
+                "НАПРЯМУЮ — приложение вне VPN; TOR — внешний TCP через Tor, UDP блокируется; БЛОК — запрет трафика и DNS.",
             style = MaterialTheme.typography.bodySmall,
         )
         BasicTextField(
@@ -125,6 +125,7 @@ fun AppsScreen() {
                     AppFilter.ALL -> true
                     AppFilter.DIRECT -> mode == AppRules.Mode.DIRECT
                     AppFilter.TOR -> mode == AppRules.Mode.TOR
+                    AppFilter.BLOCK -> mode == AppRules.Mode.BLOCK
                 } &&
                 (query.isBlank() || app.label.contains(query, true) || app.pkg.contains(query, true))
         }
@@ -184,6 +185,7 @@ private fun AppRow(app: AppEntry, mode: AppRules.Mode, icons: MutableMap<String,
             AppRules.Mode.RULES -> "ПРАВИЛА" to Px.GreenDim
             AppRules.Mode.DIRECT -> "НАПРЯМУЮ" to Px.Amber
             AppRules.Mode.TOR -> "TOR" to Px.Green
+            AppRules.Mode.BLOCK -> "БЛОК" to Px.Red
         }
         Box(
             Modifier.width(92.dp).border(2.dp, color).background(if (mode == AppRules.Mode.RULES) Px.Bg else color)

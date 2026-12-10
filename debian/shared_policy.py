@@ -2,7 +2,14 @@
 RU_SUFFIXES = ['ru', 'su', 'xn--p1ai', 'xn--80adxhks', 'xn--p1acf', 'xn--d1acj3b', 'moscow', 'tatar']
 RU_DNS = '77.88.8.8'
 FAKEIP_RANGES = ['198.18.0.0/15', 'fc00::/18']
-DEFAULTS = {'obfuscated_only': False, 'custom_only': False, 'anti_dpi': True, 'whitelist': False}
+DEFAULTS = {'obfuscated_only': False,
+ 'custom_only': False,
+ 'anti_dpi': True,
+ 'whitelist': False,
+ 'strict_udp': False,
+ 'allow_lan': True,
+ 'captive_portal': True,
+ 'adaptive_bridges': True}
 RESOURCES = (('bridges.txt',
   21600,
   200,
