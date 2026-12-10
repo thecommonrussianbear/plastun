@@ -293,4 +293,6 @@ class SingBoxConfigTest {
         val withV6 = JSONObject(SingBoxConfig.build(params.copy(ipv6 = true)))
         assertEquals("dns-ru", withV6.getJSONObject("dns").getJSONArray("rules").getJSONObject(0).getString("server"))
         assertTrue(!withV6.toString().contains("\"strategy\""))
-        assertTrue(!config.to
+        assertTrue(!config.toString().contains("\"strategy\""))
+    }
+}
