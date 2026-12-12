@@ -1,0 +1,296 @@
+import os
+from contextlib import contextmanager
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
+import unittest
+from unittest.mock import patch
+
+import bridge_health as health
+from test_run import run
+
+
+class BridgeHealthTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.clock = 1000
+        self.history_path = self.root / "history.json"
+        self.history = health.BridgeHistory(self.history_path, lambda: self.clock)
+
+    def test_ranks_stable_bridges_before_faster_one_offs_and_expires(self):
+        self.history.record("wifi", "stable", 2)
+        self.history.record("wifi", "stable", 1)
+        self.history.record("wifi", "one-off", 0.1)
+        self.history.record("cellular", "other", 0.01)
+        self.assertEqual(["stable", "one-off"], self.history.rank("wifi", ["other", "one-off", "stable"]))
+        self.assertEqual("unknown", self.history.next_candidate("wifi", ["one-off", "unknown"]))
+        self.history.record("wifi", "stable", None)
+        self.assertEqual(["one-off"], self.history.rank("wifi", ["stable", "one-off"]))
+        self.clock += health.BRIDGE_CHECKS["profile_timeout"]
+        self.assertEqual([], self.history.rank("wifi", ["one-off"]))
+
+    def test_plan_preserves_custom_order_and_never_probes_custom_bridges(self):
+        own = "192.0.2.1:443\n192.0.2.2:443"
+        previous = "192.0.2.3:443"
+        best = "192.0.2.4:443"
+        health.BridgeHistory(self.history_path).record("wifi", best, 0.5)
+        with patch.object(run, "network_profile", return_value="wifi"):
+            batches, candidates = run.bridge_plan(own, f"{previous}\n{best}\n{own}", {}, self.history_path)
+            self.assertEqual([own.splitlines(), [best], [previous]], batches)
+            self.assertEqual([previous, best], candidates)
+            self.assertEqual(([own.splitlines()], []),
+                             run.bridge_plan(own, best, {"custom_only": True}, self.history_path))
+            batches, _ = run.bridge_plan(own, f"{previous}\n{best}",
+                                         {"adaptive_bridges": False}, self.history_path)
+            self.assertEqual([own.splitlines(), [previous, best]], batches)
+
+    def test_bad_history_is_ignored(self):
+        self.history_path.write_text('{"wifi": {"bad": [null, 0, 1]}}')
+        self.assertEqual([], self.history.rank("wifi", ["mybridge"]))
+        self.history_path.write_text("{")
+        self.history.record("wifi", "mybridge", 1)
+        self.assertEqual(["mybridge"], self.history.rank("wifi", ["mybridge"]))
+
+    def test_health_requires_consecutive_failures_and_recovers_after_good_result(self):
+        outcomes = iter((False, True, False, False, False))
+        clock = [100]
+        supervisor = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, [], "main",
+                                         None, lambda: clock[0])
+        self.addCleanup(supervisor.close)
+        with patch.object(health, "network_profile", return_value="wifi"), \
+                patch.object(health, "healthy", side_effect=lambda *_: next(outcomes)):
+            for expected in (False, False, False, False, True):
+                self.assertFalse(supervisor.tick(True, 0))
+                supervisor.pending.result(timeout=2)
+                self.assertEqual(expected, supervisor.tick(True, 0))
+                clock[0] += health.BRIDGE_CHECKS["health_interval"]
+
+    def test_offline_cancels_checks_and_discards_stale_candidate_result(self):
+        profile = ["wifi"]
+        started = Event()
+        canceled = Event()
+        clock = [100]
+
+        def probe(candidate, cancel):
+            self.assertEqual("candidate", candidate)
+            started.set()
+            if cancel.wait(2):
+                canceled.set()
+            return 0.01
+
+        supervisor = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, ["candidate"],
+                                         "main", probe, lambda: clock[0])
+        self.addCleanup(supervisor.close)
+        with patch.object(health, "network_profile", side_effect=lambda _: profile[0]), \
+                patch.object(health, "healthy", return_value=True):
+            supervisor.tick(True, 0)
+            supervisor.pending.result(timeout=2)
+            clock[0] += health.BRIDGE_CHECKS["health_interval"]
+            supervisor.tick(True, 0)
+            supervisor.pending.result(timeout=2)
+            supervisor.tick(True, 0)
+            self.assertTrue(started.wait(2))
+            profile[0] = None
+            clock[0] += 3
+            self.assertFalse(supervisor.tick(True, 0))
+            self.assertTrue(canceled.wait(2))
+            supervisor.pending.result(timeout=2)
+            self.assertFalse(supervisor.tick(True, 0))
+            self.assertFalse(self.history_path.exists())
+
+    def test_disabled_checks_never_use_network_or_worker(self):
+        supervisor = health.BridgeChecks(self.history_path, {"adaptive_bridges": False},
+                                         ["candidate"], "main", None)
+        self.addCleanup(supervisor.close)
+        with patch.object(health, "network_profile") as network:
+            self.assertFalse(supervisor.tick(True, 0))
+            network.assert_not_called()
+            self.assertIsNone(supervisor.pending)
+
+    def test_unhealthy_can_rotate_after_bootstrap_but_one_batch_is_left_alone(self):
+        requests = []
+
+        @contextmanager
+        def control():
+            def request(line):
+                requests.append(line)
+                return "PROGRESS=100 TAG=done" if line.startswith("GETINFO") else "OK"
+            yield request
+
+        batches = [["192.0.2.1:443"], ["192.0.2.2:443"]]
+        self.assertEqual(0, run.check_bridge_progress(control, batches, 0, 100, 0)[0])
+        self.assertEqual(1, run.check_bridge_progress(control, batches, 0, 100, 0, True)[0])
+        self.assertEqual(0, run.check_bridge_progress(control, batches[:1], 0, 100, 0, True)[0])
+        self.assertEqual(0, run.check_bridge_progress(control, batches, 0, 100, 0, True, online=False)[0])
+        self.assertEqual(['SETCONF Bridge="192.0.2.2:443"'],
+                         [request for request in requests if request.startswith("SETCONF")])
+
+    def test_candidate_uses_its_own_control_and_socks_on_both_layouts(self):
+        for windows in (False, True):
+            with self.subTest(tcp_loopback=windows):
+                self.check_isolated_probe(windows)
+
+    def check_isolated_probe(self, windows):
+        requests, work = [], []
+        if not windows:
+            try:
+                with socket.socket(socket.AF_UNIX):
+                    pass
+            except OSError:
+                # Some build sandboxes prohibit even loopback Unix sockets.
+                @contextmanager
+                def control(cookie, address):
+                    self.assertEqual(work[0] / "control.authcookie", cookie)
+                    self.assertEqual(str(work[0] / "control.sock"), address)
+                    yield lambda _: "PROGRESS=100"
+                @contextmanager
+                def process(_):
+                    yield type("Process", (), {"poll": lambda self: None})()
+                def render(directory, *_):
+                    work.append(directory)
+                    return "probe configuration"
+                with patch.object(run, "tor_control", control), patch.object(run, "measure", return_value=0.25) as measure:
+                    self.assertEqual(0.25, run.probe_bridge("192.0.2.2:443", Event(), self.root, process, render))
+                self.assertEqual(f"socks5h://localhost{work[0] / 'tor.sock'}", measure.call_args.args[0])
+                self.assertFalse(work[0].exists())
+                return
+
+        class Running:
+            def poll(self):
+                return None
+
+        @contextmanager
+        def start(path):
+            (path.parent / "control.authcookie").write_bytes(b"x" * 32)
+            with socket.socket(socket.AF_INET if windows else socket.AF_UNIX) as listener:
+                address = ("127.0.0.1", 0) if windows else str(path.parent / "control.sock")
+                listener.bind(address)
+                listener.listen()
+                listener.settimeout(3)
+                if windows:
+                    (path.parent / "port").write_text(f"PORT=127.0.0.1:{listener.getsockname()[1]}\n")
+
+                def serve():
+                    connection, _ = listener.accept()
+                    with connection, connection.makefile("rb") as reader:
+                        for raw in reader:
+                            line = raw.decode().strip()
+                            requests.append(line)
+                            if line.startswith("AUTHENTICATE "):
+                                reply = "250 OK\r\n"
+                            elif line == "GETINFO status/bootstrap-phase":
+                                reply = "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done\r\n250 OK\r\n"
+                            else:
+                                reply = '250-net/listeners/socks="127.0.0.1:44999"\r\n250 OK\r\n'
+                            connection.sendall(reply.encode())
+
+                thread = Thread(target=serve, daemon=True)
+                thread.start()
+                try:
+                    yield Running()
+                finally:
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+        def render(directory, bridge, listeners):
+            work.append(directory)
+            config = run.tor_config(directory, directory, [bridge], self.root / "lyrebird",
+                                    self.root, listeners=listeners)
+            self.assertIn(f'Bridge {bridge}\n', config)
+            self.assertIn(str(directory), config)
+            self.assertNotIn("main.sock", config)
+            return config
+
+        primary = self.root / "main.sock"
+        primary.touch()
+        with patch.object(run, "measure", return_value=0.25) as measure:
+            self.assertEqual(0.25, run.probe_bridge("192.0.2.2:443", Event(), self.root, start, render,
+                                                     tcp_loopback=windows))
+        expected = "socks5h://127.0.0.1:44999" if windows else f"socks5h://localhost{work[0] / 'tor.sock'}"
+        self.assertEqual(expected, measure.call_args.args[0])
+        self.assertFalse(work[0].exists())
+        self.assertTrue(primary.exists())
+        self.assertEqual(2 + windows, len(requests))
+        self.assertFalse(any(line.startswith("SETCONF") for line in requests))
+
+    @unittest.skipUnless(shutil.which("curl"), "curl unavailable")
+    def test_curl_resolves_the_probe_hostname_through_socks(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            hostname = []
+
+            def serve():
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as read:
+                    conn.settimeout(3)
+                    greeting = read.read(2)
+                    if not greeting:
+                        return
+                    read.read(greeting[1])
+                    conn.sendall(b"\x05\x00")
+                    request = read.read(5)
+                    hostname.append(read.read(request[4]).decode())
+                    read.read(2)
+                    conn.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+
+            thread = Thread(target=serve, daemon=True)
+            thread.start()
+            proxy = f"socks5h://127.0.0.1:{listener.getsockname()[1]}"
+            with patch.dict(os.environ, {"NO_PROXY": "*"}), patch.object(health.resources, "CURL", shutil.which("curl")):
+                self.assertIsNone(health.measure(proxy, "https://bridge-test.invalid/", 10, Event()))
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(["bridge-test.invalid"], hostname)
+
+    @unittest.skipUnless(os.environ.get("PLASTUN_TEST_TOR"), "Tor executable unavailable")
+    def test_real_tor_keeps_primary_control_live_when_probe_process_stops(self):
+        tor = os.environ["PLASTUN_TEST_TOR"]
+        with TemporaryDirectory(prefix="pt-") as short:
+            root = Path(short)
+            def port_address(file):
+                return "127.0.0.1", int(re.search(r":(\d+)", file.read_text())[1])
+
+            for name in ("main", "probe"):
+                work = root / name
+                work.mkdir(mode=0o700)
+                listeners = [
+                    "SocksPort auto", "ControlPort auto", f"ControlPortWriteToFile {work / 'port'}",
+                    f"CookieAuthFile {work / 'control.authcookie'}",
+                ]
+                config = run.tor_config(work, work, ["192.0.2.1:443"], "/bin/false", work,
+                                        listeners=listeners).replace("ClientTransportPlugin ", "# ")
+                config += "DisableNetwork 1\n"
+                path = work / "torrc"
+                path.write_text(config)
+                log = (work / "log").open("w+")
+                self.addCleanup(log.close)
+                child = subprocess.Popen([tor, "--defaults-torrc", "/dev/null", "-f", path],
+                                         stdout=log, stderr=subprocess.STDOUT)
+                def stop(process=child):
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait(timeout=5)
+                self.addCleanup(stop)
+                deadline = time.monotonic() + 5
+                actual = work / "port"
+                while (not actual.exists() or not (work / "control.authcookie").exists()) and child.poll() is None:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                log.seek(0)
+                self.assertIsNone(child.poll(), log.read())
+                with run.tor_control(work / "control.authcookie", port_address(actual)) as check:
+                    self.assertIn("PID", check("GETINFO process/pid").upper())
+                if name == "probe":
+                    stop()
+            main = root / "main"
+            with run.tor_control(main / "control.authcookie", port_address(main / "port")) as check:
+                self.assertIn("PID", check("GETINFO process/pid").upper())

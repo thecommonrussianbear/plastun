@@ -88,7 +88,7 @@ Tor carries TCP traffic. Plastun rejects QUIC for destinations routed through To
 
 ## Configuration
 
-- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recorded Tor bootstrap outcomes and never reorders custom bridges. **New Tor circuits** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
+- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **New Tor circuits** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
 - **DEB.** In the Resources tab, press `U` to download updates or `E` to configure mirrors. System Proxy reads `${XDG_CONFIG_HOME:-~/.config}/plastun/sources.json`. TUN reads `/etc/plastun/sources.json`.
 - **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `E` to open settings or `U` to download updates.
 
@@ -100,6 +100,7 @@ Example desktop configuration:
   "whitelist": false,
   "custom_only": false,
   "obfuscated_only": false,
+  "adaptive_bridges": true,
   "strict_udp": false,
   "allow_lan": true,
   "applications": {
@@ -114,6 +115,14 @@ Example desktop configuration:
 List mirror URLs in order of preference or leave `mirrors` empty to use the built-in sources. Downloads that fail validation leave the existing data in place. Routing settings and updated resources take effect when you reconnect.
 
 Existing settings and update history are read strictly before any write or core policy update. Invalid known values are not silently replaced with defaults, and a damaged file is left untouched; unknown fields remain forward-compatible. Generated Linux and Windows computer-sharing installers also verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
+
+### Adaptive bridges
+
+Android, Debian, AppImage and Windows can check downloaded bridges while Tor is connected. An isolated Tor process tests one bridge at a time. Its configuration, control socket and SOCKS listener are separate from the main connection. The check times a small download through Tor and remembers recent results locally. Android keeps separate results for Wi-Fi and mobile data. Desktop builds group results by local network and transport settings. Previously successful bridges are preferred at the next connection, and repeated successes take priority over a single fast download. Custom bridges keep their order and are excluded from background tests.
+
+Short requests through the main Tor instance check whether it can still carry traffic after bootstrap. Three consecutive failed checks can advance to another permitted bridge set. This recovery can interrupt existing connections. Measuring a candidate leaves existing connections with the main Tor instance. The app pauses checks when it detects that the network is unavailable. When adaptive ordering is off, startup bridge fallback remains active.
+
+The checks run through Tor with small requests to the Tor Project and Example Domain. The candidate downloads a fixed 57,609-byte image from this project's GitHub repository. These requests use no browsing data. To turn both checks off, disable adaptive bridge ordering on Android or set `"adaptive_bridges": false` in desktop `sources.json` and reconnect.
 
 ## Architecture
 

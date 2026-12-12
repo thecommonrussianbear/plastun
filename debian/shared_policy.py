@@ -10,6 +10,13 @@ DEFAULTS = {'obfuscated_only': False,
  'allow_lan': True,
  'captive_portal': True,
  'adaptive_bridges': True}
+BRIDGE_CHECKS = {'health_urls': ['https://check.torproject.org/api/ip', 'https://example.com/'],
+ 'download_url': 'https://raw.githubusercontent.com/thecommonrussianbear/plastun/150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png',
+ 'download_bytes': 57609,
+ 'health_interval': 60,
+ 'profile_timeout': 604800,
+ 'probe_interval': 600,
+ 'failure_threshold': 3}
 RESOURCES = (('bridges.txt',
   21600,
   200,

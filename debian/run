@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the Debian Tor and sing-box processes under systemd."""
 
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -11,9 +12,11 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
-from shared_policy import FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
+from bridge_health import BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, measure, network_profile
+from shared_policy import BRIDGE_CHECKS, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
 from vless import outbound
 from resources import TRANSPORTS, bridge_lines, cache_file, proxy_config_dir, proxy_state_dir, settings
 
@@ -146,19 +149,29 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
     }
 
 
-def bridge_batches(custom, bundled, options):
+def bridge_plan(custom, bundled, options, history_path):
     obfuscated = options.get("obfuscated_only", False) or options.get("whitelist", False)
     own = bridge_lines(custom, obfuscated)
-    fallback = [] if options.get("custom_only", False) else bridge_lines(bundled, obfuscated)
     known = set(own)
-    fallback = [bridge for bridge in fallback if bridge not in known]
-    batches = [bridges[i:i+12] for bridges in (own, fallback) for i in range(0, len(bridges), 12)]
+    fallback = [] if options.get("custom_only", False) else [
+        bridge for bridge in bridge_lines(bundled, obfuscated) if bridge not in known
+    ]
+    options = {"whitelist": False, "anti_dpi": False, "adaptive_bridges": True, **options}
+    profile = network_profile(options) if options["adaptive_bridges"] else None
+    ranked = BridgeHistory(history_path).rank(profile, fallback) if profile else []
+    ranked_set = set(ranked)
+    # Keep custom and unmeasured batches in their established order. A proven
+    # downloaded bridge can be used individually so Tor actually tries it first.
+    remaining = [bridge for bridge in fallback if bridge not in ranked_set]
+    batches = ([own[i:i+12] for i in range(0, len(own), 12)] + [[bridge] for bridge in ranked]
+               + [remaining[i:i+12] for i in range(0, len(remaining), 12)])
     if not batches:
         raise ValueError("No Tor bridges match the configured transport policy")
-    return batches
+    return batches, fallback
 
 
-def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None):
+def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None,
+               listeners=None):
     ipv4 = cache_file(updated, "tor/geoip") if updated is not None else geoip / "geoip"
     ipv6 = cache_file(updated, "tor/geoip6") if updated is not None else geoip / "geoip6"
     proxy_options = []
@@ -166,13 +179,15 @@ def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport
         port, username, password = transport_proxy
         proxy_options = [f"Socks5Proxy 127.0.0.1:{port}", f"Socks5ProxyUsername {username}",
                          f"Socks5ProxyPassword {password}"]
+    if listeners is None:
+        listeners = [f"SocksPort unix:{runtime / 'tor.sock'} IsolateSOCKSAuth",
+                     f"ControlSocket {runtime / 'control.sock'}",
+                     f"CookieAuthFile {runtime / 'control.authcookie'}"]
     return "\n".join([
         *proxy_options,
         f"DataDirectory {json.dumps(str(state / 'tor'), ensure_ascii=False)}",
-        f"SocksPort unix:{runtime / 'tor.sock'} IsolateSOCKSAuth",
-        f"ControlSocket {runtime / 'control.sock'}",
+        *listeners,
         "CookieAuthentication 1",
-        f"CookieAuthFile {runtime / 'control.authcookie'}",
         "UseBridges 1",
         f"ClientTransportPlugin {','.join(TRANSPORTS)} exec {lyrebird}",
         f"GeoIPFile {json.dumps(str(ipv4), ensure_ascii=False)}",
@@ -207,7 +222,7 @@ def check_build():
         tor_path = project / "build/debian-tor"
         torrc = work / "torrc"
         bundled = (resource_path / "bridges.txt").read_text(encoding="utf-8")
-        initial = bridge_batches("", bundled, {})[0]
+        initial = bridge_plan("", bundled, {}, work / "bridge-history.json")[0][0]
         torrc.write_text(tor_config(work, work, initial, project / "native/build/linux/lyrebird", tor_path, transport_proxy=(12335, "test", "test")),
                          encoding="utf-8")
         subprocess.run([tor_path / "tor", "--defaults-torrc", "/dev/null", "-f", torrc, "--verify-config"], check=True)
@@ -225,30 +240,82 @@ def control_exchange(connection, reader, line):
             return " ".join(reply)
 
 
-def check_bridge_progress(runtime, batches, index, previous, since):
-    cookie = (runtime / "control.authcookie").read_bytes()
+@contextmanager
+def tor_control(cookie_path, address):
+    cookie = cookie_path.read_bytes()
     if len(cookie) != 32:
-        return index, previous, since
-    with socket.socket(socket.AF_UNIX) as connection:
+        raise OSError("Invalid Tor control cookie")
+    with socket.socket(socket.AF_INET if isinstance(address, tuple) else socket.AF_UNIX) as connection:
         connection.settimeout(1)
-        connection.connect(str(runtime / "control.sock"))
+        connection.connect(address)
         with connection.makefile("rb") as reader:
             control_exchange(connection, reader, "AUTHENTICATE " + cookie.hex())
-            phase = control_exchange(connection, reader, "GETINFO status/bootstrap-phase")
-            match = re.search(r"\bPROGRESS=(\d+)", phase)
-            if not match:
-                return index, previous, since
-            progress = int(match[1])
-            now = time.monotonic()
-            if progress != previous:
-                return index, progress, now
-            if progress < 100 and now - since >= 90 and len(batches) > 1:
-                next_index = (index + 1) % len(batches)
-                bridges = " ".join("Bridge=" + json.dumps(line) for line in batches[next_index])
-                control_exchange(connection, reader, "SETCONF " + bridges)
-                print(f"Tor bridge batch {next_index + 1}/{len(batches)}", flush=True)
-                return next_index, progress, now
-    return index, previous, since
+            yield lambda line: control_exchange(connection, reader, line)
+
+
+def tor_progress(command):
+    phase = command("GETINFO status/bootstrap-phase")
+    match = re.search(r"\bPROGRESS=(\d+)", phase)
+    return int(match[1]) if match else None
+
+
+def check_bridge_progress(control, batches, index, previous, since, unhealthy=False, online=True):
+    with control() as command:
+        progress = tor_progress(command)
+        if progress is None:
+            return index, previous, since
+        now = time.monotonic()
+        if not online or not unhealthy and progress != previous:
+            return index, progress, now
+        if len(batches) > 1 and (unhealthy or progress < 100 and now - since >= 90):
+            next_index = (index + 1) % len(batches)
+            bridges = " ".join("Bridge=" + json.dumps(line) for line in batches[next_index])
+            command("SETCONF " + bridges)
+            print(f"Tor bridge batch {next_index + 1}/{len(batches)}", flush=True)
+            return next_index, progress, now
+    return index, progress, since
+
+
+def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False):
+    """Run only the candidate in a separate Tor instance, without touching sing-box."""
+    with tempfile.TemporaryDirectory(prefix="b-", dir=runtime) as temporary:
+        work = Path(temporary)
+        torrc = work / "torrc"
+        cookie = work / "control.authcookie"
+        if tcp_loopback:
+            listeners = ["SocksPort auto IsolateSOCKSAuth", "ControlPort auto",
+                         'ControlPortWriteToFile ' + json.dumps((work / "port").as_posix()),
+                         'CookieAuthFile ' + json.dumps(cookie.as_posix())]
+        else:
+            listeners = None
+        torrc.write_text(render(work, bridge, listeners), encoding="utf-8")
+        if cancel.is_set():
+            return None
+        with start(torrc) as child:
+            deadline = time.monotonic() + BOOTSTRAP_TIMEOUT
+            while not cancel.is_set() and child.poll() is None and time.monotonic() < deadline:
+                try:
+                    address = str(work / "control.sock")
+                    if tcp_loopback:
+                        port = int((work / "port").read_text(encoding="ascii").strip().rsplit(":", 1)[1])
+                        address = ("127.0.0.1", port)
+                    with tor_control(cookie, address) as command:
+                        if (tor_progress(command) or 0) >= 100:
+                            if tcp_loopback:
+                                reply = command("GETINFO net/listeners/socks")
+                                match = re.search(r'"127\.0\.0\.1:(\d+)"', reply)
+                                if not match:
+                                    return None
+                                socks = f"socks5h://127.0.0.1:{match[1]}"
+                            else:
+                                socks = f"socks5h://localhost{work / 'tor.sock'}"
+                            break
+                except (OSError, IndexError, ValueError):
+                    pass
+                cancel.wait(0.5)
+            else:
+                return None
+            return measure(socks, BRIDGE_CHECKS["download_url"], BRIDGE_CHECKS["download_bytes"], cancel)
 
 
 def check_proxy_port():
@@ -348,7 +415,8 @@ def run():
     bundled = ""
     if not policy.get("custom_only", False):
         bundled = cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
-    batches = bridge_batches(custom, bundled, policy)
+    history_path = state / ("bridge-history-proxy.json" if proxy else "bridge-history-tun.json")
+    batches, candidates = bridge_plan(custom, bundled, policy, history_path)
     torrc = runtime / "torrc"
     torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy),
                      encoding="utf-8")
@@ -358,15 +426,33 @@ def run():
     config.write_text(json.dumps(sing_box_config(os.getuid(), runtime, state, RESOURCES, proxy=proxy, updated=updated, policy=policy, transport_proxy=transport_proxy, vless=vless, ipv6=ipv6)), encoding="utf-8")
 
     # Tor and its pluggable transport do not need the tunnel's network capability.
-    tor_command = [str(LIB / "tor"), "--defaults-torrc", "/dev/null", "-f", torrc]
+    tor_command = [str(LIB / "tor"), "--defaults-torrc", "/dev/null", "-f"]
     if not proxy:
         tor_command[:0] = ["/usr/bin/setpriv", "--ambient-caps=-all", "--inh-caps=-all"]
     children = []
     verifier = None
+
+    @contextmanager
+    def start_probe(config_path):
+        child = subprocess.Popen([*tor_command, config_path], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            yield child
+        finally:
+            stop_children([child])
+
+    def render_probe(work, bridge, listeners):
+        return tor_config(work, work, [bridge], LIB / "lyrebird", RESOURCES / "tor",
+                          updated, transport_proxy, listeners)
+
+    def probe(candidate, cancel):
+        return probe_bridge(candidate, cancel, runtime, start_probe, render_probe)
+
+    checks = BridgeChecks(history_path, policy, candidates, f"socks5h://localhost{runtime / 'tor.sock'}", probe)
     try:
         if stopping:
             return
-        verifier = subprocess.Popen([*tor_command, "--verify-config"], start_new_session=True)
+        verifier = subprocess.Popen([*tor_command, torrc, "--verify-config"], start_new_session=True)
         while not stopping and verifier.poll() is None:
             time.sleep(0.05)
         if stopping:
@@ -390,7 +476,7 @@ def run():
                     time.sleep(0.1)
             else:
                 raise RuntimeError("The bridge proxy did not start")
-        children.append(subprocess.Popen(tor_command, start_new_session=True))
+        children.append(subprocess.Popen([*tor_command, torrc], start_new_session=True))
         if proxy:
             for _ in range(100):
                 if stopping:
@@ -412,13 +498,25 @@ def run():
             notify_ready(notify_socket)
         index, progress, since = 0, -1, time.monotonic()
         next_sample = since
+        generation = 0
+
+        def control():
+            return tor_control(runtime / "control.authcookie", str(runtime / "control.sock"))
+
         while not stopping and all(child.poll() is None for child in children):
             now = time.monotonic()
-            if progress < 100 and now >= next_sample:
+            unhealthy = checks.tick(progress >= 100, generation)
+            if unhealthy or progress < 100 and now >= next_sample:
                 try:
-                    index, progress, since = check_bridge_progress(runtime, batches, index, progress, since)
-                except (OSError, UnicodeError):
-                    pass
+                    next_index, progress, since = check_bridge_progress(
+                        control, batches, index, progress, since, unhealthy,
+                        online=bool(checks.profile if policy["adaptive_bridges"] else network_profile(policy)))
+                    if index != next_index:
+                        generation += 1
+                        index = next_index
+                except (OSError, UnicodeError) as error:
+                    if unhealthy:
+                        raise RuntimeError("Tor control socket unavailable after health checks failed") from error
                 next_sample = now + 5
             time.sleep(0.25)
         if not stopping:
@@ -428,6 +526,7 @@ def run():
         if not stopping:
             raise
     finally:
+        checks.close()
         stop_children([verifier] if verifier is not None else children)
 
 

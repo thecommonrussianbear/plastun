@@ -2,6 +2,8 @@
 Description=Plastun desktop system proxy
 
 Wants=plastun-resources.timer
+StartLimitIntervalSec=120s
+StartLimitBurst=4
 
 [Service]
 Type=notify
@@ -13,3 +15,5 @@ Environment=PYTHONUNBUFFERED=1
 UMask=0077
 KillMode=mixed
 TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=10s

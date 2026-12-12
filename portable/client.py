@@ -1,13 +1,13 @@
 """Portable entry point: the Windows EXE and the Linux AppImage."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import locale
 import curses
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import shlex
 import shutil
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 
+from bridge_health import BridgeChecks, network_profile
 import core
 import resources
 from vless import outbound
@@ -124,7 +125,8 @@ def prepare(mode, config):
     custom_file = DATA / "bridges.txt"
     custom = custom_file.read_text(encoding="utf-8") if custom_file.exists() else ""
     bundled = "" if policy.get("custom_only") else resources.cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
-    batches = core.bridge_batches(custom, bundled, policy)
+    history = DATA / f"bridge-history-{mode}.json"
+    batches, candidates = core.bridge_plan(custom, bundled, policy, history)
     sb = core.sing_box_config(0, runtime, state, PACKAGED, proxy=mode == "proxy",
                               updated=updated, policy=policy, transport_proxy=transport, vless=servers)
     for inbound in sb["inbounds"]:
@@ -148,7 +150,34 @@ def prepare(mode, config):
     torrc = torrc.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
     tor_file = tor_runtime / "torrc"
     tor_file.write_text(torrc, encoding="utf-8")
-    return config_file, tor_file, tor_port, control_port, batches, transport
+
+    def render_probe(work, bridge, listeners):
+        config = core.tor_config(work, work, [bridge], lyrebird, geoip, tor_updated, transport, listeners)
+        if WINDOWS:
+            config = config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
+        return config
+
+    def probe(candidate, cancel):
+        return core.probe_bridge(candidate, cancel, tor_runtime, start_probe, render_probe, tcp_loopback=True)
+
+    checks = BridgeChecks(history, policy, candidates, f"socks5h://127.0.0.1:{tor_port}", probe)
+    return config_file, tor_file, tor_port, control_port, batches, transport, checks
+
+
+@contextmanager
+def start_probe(config):
+    job = Job()
+    child = None
+    try:
+        command, cwd = tor_command(config)
+        child = subprocess.Popen([str(arg) for arg in command], cwd=cwd,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PROCESS_OPTIONS)
+        job.add(child)
+        yield child
+    finally:
+        job.close()
+        if child is not None:
+            child.wait(timeout=5)
 
 
 class Application:
@@ -166,6 +195,11 @@ class Application:
         self.update_job = None
         self.next_update = 0
         self.control_port = None
+        self.checks = None
+        self.generation = 0
+        self.reconnect_at = None
+        self.restart_count = 0
+        self.connected_at = 0
         self.since = time.monotonic()
         self.index = 0
         self.last_sample = 0
@@ -193,11 +227,11 @@ class Application:
                     listener.bind(("127.0.0.1", PORT))
                 except OSError:
                     raise RuntimeError("Порт 12334 занят другим процессом") from None
-        config, torrc, tor_port, control_port, self.batches, transport = prepare(self.mode, self.config)
+        config, torrc, tor_port, control_port, self.batches, transport, self.checks = prepare(self.mode, self.config)
         self.tor_port, self.control_port = tor_port, control_port
-        self.job = Job()
-        self.log = (DATA / "journal.log").open("w", encoding="utf-8")
         try:
+            self.job = Job()
+            self.log = (DATA / "journal.log").open("w", encoding="utf-8")
             command, cwd = sing_box_command(config)
             self.spawn(command, cwd=cwd)
             if transport:
@@ -207,8 +241,8 @@ class Application:
             if self.mode == "proxy":
                 self.wait_listener(PORT)
                 self.proxy.enable(PORT)
-            self.progress, self.index = 0, 0
-            self.since = time.monotonic()
+            self.progress, self.index, self.generation = 0, 0, 0
+            self.since = self.connected_at = time.monotonic()
             self.message = "Подключение Tor…"
         except Exception:
             self.stop()
@@ -226,7 +260,11 @@ class Application:
         raise RuntimeError("Локальный прокси не запустился. Откройте журнал.")
 
     def stop(self):
+        self.reconnect_at = None
         try:
+            if self.checks:
+                self.checks.close()
+                self.checks = None
             self.proxy.restore()
         finally:
             if self.job:
@@ -258,44 +296,57 @@ class Application:
             raise
         self.message = "Скачивание запущено"
 
+    def schedule_restart(self):
+        self.stop()
+        if self.restart_count >= 3:
+            self.message = "Не удалось восстановить соединение. Откройте журнал."
+            return
+        self.reconnect_at = time.monotonic() + 5 * 2 ** self.restart_count
+        self.restart_count += 1
+        self.message = "Восстанавливаем соединение…"
+
     def tick(self):
         if self.updater and self.updater.poll() is not None:
             self.message = "Ресурсы обновлены. Переподключитесь." if self.updater.returncode == 0 else "Часть ресурсов не обновилась"
             self.updater = None
             self.update_job.close()
             self.update_job = None
-        if not self.children:
-            return
-        if any(child.poll() is not None for child in self.children):
-            self.stop()
-            self.message = "Компонент завершился. Откройте журнал."
-            return
         now = time.monotonic()
+        if not self.children:
+            if self.reconnect_at is not None and now >= self.reconnect_at:
+                self.reconnect_at = None
+                try:
+                    self.start()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    self.schedule_restart()
+            return
+        if self.progress >= 100 and now - self.connected_at >= 120:
+            self.restart_count = 0
+        if any(child.poll() is not None for child in self.children):
+            self.schedule_restart()
+            return
         if now >= self.next_update:
             self.update(scheduled=True)
             self.next_update = now + 15 * 60
-        if now - self.last_sample < 3:
+        unhealthy = self.checks.tick(self.progress >= 100, self.generation)
+        if not unhealthy and now - self.last_sample < 3:
             return
         self.last_sample = now
+
+        def control():
+            return core.tor_control(DATA / "runtime/control.authcookie", ("127.0.0.1", self.control_port))
+
         try:
-            cookie = (DATA / "runtime/control.authcookie").read_bytes()
-            with socket.create_connection(("127.0.0.1", self.control_port), timeout=0.5) as conn:
-                with conn.makefile("rb") as reader:
-                    core.control_exchange(conn, reader, "AUTHENTICATE " + cookie.hex())
-                    phase = core.control_exchange(conn, reader, "GETINFO status/bootstrap-phase")
-                    match = re.search(r"\bPROGRESS=(\d+)", phase)
-                    if not match:
-                        return
-                    progress = int(match[1])
-                    if progress != self.progress:
-                        self.progress, self.since = progress, now
-                    if progress < 100 and now - self.since >= 90:
-                        self.index = (self.index + 1) % len(self.batches)
-                        bridges = " ".join("Bridge=" + json.dumps(line) for line in self.batches[self.index])
-                        core.control_exchange(conn, reader, "SETCONF " + bridges)
-                        self.since = now
+            index, self.progress, self.since = core.check_bridge_progress(
+                control, self.batches, self.index, self.progress, self.since, unhealthy,
+                online=bool(self.checks.profile if self.checks.policy["adaptive_bridges"]
+                            else network_profile(self.checks.policy)))
+            if index != self.index:
+                self.generation += 1
+                self.index = index
         except (OSError, UnicodeError):
-            pass
+            if unhealthy:
+                self.schedule_restart()
 
     def close(self):
         try:
@@ -424,13 +475,14 @@ def interface(screen, app):
                 tab, offset = key - ord("1"), 0
                 next_disk_read = 0.0
             elif key in (10, 13) and tab == 0:
-                if app.children:
+                if app.children or app.reconnect_at is not None:
                     app.stop()
                     app.message = "Отключено"
                 else:
+                    app.restart_count = 0
                     app.start()
             elif key in (ord("m"), ord("M")):
-                if app.children:
+                if app.children or app.reconnect_at is not None:
                     raise ValueError("Сначала отключите соединение")
                 app.mode = "vpn" if app.mode == "proxy" else "proxy"
             elif key in (ord("u"), ord("U")):

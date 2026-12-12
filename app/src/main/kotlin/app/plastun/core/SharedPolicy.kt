@@ -5,6 +5,13 @@ internal object SharedPolicy {
     const val RU_DNS = "77.88.8.8"
     val RU_SUFFIXES = listOf("ru", "su", "xn--p1ai", "xn--80adxhks", "xn--p1acf", "xn--d1acj3b", "moscow", "tatar")
     val FAKEIP_RANGES = listOf("198.18.0.0/15", "fc00::/18")
+    val BRIDGE_HEALTH_URLS = listOf("https://check.torproject.org/api/ip", "https://example.com/")
+    const val BRIDGE_DOWNLOAD_URL = "https://raw.githubusercontent.com/thecommonrussianbear/plastun/150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png"
+    const val BRIDGE_DOWNLOAD_BYTES = 57609
+    const val BRIDGE_HEALTH_INTERVAL = 60
+    const val BRIDGE_PROFILE_TIMEOUT = 604800
+    const val BRIDGE_PROBE_INTERVAL = 600
+    const val BRIDGE_FAILURE_THRESHOLD = 3
     const val OBFUSCATED_ONLY = false
     const val CUSTOM_ONLY = false
     const val ANTI_DPI = true

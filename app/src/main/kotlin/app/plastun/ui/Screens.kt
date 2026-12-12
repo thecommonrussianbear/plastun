@@ -768,7 +768,7 @@ private fun NetworkPolicyPanel(paths: Paths) {
         )
         PolicySwitch(
             "АДАПТИВНЫЕ МОСТЫ",
-            "Ставить скачанные наборы с успешным bootstrap Tor выше; неудачные — ниже. Порядок своих мостов не меняется.",
+            "Проверять скачанные мосты отдельно от текущего соединения и предпочитать устойчивые и быстрые. Свои мосты сохраняют порядок.",
             remember { runCatching { options.adaptiveBridges }.getOrDefault(true) },
             { options.adaptiveBridges = it }, ::changed,
         )

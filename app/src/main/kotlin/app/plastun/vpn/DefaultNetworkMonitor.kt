@@ -47,6 +47,10 @@ class DefaultNetworkMonitor(
     var hasIpv6: Boolean = false
         private set
 
+    @Volatile
+    var networkType: String? = null
+        private set
+
     /** Android currently requires the user to log in to this network. */
     @Volatile
     var captivePortal: Boolean = false
@@ -121,10 +125,18 @@ class DefaultNetworkMonitor(
         val ipv6 = lp?.let(::globalIpv6) ?: false
         val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
         val captive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
-        val key = "$network|${lp?.interfaceName}|$ipv6|$metered|$captive"
+        val type = when {
+            caps == null -> null
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        val key = "$network|${lp?.interfaceName}|$ipv6|$metered|$captive|$type"
         if (!force && key == published) return
         published = key
         hasIpv6 = ipv6
+        networkType = type
         captivePortal = captive
         firstPublish.complete(Unit)
         onNetworkChanged(network)

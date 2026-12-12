@@ -19,7 +19,7 @@ class StageDesktopTests(unittest.TestCase):
             root = Path(temporary)
             stage_core(root / "service", portable=False)
             stage_core(root / "portable", portable=True)
-            for name in ("resources.py", "shared_policy.py", "vless.py"):
+            for name in ("resources.py", "bridge_health.py", "shared_policy.py", "vless.py"):
                 self.assertEqual((root / "service" / name).read_bytes(),
                                  (root / "portable" / name).read_bytes())
             self.assertEqual((root / "service/run").read_bytes(),
@@ -53,6 +53,34 @@ assert command[-2:] == ['-f', 'torrc']
 assert cwd == torrc.parent
 """], cwd=root, check=True)
 
+
+    def test_portable_restarts_failed_components_with_a_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage_core(root, portable=True)
+            subprocess.run([sys.executable, "-c", """
+import runpy
+from unittest.mock import Mock
+client = runpy.run_path("plastun.py")
+Application = client["Application"]
+app = Application.__new__(Application)
+app.stop = Mock()
+app.start = Mock()
+app.updater = None
+app.children = [Mock()]
+app.children[0].poll.return_value = 1
+app.progress, app.connected_at, app.restart_count = 0, 0, 0
+app.tick()
+assert app.restart_count == 1 and app.reconnect_at is not None
+app.stop.assert_called_once()
+app.children = []
+app.reconnect_at = 0
+app.tick()
+app.start.assert_called_once()
+app.restart_count = 3
+app.schedule_restart()
+assert app.reconnect_at is None
+"""], cwd=root, check=True)
 
     def test_windows_tor_runtime_escapes_only_non_ascii_paths(self):
         with tempfile.TemporaryDirectory() as temporary:

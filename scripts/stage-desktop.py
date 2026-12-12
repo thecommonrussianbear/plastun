@@ -8,7 +8,7 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CORE = ("run", "resources.py", "shared_policy.py", "vless.py")
+CORE = ("run", "resources.py", "bridge_health.py", "shared_policy.py", "vless.py")
 
 
 def stage_core(destination, portable):

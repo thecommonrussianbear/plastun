@@ -80,6 +80,11 @@
         </provider>
 
         <service
+            android:name=".tor.BridgeProbeService"
+            android:exported="false"
+            android:process=":bridge_probe" />
+
+        <service
             android:name="org.torproject.jni.TorService"
             android:process=":core"
             tools:node="merge" />

@@ -9,9 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,6 +28,7 @@ import app.plastun.core.AppRules
 import app.plastun.core.Options
 import app.plastun.core.Paths
 import app.plastun.core.ResourceUpdater
+import app.plastun.core.SharedPolicy
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import app.plastun.core.libbox.CommandServer
@@ -35,15 +38,20 @@ import app.plastun.core.libbox.OverrideOptions
 import app.plastun.core.libbox.SetupOptions
 import app.plastun.core.libbox.SystemProxyStatus
 import app.plastun.tor.Bridge
+import app.plastun.tor.BridgeProbe
+import app.plastun.tor.BridgeProbeHistory
 import app.plastun.tor.BridgeSelector
 import app.plastun.tor.BridgeStats
 import app.plastun.tor.Lyrebird
 import app.plastun.tor.TorConfig
 import app.plastun.tor.TorController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -113,15 +121,19 @@ class CoreService : VpnService() {
                 ACTION_NETWORK_POLICY_CHANGED -> scope.launch {
                     runCatching {
                         val snapshot = options.snapshot()
+                        val routingChanged = strictUdp != snapshot.strictUdp || allowLan != snapshot.allowLan ||
+                            captivePortalBypass != snapshot.captivePortalBypass
                         strictUdp = snapshot.strictUdp
                         allowLan = snapshot.allowLan
                         captivePortalBypass = snapshot.captivePortalBypass
-                        adaptiveBridges = snapshot.adaptiveBridges
-                        bridgeLock.withLock {
-                            val batches = loadBridgeBatches(snapshot)
-                            if (batches.isNotEmpty()) replaceBridgeBatches(batches)
+                        if (adaptiveBridges != snapshot.adaptiveBridges) {
+                            adaptiveBridges = snapshot.adaptiveBridges
+                            bridgeLock.withLock {
+                                val batches = loadBridgeBatches(snapshot)
+                                if (batches.isNotEmpty()) replaceBridgeBatches(batches)
+                            }
                         }
-                        reloadSingBox("network policy changed")
+                        if (routingChanged) reloadSingBox("network policy changed")
                     }.onFailure { tor.logError("cannot apply network policy: $it") }
                 }
                 ACTION_NEW_IDENTITY -> scope.launch {
@@ -266,6 +278,8 @@ class CoreService : VpnService() {
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
                 whitelist = if (whitelistMode) loadWhitelist() else emptyList()
                 if (whitelistMode) check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
+                monitor.start()
+                withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
                 val batches = loadBridgeBatches(snapshot)
                 check(batches.isNotEmpty()) {
                     when {
@@ -294,10 +308,6 @@ class CoreService : VpnService() {
                         (if (lanProxy) " (hotspot proxy on port ${SingBoxConfig.LAN_PROXY_PORT})" else ""),
                 )
                 setupLibbox()
-                monitor.start()
-                // Know the network (IPv6 or not) before the first config, so sing-box
-                // is not reloaded right after it starts.
-                kotlinx.coroutines.withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
                 reloadLock.withLock {
                     if (phase.finishing) return@launch
                     val server = Libbox.newCommandServer(commandHandler, platform)
@@ -336,6 +346,7 @@ class CoreService : VpnService() {
                     batchIndex = 0
                 }
                 launch { bridgeWatchdog() }
+                launch { bridgeHealthLoop(transports) }
                 launch { resourceLoop() }
                 launch { speedLoop() }
                 launch { logTrimLoop() }
@@ -368,16 +379,102 @@ class CoreService : VpnService() {
      * leave tor stuck at a low percentage forever.
      */
     private suspend fun bridgeWatchdog() {
+        var network: Network? = null
+        var networkSince = 0L
         while (!phase.finishing) {
-            kotlinx.coroutines.delay(5_000)
+            delay(5_000)
             tor.pollBootstrap()
+            val current = monitor.currentNetwork
+            val now = SystemClock.elapsedRealtime()
+            if (network != current || current == null || monitor.captivePortal) {
+                network = current
+                networkSince = now
+            }
+            if (current == null || monitor.captivePortal) continue
             bridgeLock.withLock {
                 val t = tor.state.value
                 if (phase.finishing || !t.running || t.ready) return@withLock
-                if (android.os.SystemClock.elapsedRealtime() - t.lastProgressAt < STALL_MS) return@withLock
+                if (now - maxOf(t.lastProgressAt, networkSince) < STALL_MS) return@withLock
                 bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = false) }
                 val next = (batchIndex + 1) % bridgeBatches.size
                 applyBridgeBatch(next)
+            }
+        }
+    }
+
+    private val probeHistory by lazy { BridgeProbeHistory(paths.settings.resolve("bridge-probe-history.json")) }
+    private var probeCandidates: List<Bridge> = emptyList()
+
+    private fun bridgeProfile(): String? {
+        if (monitor.currentNetwork == null || monitor.captivePortal) return null
+        val type = monitor.networkType ?: return null
+        val options = connectOptions ?: return null
+        return "$type|${options.first}|${options.second}"
+    }
+
+    /** Use the live route for health and a different Tor process for candidate measurements. */
+    private suspend fun bridgeHealthLoop(transports: Map<String, String>) {
+        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP))
+        var network: Network? = null
+        var failures = 0
+        var nextHealth = 0L
+        var nextProbe = 0L
+        var active: List<Bridge>? = null
+        while (!phase.finishing) {
+            delay(2_000)
+            val profile = bridgeProfile()
+            if (!adaptiveBridges || !tor.state.value.ready || profile == null) {
+                network = null
+                continue
+            }
+            val currentNetwork = monitor.currentNetwork
+            val activeBatch = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) }
+            val now = SystemClock.elapsedRealtime()
+            if (currentNetwork != network || activeBatch != active) {
+                network = currentNetwork
+                active = activeBatch
+                failures = 0
+                nextHealth = now
+                nextProbe = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
+            }
+            val stillCurrent = {
+                !phase.finishing && adaptiveBridges && monitor.currentNetwork == currentNetwork &&
+                    bridgeProfile() == profile && tor.state.value.ready
+            }
+            if (now >= nextHealth) {
+                nextHealth = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
+                val healthy = BridgeProbe.healthy(paths.torSocks, stillCurrent)
+                if (!stillCurrent()) continue
+                failures = if (healthy) 0 else failures + 1
+                if (failures >= SharedPolicy.BRIDGE_FAILURE_THRESHOLD) {
+                    failures = 0
+                    bridgeLock.withLock {
+                        if (!stillCurrent() || bridgeBatches.size < 2 ||
+                            bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
+                        tor.note("Tor health checks failed; trying the next bridge set")
+                        if (!applyBridgeBatch((batchIndex + 1) % bridgeBatches.size)) {
+                            onTorDied()
+                        }
+                    }
+                }
+            } else if (now >= nextProbe && failures == 0) {
+                nextProbe = now + SharedPolicy.BRIDGE_PROBE_INTERVAL * 1000L
+                val candidates = bridgeLock.withLock {
+                    probeCandidates.filter { it.isVanilla || it.transport in transports }
+                }
+                val candidate = probeHistory.next(profile, candidates) ?: continue
+                try {
+                    val duration = probe.measure(candidate, transports, stillCurrent)
+                    if (stillCurrent()) bridgeLock.withLock {
+                        if (candidate in probeCandidates) probeHistory.record(profile, candidate, duration)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: java.io.IOException) {
+                    tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
+                } catch (e: IllegalStateException) {
+                    tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -387,11 +484,11 @@ class CoreService : VpnService() {
     private var batchIndex = 0
 
     /** Advances the cursor even after a rejected batch so the next try can use a different set. */
-    private suspend fun applyBridgeBatch(index: Int) {
+    private suspend fun applyBridgeBatch(index: Int): Boolean {
         batchIndex = index
-        if (tor.setBridges(bridgeBatches[index])) {
-            status.update { it.copy(detail = batchLabel(index, bridgeBatches.size)) }
-        }
+        if (!tor.setBridges(bridgeBatches[index])) return false
+        status.update { it.copy(detail = batchLabel(index, bridgeBatches.size)) }
+        return true
     }
 
     private suspend fun replaceBridgeBatches(batches: List<List<Bridge>>) {
@@ -412,11 +509,18 @@ class CoreService : VpnService() {
         // Explicit user order always wins over learned statistics.
         val ownBatches = BridgeSelector.batches(own)
         customBatchCount = ownBatches.size
-        if (snapshot.customBridgesOnly) return ownBatches
+        if (snapshot.customBridgesOnly) {
+            probeCandidates = emptyList()
+            return ownBatches
+        }
         val downloaded = Bridge.parseAll(paths.resource(BundledResources.BRIDGES).readText())
             .filter { usable(it) && it !in own }
-        val downloadedBatches = bridgeStats.prioritize(BridgeSelector.batches(downloaded), snapshot.adaptiveBridges)
-        return ownBatches + downloadedBatches
+        probeCandidates = downloaded
+        val ranked = if (snapshot.adaptiveBridges) probeHistory.ranked(bridgeProfile(), downloaded) else emptyList()
+        val rankedSet = ranked.toSet()
+        val remaining = BridgeSelector.batches(downloaded.filterNot { it in rankedSet })
+        val downloadedBatches = bridgeStats.prioritize(remaining, snapshot.adaptiveBridges)
+        return ownBatches + ranked.map { listOf(it) } + downloadedBatches
     }
 
     private var customBatchCount = 0
