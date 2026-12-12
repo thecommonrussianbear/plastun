@@ -147,6 +147,34 @@ class OptionsTest {
     }
 
     @Test
+    fun `direct domains default to empty and normalize and clear across reloads`() {
+        val settings = directory.newFolder()
+        val options = Options(settings)
+        assertEquals(emptyList<String>(), options.snapshot().directDomains)
+        options.directDomains = listOf(" Example.ORG. ", "пример.рф", "example.org")
+        assertEquals(listOf("example.org", "xn--e1afmkfd.xn--p1ai"), Options(settings).snapshot().directDomains)
+        options.directDomains = emptyList()
+        assertEquals(emptyList<String>(), Options(settings).snapshot().directDomains)
+    }
+
+    @Test
+    fun `invalid direct domains never replace valid stored settings`() {
+        val settings = directory.newFolder()
+        val options = Options(settings)
+        options.directDomains = listOf("example.org")
+        val file = File(settings, "options.json")
+        val original = file.readText()
+        for (bad in listOf("https://example.org", "*.example.org", "192.0.2.1", "hello..org", "org", "example.org:443")) {
+            assertThrows(IllegalArgumentException::class.java) { options.directDomains = listOf(bad) }
+            assertEquals(original, file.readText())
+        }
+        val damaged = """{"direct_domains":[42]}"""
+        file.writeText(damaged)
+        assertThrows(IOException::class.java) { options.snapshot() }
+        assertEquals(damaged, file.readText())
+    }
+
+    @Test
     fun `network policy rejects wrong types without replacing the file`() {
         for (key in listOf("strict_udp", "allow_lan", "captive_portal", "adaptive_bridges")) {
             val settings = directory.newFolder()

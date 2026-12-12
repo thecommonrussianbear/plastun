@@ -51,18 +51,38 @@ def proxy_state_dir():
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "plastun"
 
 
+def normalize_direct_domains(values):
+    if not isinstance(values, list):
+        raise ValueError("direct_domains: укажите список доменов")
+    domains = {}
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("direct_domains: каждое значение должно быть строкой")
+        try:
+            domain = value.strip().encode("idna").decode("ascii").lower().removesuffix(".")
+        except UnicodeError:
+            raise ValueError(f"direct_domains: некорректный домен {value[:80]!r}") from None
+        labels = domain.split(".")
+        if (len(domain) > 253 or len(labels) < 2 or not re.search("[a-z]", labels[-1])
+                or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
+            raise ValueError(f"direct_domains: некорректный домен {value[:80]!r}")
+        domains[domain] = None
+    return list(domains)
+
+
 def settings(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         value = {}
-    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges"}:
+    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges", "direct_domains"}:
         raise ValueError("Неизвестное поле настроек")
     for key, default in DEFAULTS.items():
         if not isinstance(value.get(key, default), bool):
             raise ValueError(f"{key} должен быть true или false")
         value.setdefault(key, default)
     value.pop("lan_proxy", None)
+    value["direct_domains"] = normalize_direct_domains(value.get("direct_domains", []))
     applications = value.get("applications", {})
     if not isinstance(applications, dict) or any(
         not isinstance(path, str) or not Path(path).is_absolute() or mode not in ("tor", "direct", "block")

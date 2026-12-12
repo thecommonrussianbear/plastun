@@ -30,6 +30,9 @@ class SingBoxConfigTest {
         val dir = File("build/test-config")
         dir.mkdirs()
         File(dir, "sing-box.json").writeText(json)
+        File(dir, "sing-box-direct-domains.json").writeText(SingBoxConfig.build(
+            params.copy(directDomains = listOf("example.org"), allowLan = false, torPackages = listOf("com.termux")),
+        ))
         File(dir, "sing-box-ipv6.json").writeText(SingBoxConfig.build(params.copy(ipv6 = true)))
         File(dir, "sing-box-apps.json").writeText(SingBoxConfig.build(params.copy(torPackages = listOf("com.termux"))))
         File(dir, "sing-box-dpi.json").writeText(SingBoxConfig.build(params.copy(ptProxy = SingBoxConfig.PtProxy(40000, "u", "p"))))
@@ -71,6 +74,27 @@ class SingBoxConfigTest {
         File(dir, "pc.json").writeText(app.plastun.share.PcConfig.json(40001, SHARE_KEY))
         File(dir, "plastun-linux.sh").writeText(app.plastun.share.PcConfig.linuxScript(40001, SHARE_KEY))
         File(dir, "plastun-windows.ps1").writeText(app.plastun.share.PcConfig.windowsScript(40001, SHARE_KEY))
+    }
+
+    @Test
+    fun `custom direct domains keep their name and cannot override explicit Tor or blocked LAN`() {
+        val c = JSONObject(SingBoxConfig.build(
+            params.copy(directDomains = listOf("example.org"), allowLan = false, torPackages = listOf("com.termux")),
+        ))
+        val dns = c.getJSONObject("dns").getJSONArray("rules")
+        assertEquals("AAAA", dns.getJSONObject(0).getJSONArray("query_type").getString(0))
+        assertEquals("dns-fake", dns.getJSONObject(1).getString("server"))
+        val route = c.getJSONObject("route")
+        val raw = route.getJSONArray("rules")
+        val rules = (0 until raw.length()).map(raw::getJSONObject)
+        val resolve = rules.indexOfFirst { it.optString("action") == "resolve" }
+        val tor = rules.indexOfFirst { it.has("package_name") && it.optString("outbound") == "tor" }
+        assertTrue(tor in 0 until resolve)
+        assertEquals("dns-ru", rules[resolve].getString("server"))
+        assertEquals("ipv4_only", rules[resolve].getString("strategy"))
+        assertTrue(rules[resolve + 1].getJSONArray("rules").getJSONObject(1).getBoolean("ip_is_private"))
+        assertEquals("direct", rules[resolve + 2].getString("outbound"))
+        assertEquals("tor", route.getString("final"))
     }
 
     @Test

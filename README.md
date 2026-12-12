@@ -103,6 +103,7 @@ Example desktop configuration:
   "adaptive_bridges": true,
   "strict_udp": false,
   "allow_lan": true,
+  "direct_domains": ["example.org", "пример.рф"],
   "applications": {
     "/usr/bin/example": "block"
   },
@@ -115,6 +116,15 @@ Example desktop configuration:
 List mirror URLs in order of preference or leave `mirrors` empty to use the built-in sources. Downloads that fail validation leave the existing data in place. Routing settings and updated resources take effect when you reconnect.
 
 Existing settings and update history are read strictly before any write or core policy update. Invalid known values are not silently replaced with defaults, and a damaged file is left untouched; unknown fields remain forward-compatible. Generated Linux and Windows computer-sharing installers also verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
+
+### Direct domains
+
+Add a domain such as `example.org` to route it and its subdomains directly. Use bare hostnames. Internationalized domains are supported. Applications explicitly assigned to Tor or Block keep their existing routing policy.
+
+- **Android.** Open **Settings → Защита и маршрутизация → Прямые домены**. Enter one domain per line and press **Сохранить домены**.
+- **Debian, AppImage and Windows.** Open Settings, press `E`, and fill the `direct_domains` array in `sources.json`. Reconnect to apply the new rules. On Debian the editor opens the configuration for the selected mode.
+
+Remove all entries or use an empty array to clear your direct-domain rules.
 
 ### Adaptive bridges
 

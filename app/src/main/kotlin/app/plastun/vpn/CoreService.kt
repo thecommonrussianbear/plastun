@@ -122,7 +122,8 @@ class CoreService : VpnService() {
                     runCatching {
                         val snapshot = options.snapshot()
                         val routingChanged = strictUdp != snapshot.strictUdp || allowLan != snapshot.allowLan ||
-                            captivePortalBypass != snapshot.captivePortalBypass
+                            captivePortalBypass != snapshot.captivePortalBypass || directDomains != snapshot.directDomains
+                        directDomains = snapshot.directDomains
                         strictUdp = snapshot.strictUdp
                         allowLan = snapshot.allowLan
                         captivePortalBypass = snapshot.captivePortalBypass
@@ -270,6 +271,7 @@ class CoreService : VpnService() {
                 val snapshot = options.snapshot()
                 val (antiDpi, whitelistMode) = (snapshot.antiDpi to snapshot.whitelistMode).also { connectOptions = it }
                 strictUdp = snapshot.strictUdp
+                directDomains = snapshot.directDomains
                 allowLan = snapshot.allowLan
                 captivePortalBypass = snapshot.captivePortalBypass
                 adaptiveBridges = snapshot.adaptiveBridges
@@ -545,6 +547,9 @@ class CoreService : VpnService() {
     private var strictUdp = false
 
     @Volatile
+    private var directDomains = emptyList<String>()
+
+    @Volatile
     private var allowLan = true
 
     @Volatile
@@ -807,6 +812,7 @@ class CoreService : VpnService() {
             torPackages = appRules.packages(AppRules.Mode.TOR),
             blockedPackages = appRules.packages(AppRules.Mode.BLOCK),
             strictUdp = strictUdp,
+            directDomains = directDomains,
             allowLan = allowLan,
             logFile = paths.singBoxLog.absolutePath,
             // Release: errors only, no list of visited sites on the phone.

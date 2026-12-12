@@ -1,5 +1,6 @@
 package app.plastun.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -38,6 +39,11 @@ class Options(settingsDir: File) {
     var strictUdp: Boolean
         get() = read().optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP)
         set(value) = setOption(STRICT_UDP, value)
+
+    /** Domains and their subdomains that use the direct route. */
+    var directDomains: List<String>
+        get() = read().let(::domainsFrom)
+        set(value) = setOption(DIRECT_DOMAINS, JSONArray(DirectDomains.normalize(value)))
 
     /** Allow apps in the tunnel to reach private/local addresses directly. */
     var allowLan: Boolean
@@ -104,6 +110,7 @@ class Options(settingsDir: File) {
         val whitelistMode: Boolean,
         val customBridgesOnly: Boolean,
         val strictUdp: Boolean,
+        val directDomains: List<String>,
         val allowLan: Boolean,
         val captivePortalBypass: Boolean,
         val adaptiveBridges: Boolean,
@@ -126,6 +133,7 @@ class Options(settingsDir: File) {
             whitelistMode = json.optBoolean(WHITELIST, SharedPolicy.WHITELIST),
             customBridgesOnly = json.optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY),
             strictUdp = json.optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP),
+            directDomains = domainsFrom(json),
             allowLan = json.optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN),
             captivePortalBypass = json.optBoolean(CAPTIVE_PORTAL, SharedPolicy.CAPTIVE_PORTAL),
             adaptiveBridges = json.optBoolean(ADAPTIVE_BRIDGES, SharedPolicy.ADAPTIVE_BRIDGES),
@@ -134,6 +142,17 @@ class Options(settingsDir: File) {
             shareEnabled = shareEnabled,
             share = credentials,
         )
+    }
+
+    private fun domainsFrom(json: JSONObject): List<String> {
+        if (!json.has(DIRECT_DOMAINS)) return emptyList()
+        val array = json.optJSONArray(DIRECT_DOMAINS) ?: invalid(DIRECT_DOMAINS)
+        val values = List(array.length()) { array.opt(it) as? String ?: invalid(DIRECT_DOMAINS) }
+        return try {
+            DirectDomains.normalize(values)
+        } catch (_: IllegalArgumentException) {
+            invalid(DIRECT_DOMAINS)
+        }
     }
 
     private fun shareFrom(json: JSONObject): Pair<Int, String>? =
@@ -164,6 +183,7 @@ class Options(settingsDir: File) {
 
     /** Unknown keys stay forward-compatible; every key understood here must have a valid value. */
     private fun validate(json: JSONObject) {
+        domainsFrom(json)
         for (key in BOOLEAN_KEYS) {
             if (json.has(key) && json.opt(key) !is Boolean) invalid(key)
         }
@@ -213,6 +233,7 @@ class Options(settingsDir: File) {
         const val SHARE = "share"
         const val CUSTOM_ONLY = "custom_bridges_only"
         const val STRICT_UDP = "strict_udp"
+        const val DIRECT_DOMAINS = "direct_domains"
         const val ALLOW_LAN = "allow_lan"
         const val CAPTIVE_PORTAL = "captive_portal"
         const val ADAPTIVE_BRIDGES = "adaptive_bridges"

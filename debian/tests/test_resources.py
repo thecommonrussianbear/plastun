@@ -44,6 +44,23 @@ class ResourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resources.settings(self.config)
 
+    def test_direct_domains_normalize_and_default_to_empty(self):
+        self.assertEqual([], resources.settings(self.config)["direct_domains"])
+        values = {"direct_domains": [" Example.ORG. ", "пример.рф", "example.org"]}
+        self.config.write_text(json.dumps(values), encoding="utf-8")
+        self.assertEqual(["example.org", "xn--e1afmkfd.xn--p1ai"],
+                         resources.settings(self.config)["direct_domains"])
+
+    def test_direct_domains_reject_urls_wildcards_addresses_and_wrong_types(self):
+        for value in ("example.org", None, [3], ["https://example.org"], ["example.org:443"],
+                      ["192.0.2.1"], ["*.example.org"], ["example..org"], ["foo_bar.org"], ["org"]):
+            with self.subTest(value=value):
+                original = json.dumps({"direct_domains": value})
+                self.config.write_text(original, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    resources.settings(self.config)
+                self.assertEqual(original, self.config.read_text(encoding="utf-8"))
+
     def test_invalid_mirror_ports(self):
         for port in ("zero", "0", "65536"):
             with self.subTest(port=port):

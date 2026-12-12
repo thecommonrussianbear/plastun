@@ -7,5 +7,6 @@
   "allow_lan": true,
   "captive_portal": true,
   "adaptive_bridges": true,
+  "direct_domains": [],
   "mirrors": {}
 }

@@ -53,6 +53,7 @@ import app.plastun.ComponentStatus
 import app.plastun.core.Battery
 import app.plastun.core.BundledResources
 import app.plastun.core.CustomBridges
+import app.plastun.core.DirectDomains
 import app.plastun.core.LogTail
 import app.plastun.core.Paths
 import app.plastun.core.Tethering
@@ -748,6 +749,33 @@ private fun NetworkPolicyPanel(paths: Paths) {
         Intent(CoreService.ACTION_NETWORK_POLICY_CHANGED).setPackage(context.packageName),
     )
     SettingsSection("ЗАЩИТА И МАРШРУТИЗАЦИЯ") {
+        var domains by rememberSaveable { mutableStateOf(options.directDomains.joinToString("\n")) }
+        var domainError by rememberSaveable { mutableStateOf<String?>(null) }
+        PixelPanel("ПРЯМЫЕ ДОМЕНЫ") {
+            Text(
+                "Один домен на строку. example.org включает и его поддомены. Пустой список удаляет исключения.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            PixelTextField(domains, {
+                domains = it
+                domainError = null
+            })
+            domainError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            PixelButton("Сохранить домены", {
+                val normalized = try {
+                    DirectDomains.normalize(domains.lineSequence().filterNot(String::isBlank).toList())
+                } catch (e: IllegalArgumentException) {
+                    domainError = e.message
+                    null
+                }
+                if (normalized != null && saveOption(context) { options.directDomains = normalized }) {
+                    domains = normalized.joinToString("\n")
+                    domainError = null
+                    changed()
+                    Toast.makeText(context, "Прямые домены сохранены", Toast.LENGTH_SHORT).show()
+                }
+            })
+        }
         PolicySwitch(
             "СТРОГИЙ UDP",
             "Блокировать зарубежный UDP вместо выхода напрямую. QUIC блокируется всегда; приложениям может понадобиться TCP.",

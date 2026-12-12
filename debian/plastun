@@ -211,7 +211,7 @@ def edit_mirrors(mode, screen):
         terminal_command(screen, ["sudoedit", str(path)])
         terminal_command(screen, ["/usr/bin/sudo", "/usr/bin/python3",
                                   "/usr/lib/plastun/resources.py", "vpn", "validate", str(path)])
-        return "Проверка пройдена. [U] Скачать сейчас"
+        return "Настройки проверены. [R] Переподключить"
     value = settings(path)
     value.setdefault("obfuscated_only", False)
     value.setdefault("custom_only", False)
@@ -219,7 +219,7 @@ def edit_mirrors(mode, screen):
     save(path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode())
     initial = path.read_bytes()
     changed = edit_file(screen, path, initial, settings)
-    return "Зеркала сохранены. [U] Скачать сейчас" if changed else "Зеркала без изменений"
+    return "Настройки сохранены. [R] Переподключить" if changed else "Настройки без изменений"
 
 
 def update_now(mode, screen):
@@ -371,7 +371,7 @@ def draw(screen, colors, mode, tab, current, offset, notice):
         except (OSError, ValueError):
             marker = "ошибка настроек"
         put(body + 5, 2, f"[O] Только маскируемые мосты  ·  {marker}", teal)
-        put(body + 6, 2, "[E] Анти-DPI и белые списки", teal)
+        put(body + 6, 2, "[E] Настройки · прямые домены (direct_domains)", teal)
         actions = "[R] Переподключить  [Q] Выход"
 
     put(height - 3, 2, notice, teal)

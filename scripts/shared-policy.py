@@ -63,7 +63,7 @@ def outputs():
     for name, value in {**POLICY["routing"], "defaults": POLICY["defaults"],
                         "bridge_checks": POLICY["bridge_checks"], "resources": desktop}.items():
         python += f"{name.upper()} = {pformat(value, width=100, sort_dicts=False)}\n"
-    defaults = {**POLICY["defaults"], "mirrors": {}}
+    defaults = {**POLICY["defaults"], "direct_domains": [], "mirrors": {}}
     return {
         "app/src/main/kotlin/app/plastun/core/SharedPolicy.kt": kotlin(),
         "debian/shared_policy.py": python,

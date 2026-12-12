@@ -462,6 +462,7 @@ def interface(screen, app):
             put(8, "[B] Личные мосты")
             put(10, f"Анти-DPI  {'да' if options['anti_dpi'] else 'нет'}")
             put(11, f"Белые списки / VLESS  {'да' if options['whitelist'] else 'нет'}")
+            put(12, f"Прямые домены (direct_domains) · {len(options.get('direct_domains', []))}")
             put(13, "Изменения применяются при переподключении")
         put(height - 4, app.message, colors[0])
         put(height - 2, "[Enter] Подключить/отключить  [M] Режим  [U] Скачать")

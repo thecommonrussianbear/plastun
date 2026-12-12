@@ -55,6 +55,37 @@ class RunTests(unittest.TestCase):
         self.assertEqual("sniff", rules[1]["action"])
         self.assertEqual("hijack-dns", rules[2]["action"])
 
+    def test_custom_domains_are_resolved_directly_after_app_overrides(self):
+        domain = ["example.org"]
+        policy = {"direct_domains": domain, "allow_lan": False,
+                  "applications": {"/usr/bin/example": "tor", "/usr/bin/blocked": "block"}}
+        for proxy in (False, True):
+            with self.subTest(proxy=proxy):
+                config = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"),
+                                             proxy=proxy, policy=policy, ipv6=False)
+                dns = config["dns"]["rules"]
+                rules = config["route"]["rules"]
+                self.assertEqual(["AAAA"], dns[0]["query_type"])
+                self.assertEqual("dns-fake", dns[1]["server"])
+                self.assertEqual(domain, dns[1]["domain_suffix"])
+                direct = rules.index({"domain_suffix": domain, "outbound": "direct"})
+                self.assertEqual("ipv4_only", rules[direct - 2]["strategy"])
+                self.assertEqual("dns-ru", rules[direct - 2]["server"])
+                self.assertEqual({"ip_is_private": True}, rules[direct - 1]["rules"][1])
+                if not proxy:
+                    tor = rules.index({"inbound": ["tun-in"], "process_path": ["/usr/bin/example"],
+                                       "outbound": "tor"})
+                    self.assertLess(tor, direct - 2)
+                self.assertEqual("tor", config["route"]["final"])
+
+    def test_custom_domains_keep_ipv6_when_available(self):
+        config = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"),
+                                     policy={"direct_domains": ["example.org"]}, ipv6=True)
+        self.assertEqual(["A", "AAAA"], config["dns"]["rules"][0]["query_type"])
+        custom = [rule for rule in config["route"]["rules"] if rule.get("domain_suffix") == ["example.org"]]
+        self.assertEqual("prefer_ipv4", custom[0]["strategy"])
+        self.assertEqual("direct", custom[1]["outbound"])
+
     def test_russian_aaaa_only_with_ipv6(self):
         def aaaa_rules(ipv6):
             config = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), ipv6=ipv6)

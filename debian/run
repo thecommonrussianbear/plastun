@@ -57,6 +57,28 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             "stack": "gvisor",
         }]
     policy = policy or {}
+    direct_domains = policy.get("direct_domains", [])
+    allow_lan = policy.get("allow_lan", True)
+    domain_dns = []
+    domain_routes = []
+    if direct_domains:
+        # Preserve domain metadata for protocols without a sniffable hostname.
+        if not ipv6:
+            domain_dns.append({"domain_suffix": direct_domains, "query_type": ["AAAA"],
+                               "action": "predefined", "rcode": "NOERROR"})
+        domain_dns.extend((
+            {"domain_suffix": direct_domains, "query_type": ["A", "AAAA"], "server": "dns-fake"},
+            {"domain_suffix": direct_domains, "action": "predefined", "rcode": "NOERROR"},
+        ))
+        domain_routes.append({"domain_suffix": direct_domains, "action": "resolve", "server": "dns-ru",
+                              "strategy": "prefer_ipv4" if ipv6 else "ipv4_only"})
+        # Explicitly check DNS answers because the first LAN rule ran before resolution.
+        if not allow_lan:
+            domain_routes.append({
+                "type": "logical", "mode": "and",
+                "rules": [{"domain_suffix": direct_domains}, {"ip_is_private": True}], "action": "reject",
+            })
+        domain_routes.append({"domain_suffix": direct_domains, "outbound": "direct"})
     transport_rules = []
     if transport_proxy:
         port, username, password = transport_proxy
@@ -98,6 +120,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                 {"type": "fakeip", "tag": "dns-fake", "inet4_range": FAKEIP_RANGES[0], "inet6_range": FAKEIP_RANGES[1]},
             ],
             "rules": [
+                *domain_dns,
                 # Without IPv6 on the host, Russian names get no AAAA answer (as on Android):
                 # otherwise an app connects over IPv6 into the TUN, the direct dial fails after
                 # the tunnel accepted the connection, and the app sees it closed instead of
@@ -129,10 +152,11 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
-                *([] if policy.get("allow_lan", True) else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
-                ({"ip_is_private": True, "outbound": "direct"} if policy.get("allow_lan", True)
+                *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
+                ({"ip_is_private": True, "outbound": "direct"} if allow_lan
                  else {"ip_is_private": True, "action": "reject"}),
                 *app_rules,
+                *domain_routes,
                 {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
                 {"rule_set": RULE_SETS, "outbound": "direct"},
                 {"network": "udp", "port": 443, "action": "reject"},

@@ -12,15 +12,14 @@ import org.json.JSONObject
  *  2. DNS queries from apps are answered by sing-box itself (hijack-dns).
  *  3. Local networks go direct or are rejected, according to allowLan.
  *  4. Apps explicitly assigned to Tor use it for external TCP, Russian ones too; their UDP is rejected.
- *  5. Russian domains (TLD and geosite lists) and Russian IPs (geoip) go direct.
+ *  5. Custom direct domains, Russian domains (TLD and geosite lists) and Russian IPs (geoip) go direct.
  *  6. QUIC to everything else is rejected, so apps fall back to TCP via Tor.
  *  7. Other UDP goes direct or is rejected, according to strictUdp.
  *  8. Everything else goes to Tor.
  *
- * DNS: Russian names are resolved by a Russian resolver, directly. Every other
- * name gets a fake IP (A/AAAA) or an empty answer (other types); sing-box maps it back to the name and hands the name to
- * Tor, which resolves it at the exit. No foreign name leaves the device in
- * plain DNS.
+ * Russian names normally use the direct resolver. Custom domains keep their
+ * names through FakeIP so even protocols without a hostname can be routed.
+ * The direct route resolves them locally, while Tor resolves tunneled names.
  */
 object SingBoxConfig {
 
@@ -65,6 +64,7 @@ object SingBoxConfig {
         val blockedPackages: List<String> = emptyList(),
         /** Reject non-Russian UDP instead of sending it outside Tor. */
         val strictUdp: Boolean = SharedPolicy.STRICT_UDP,
+        val directDomains: List<String> = emptyList(),
         /** Whether private/local addresses may bypass Tor. */
         val allowLan: Boolean = SharedPolicy.ALLOW_LAN,
         /** Anti-DPI SOCKS entry for lyrebird's bridge connections, or null. */
@@ -84,6 +84,37 @@ object SingBoxConfig {
         val ipv6: Boolean = false,
     )
 
+    private fun customDomainDnsRules(p: Params): Array<JSONObject> {
+        if (p.directDomains.isEmpty()) return emptyArray()
+        val domains = JSONArray(p.directDomains)
+        return buildList {
+            if (!p.ipv6) add(obj(
+                "domain_suffix" to domains, "query_type" to arr("AAAA"),
+                "action" to "predefined", "rcode" to "NOERROR",
+            ))
+            add(obj("domain_suffix" to domains, "query_type" to arr("A", "AAAA"), "server" to "dns-fake"))
+            add(obj("domain_suffix" to domains, "action" to "predefined", "rcode" to "NOERROR"))
+        }.toTypedArray()
+    }
+
+    private fun customDomainRouteRules(p: Params): Array<JSONObject> {
+        if (p.directDomains.isEmpty()) return emptyArray()
+        val domains = JSONArray(p.directDomains)
+        return buildList {
+            add(obj(
+                "domain_suffix" to domains, "action" to "resolve",
+                "server" to "dns-ru", "strategy" to if (p.ipv6) "prefer_ipv4" else "ipv4_only",
+            ))
+            // Hostnames can resolve to private IPs after the initial LAN check.
+            if (!p.allowLan) add(obj(
+                "type" to "logical", "mode" to "and",
+                "rules" to arr(obj("domain_suffix" to domains), obj("ip_is_private" to true)),
+                "action" to "reject",
+            ))
+            add(obj("domain_suffix" to domains, "outbound" to "direct"))
+        }.toTypedArray()
+    }
+
     fun build(p: Params): String = obj(
         "log" to obj(
             "level" to p.logLevel,
@@ -100,6 +131,7 @@ object SingBoxConfig {
                 ),
             ),
             "rules" to arr(
+                *customDomainDnsRules(p),
                 // Russian names get IPv6 answers only when the physical network has
                 // IPv6. Otherwise the browser connects over IPv6 into the tunnel, the
                 // direct dial fails after the tunnel already accepted the connection,
@@ -257,6 +289,7 @@ object SingBoxConfig {
                         obj("package_name" to arr(*p.torPackages.toTypedArray()), "outbound" to "tor"),
                     )
                 ),
+                *customDomainRouteRules(p),
                 obj("domain_suffix" to arr(*RU_DOMAIN_SUFFIXES.toTypedArray()), "outbound" to "direct"),
                 obj("rule_set" to arr("geosite-ru", "geosite-ru-inside", "geoip-ru"), "outbound" to "direct"),
                 obj("network" to "udp", "port" to 443, "action" to "reject"),
