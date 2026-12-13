@@ -20,7 +20,11 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class BridgeProbe(private val context: Context, private val geoip: File) {
+internal class BridgeProbe(
+    private val context: Context,
+    private val geoip: File,
+    private val exitCountry: String,
+) {
     suspend fun measure(
         candidate: Bridge,
         transports: Map<String, String>,
@@ -32,7 +36,7 @@ internal class BridgeProbe(private val context: Context, private val geoip: File
         socks.delete()
         control.delete()
         root.resolve("torrc").writeText(TorConfig.build(
-            socks, transports, geoip, listOf(candidate), root.resolve("probe.log"),
+            socks, transports, geoip, listOf(candidate), root.resolve("probe.log"), exitCountry,
         ))
         val bound = CompletableDeferred<Boolean>()
         val alive = AtomicBoolean(true)

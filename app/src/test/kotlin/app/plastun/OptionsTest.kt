@@ -147,6 +147,21 @@ class OptionsTest {
     }
 
     @Test
+    fun `exit country defaults to automatic and persists canonical codes`() {
+        val settings = directory.newFolder()
+        val options = Options(settings)
+        assertEquals("", options.snapshot().exitCountry)
+        options.exitCountry = " DE "
+        assertEquals("de", Options(settings).snapshot().exitCountry)
+        assertThrows(IllegalArgumentException::class.java) { options.exitCountry = "zz" }
+        assertEquals("de", Options(settings).exitCountry)
+        options.exitCountry = ""
+        assertEquals("", Options(settings).snapshot().exitCountry)
+        File(settings, "options.json").writeText("""{"exit_country":42}""")
+        assertThrows(IOException::class.java) { Options(settings).snapshot() }
+    }
+
+    @Test
     fun `direct domains default to empty and normalize and clear across reloads`() {
         val settings = directory.newFolder()
         val options = Options(settings)

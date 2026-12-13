@@ -82,6 +82,34 @@ app.schedule_restart()
 assert app.reconnect_at is None
 """], cwd=root, check=True)
 
+    def test_portable_exit_action_uses_the_primary_tor_control(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage_core(root, portable=True)
+            subprocess.run([sys.executable, "-c", """
+from contextlib import contextmanager
+from unittest.mock import patch
+import runpy
+client = runpy.run_path("plastun.py")
+app = client["Application"].__new__(client["Application"])
+app.control_port = 45550
+calls = []
+
+@contextmanager
+def control(cookie, address):
+    assert cookie.name == "control.authcookie"
+    assert address == ("127.0.0.1", 45550)
+    def exchange(command):
+        calls.append(command)
+        return "PROGRESS=100" if command.startswith("GETINFO") else "OK"
+    yield exchange
+
+with patch.object(client["core"], "tor_control", control):
+    app.change_exit()
+assert calls == ["GETINFO status/bootstrap-phase", "SIGNAL NEWNYM"]
+assert "IP может совпасть" in app.message
+"""], cwd=root, check=True)
+
     def test_windows_tor_runtime_escapes_only_non_ascii_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

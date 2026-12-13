@@ -8,5 +8,6 @@
   "captive_portal": true,
   "adaptive_bridges": true,
   "direct_domains": [],
+  "exit_country": "",
   "mirrors": {}
 }

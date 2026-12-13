@@ -16,9 +16,9 @@ import tempfile
 import time
 
 from bridge_health import BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, measure, network_profile
-from shared_policy import BRIDGE_CHECKS, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
+from shared_policy import BRIDGE_CHECKS, DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
 from vless import outbound
-from resources import TRANSPORTS, bridge_lines, cache_file, proxy_config_dir, proxy_state_dir, settings
+from resources import TRANSPORTS, bridge_lines, cache_file, normalize_exit_country, proxy_config_dir, proxy_state_dir, settings
 
 LIB = Path("/usr/lib/plastun")
 RESOURCES = Path("/usr/share/plastun")
@@ -195,7 +195,7 @@ def bridge_plan(custom, bundled, options, history_path):
 
 
 def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None,
-               listeners=None):
+               listeners=None, *, exit_country=""):
     ipv4 = cache_file(updated, "tor/geoip") if updated is not None else geoip / "geoip"
     ipv6 = cache_file(updated, "tor/geoip6") if updated is not None else geoip / "geoip6"
     proxy_options = []
@@ -207,6 +207,11 @@ def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport
         listeners = [f"SocksPort unix:{runtime / 'tor.sock'} IsolateSOCKSAuth",
                      f"ControlSocket {runtime / 'control.sock'}",
                      f"CookieAuthFile {runtime / 'control.authcookie'}"]
+    country = normalize_exit_country(exit_country)
+    exit_options = [f"ExitNodes {{{country}}}"] if country else []
+    excluded = [f"{{{code}}}" for code in DEFAULT_EXCLUDED_EXIT_COUNTRIES if code != country]
+    if excluded:
+        exit_options.append("ExcludeExitNodes " + ",".join(excluded))
     return "\n".join([
         *proxy_options,
         f"DataDirectory {json.dumps(str(state / 'tor'), ensure_ascii=False)}",
@@ -217,7 +222,7 @@ def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport
         f"GeoIPFile {json.dumps(str(ipv4), ensure_ascii=False)}",
         f"GeoIPv6File {json.dumps(str(ipv6), ensure_ascii=False)}",
         "ClientOnly 1",
-        "ExcludeExitNodes {ru},{by}",
+        *exit_options,
         "KeepalivePeriod 60",
         "SafeLogging 1",
         "Log notice stdout",
@@ -281,6 +286,28 @@ def tor_progress(command):
     phase = command("GETINFO status/bootstrap-phase")
     match = re.search(r"\bPROGRESS=(\d+)", phase)
     return int(match[1]) if match else None
+
+
+def request_newnym(control):
+    with control() as command:
+        if (tor_progress(command) or 0) < 100:
+            raise RuntimeError("Дождитесь подключения Tor")
+        command("SIGNAL NEWNYM")
+
+
+def newnym_cli(mode):
+    if mode == "proxy":
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "plastun-proxy"
+    else:
+        runtime = Path("/run/plastun")
+
+    def control():
+        return tor_control(runtime / "control.authcookie", str(runtime / "control.sock"))
+
+    try:
+        request_newnym(control)
+    except (KeyError, OSError, RuntimeError) as error:
+        raise SystemExit(f"Не удалось запросить новую цепочку Tor: {error}") from None
 
 
 def check_bridge_progress(control, batches, index, previous, since, unhealthy=False, online=True):
@@ -442,7 +469,8 @@ def run():
     history_path = state / ("bridge-history-proxy.json" if proxy else "bridge-history-tun.json")
     batches, candidates = bridge_plan(custom, bundled, policy, history_path)
     torrc = runtime / "torrc"
-    torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy),
+    torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy,
+                                  exit_country=policy["exit_country"]),
                      encoding="utf-8")
     config = runtime / "sing-box.json"
     ipv6 = has_ipv6()
@@ -467,7 +495,7 @@ def run():
 
     def render_probe(work, bridge, listeners):
         return tor_config(work, work, [bridge], LIB / "lyrebird", RESOURCES / "tor",
-                          updated, transport_proxy, listeners)
+                          updated, transport_proxy, listeners, exit_country=policy["exit_country"])
 
     def probe(candidate, cancel):
         return probe_bridge(candidate, cancel, runtime, start_probe, render_probe)
@@ -557,6 +585,8 @@ def run():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-build"]:
         check_build()
+    elif sys.argv[1:] in (["--newnym", "proxy"], ["--newnym", "vpn"]):
+        newnym_cli(sys.argv[2])
     else:
         run()
 

@@ -1,5 +1,6 @@
 """Checks for the generated sing-box configuration of debian/run."""
 
+from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -25,6 +26,35 @@ class RunTests(unittest.TestCase):
         temp.close()
         self.addCleanup(Path(temp.name).unlink)
         return Path(temp.name)
+
+    def test_exit_country_keeps_auto_defaults_and_allows_explicit_selection(self):
+        def config(country=""):
+            return run.tor_config(Path("/run"), Path("/state"), ["192.0.2.1:443"],
+                                  Path("/lyrebird"), Path("/geoip"), exit_country=country).splitlines()
+        self.assertIn("ExcludeExitNodes {ru},{by}", config())
+        self.assertFalse(any(line.startswith("ExitNodes ") for line in config()))
+        self.assertIn("ExitNodes {de}", config(" DE "))
+        self.assertIn("ExitNodes {ru}", config("ru"))
+        self.assertIn("ExcludeExitNodes {by}", config("ru"))
+        self.assertIn("ExcludeExitNodes {ru}", config("by"))
+
+    def test_newnym_requests_a_fresh_circuit_only_after_bootstrap(self):
+        requests = []
+
+        def tor_with_progress(progress):
+            @contextmanager
+            def control():
+                def exchange(line):
+                    requests.append(line)
+                    return f"PROGRESS={progress}" if line.startswith("GETINFO") else "OK"
+                yield exchange
+            return control
+
+        with self.assertRaises(RuntimeError):
+            run.request_newnym(tor_with_progress(80))
+        self.assertEqual(["GETINFO status/bootstrap-phase"], requests)
+        run.request_newnym(tor_with_progress(100))
+        self.assertEqual(["GETINFO status/bootstrap-phase", "SIGNAL NEWNYM"], requests[-2:])
 
     def test_ipv6_default_route(self):
         self.assertTrue(run.has_ipv6(self.table(route(ZERO, "00", "wlan0"))))

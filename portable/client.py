@@ -141,7 +141,8 @@ def prepare(mode, config):
     config_file = runtime / "sing-box.json"
     config_file.write_text(json.dumps(sb), encoding="utf-8")
     tor_runtime, tor_state, lyrebird, geoip, tor_updated, cookie = tor_layout(runtime, state, updated)
-    torrc = core.tor_config(tor_runtime, tor_state, batches[0], lyrebird, geoip, tor_updated, transport)
+    torrc = core.tor_config(tor_runtime, tor_state, batches[0], lyrebird, geoip, tor_updated, transport,
+                            exit_country=policy["exit_country"])
     torrc = "\n".join(line for line in torrc.splitlines()
                        if not line.startswith(("SocksPort ", "ControlSocket ", "CookieAuthFile ")))
     torrc += f'\nSocksPort 127.0.0.1:{tor_port} IsolateSOCKSAuth\nControlPort 127.0.0.1:{control_port}\n'
@@ -152,7 +153,8 @@ def prepare(mode, config):
     tor_file.write_text(torrc, encoding="utf-8")
 
     def render_probe(work, bridge, listeners):
-        config = core.tor_config(work, work, [bridge], lyrebird, geoip, tor_updated, transport, listeners)
+        config = core.tor_config(work, work, [bridge], lyrebird, geoip, tor_updated, transport, listeners,
+                                 exit_country=policy["exit_country"])
         if WINDOWS:
             config = config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
         return config
@@ -305,6 +307,15 @@ class Application:
         self.restart_count += 1
         self.message = "Восстанавливаем соединение…"
 
+    def tor_control(self):
+        return core.tor_control(DATA / "runtime/control.authcookie", ("127.0.0.1", self.control_port))
+
+    def change_exit(self):
+        if self.control_port is None:
+            raise RuntimeError("Сначала подключите Tor")
+        core.request_newnym(self.tor_control)
+        self.message = "Новая цепочка запрошена. IP может совпасть."
+
     def tick(self):
         if self.updater and self.updater.poll() is not None:
             self.message = "Ресурсы обновлены. Переподключитесь." if self.updater.returncode == 0 else "Часть ресурсов не обновилась"
@@ -333,12 +344,9 @@ class Application:
             return
         self.last_sample = now
 
-        def control():
-            return core.tor_control(DATA / "runtime/control.authcookie", ("127.0.0.1", self.control_port))
-
         try:
             index, self.progress, self.since = core.check_bridge_progress(
-                control, self.batches, self.index, self.progress, self.since, unhealthy,
+                self.tor_control, self.batches, self.index, self.progress, self.since, unhealthy,
                 online=bool(self.checks.profile if self.checks.policy["adaptive_bridges"]
                             else network_profile(self.checks.policy)))
             if index != self.index:
@@ -463,9 +471,11 @@ def interface(screen, app):
             put(10, f"Анти-DPI  {'да' if options['anti_dpi'] else 'нет'}")
             put(11, f"Белые списки / VLESS  {'да' if options['whitelist'] else 'нет'}")
             put(12, f"Прямые домены (direct_domains) · {len(options.get('direct_domains', []))}")
+            put(14, f"Страна Tor (exit_country) · {options.get('exit_country', '').upper() or 'авто'}")
             put(13, "Изменения применяются при переподключении")
         put(height - 4, app.message, colors[0])
-        put(height - 2, "[Enter] Подключить/отключить  [M] Режим  [U] Скачать")
+        put(height - 2, "[Enter] Подключить/отключить  [N] Сменить ноду" if tab == 0
+            else "[M] Режим  [U] Скачать")
         put(height - 1, "[1–4] Разделы  [E] Настройки  [Q] Отключить и выйти", colors[1])
         screen.refresh()
         key = screen.getch()
@@ -482,6 +492,8 @@ def interface(screen, app):
                 else:
                     app.restart_count = 0
                     app.start()
+            elif tab == 0 and key in (ord("n"), ord("N")):
+                app.change_exit()
             elif key in (ord("m"), ord("M")):
                 if app.children or app.reconnect_at is not None:
                     raise ValueError("Сначала отключите соединение")

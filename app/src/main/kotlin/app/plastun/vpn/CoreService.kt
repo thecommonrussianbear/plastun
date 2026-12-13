@@ -99,11 +99,13 @@ class CoreService : VpnService() {
         return true
     }
 
-    /** Connect-time settings of this connection, to tell the user when a reconnect is needed. */
-    @Volatile
-    private var connectOptions: Pair<Boolean, Boolean>? = null
+    private data class ConnectOptions(val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String)
 
-    private fun currentConnectOptions() = options.snapshot().let { it.antiDpi to it.whitelistMode }
+    /** Settings applied at the start of the current Tor connection. */
+    @Volatile
+    private var connectOptions: ConnectOptions? = null
+
+    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi, whitelistMode, exitCountry)
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -269,7 +271,7 @@ class CoreService : VpnService() {
         scope.launch {
             try {
                 val snapshot = options.snapshot()
-                val (antiDpi, whitelistMode) = (snapshot.antiDpi to snapshot.whitelistMode).also { connectOptions = it }
+                val (antiDpi, whitelistMode, exitCountry) = snapshot.connectOptions().also { connectOptions = it }
                 strictUdp = snapshot.strictUdp
                 directDomains = snapshot.directDomains
                 allowLan = snapshot.allowLan
@@ -341,6 +343,7 @@ class CoreService : VpnService() {
                             geoip = paths.resource(BundledResources.TOR_GEOIP),
                             bridges = first,
                             logFile = paths.torDaemonLog,
+                            exitCountry = exitCountry,
                         ),
                         first,
                     )
@@ -348,7 +351,7 @@ class CoreService : VpnService() {
                     batchIndex = 0
                 }
                 launch { bridgeWatchdog() }
-                launch { bridgeHealthLoop(transports) }
+                launch { bridgeHealthLoop(transports, exitCountry) }
                 launch { resourceLoop() }
                 launch { speedLoop() }
                 launch { logTrimLoop() }
@@ -411,12 +414,13 @@ class CoreService : VpnService() {
         if (monitor.currentNetwork == null || monitor.captivePortal) return null
         val type = monitor.networkType ?: return null
         val options = connectOptions ?: return null
-        return "$type|${options.first}|${options.second}"
+        val profile = "$type|${options.antiDpi}|${options.whitelist}"
+        return if (options.exitCountry.isEmpty()) profile else "$profile|${options.exitCountry}"
     }
 
     /** Use the live route for health and a different Tor process for candidate measurements. */
-    private suspend fun bridgeHealthLoop(transports: Map<String, String>) {
-        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP))
+    private suspend fun bridgeHealthLoop(transports: Map<String, String>, exitCountry: String) {
+        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP), exitCountry)
         var network: Network? = null
         var failures = 0
         var nextHealth = 0L
@@ -757,7 +761,7 @@ class CoreService : VpnService() {
         return s.copy(
             torBootstrap = t.bootstrap,
             torSummary = t.summary,
-            reconnectNeeded = s.phase.vpnUp && runCatching { currentConnectOptions() != connectOptions }.getOrDefault(false),
+            reconnectNeeded = s.phase.vpnUp && runCatching { options.snapshot().connectOptions() != connectOptions }.getOrDefault(false),
         )
     }
 

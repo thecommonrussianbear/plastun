@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.Locale
 
 /** Simple switches shared by both processes (files/settings/options.json). */
 class Options(settingsDir: File) {
@@ -44,6 +45,11 @@ class Options(settingsDir: File) {
     var directDomains: List<String>
         get() = read().let(::domainsFrom)
         set(value) = setOption(DIRECT_DOMAINS, JSONArray(DirectDomains.normalize(value)))
+
+    /** Empty lets Tor choose among its default exit countries. Applied on connect. */
+    var exitCountry: String
+        get() = read().let(::exitCountryFrom)
+        set(value) = setOption(EXIT_COUNTRY, normalizeExitCountry(value))
 
     /** Allow apps in the tunnel to reach private/local addresses directly. */
     var allowLan: Boolean
@@ -111,6 +117,7 @@ class Options(settingsDir: File) {
         val customBridgesOnly: Boolean,
         val strictUdp: Boolean,
         val directDomains: List<String>,
+        val exitCountry: String,
         val allowLan: Boolean,
         val captivePortalBypass: Boolean,
         val adaptiveBridges: Boolean,
@@ -134,6 +141,7 @@ class Options(settingsDir: File) {
             customBridgesOnly = json.optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY),
             strictUdp = json.optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP),
             directDomains = domainsFrom(json),
+            exitCountry = exitCountryFrom(json),
             allowLan = json.optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN),
             captivePortalBypass = json.optBoolean(CAPTIVE_PORTAL, SharedPolicy.CAPTIVE_PORTAL),
             adaptiveBridges = json.optBoolean(ADAPTIVE_BRIDGES, SharedPolicy.ADAPTIVE_BRIDGES),
@@ -152,6 +160,16 @@ class Options(settingsDir: File) {
             DirectDomains.normalize(values)
         } catch (_: IllegalArgumentException) {
             invalid(DIRECT_DOMAINS)
+        }
+    }
+
+    private fun exitCountryFrom(json: JSONObject): String {
+        if (!json.has(EXIT_COUNTRY)) return ""
+        val value = json.opt(EXIT_COUNTRY) as? String ?: invalid(EXIT_COUNTRY)
+        return try {
+            normalizeExitCountry(value)
+        } catch (_: IllegalArgumentException) {
+            invalid(EXIT_COUNTRY)
         }
     }
 
@@ -184,6 +202,7 @@ class Options(settingsDir: File) {
     /** Unknown keys stay forward-compatible; every key understood here must have a valid value. */
     private fun validate(json: JSONObject) {
         domainsFrom(json)
+        exitCountryFrom(json)
         for (key in BOOLEAN_KEYS) {
             if (json.has(key) && json.opt(key) !is Boolean) invalid(key)
         }
@@ -234,6 +253,7 @@ class Options(settingsDir: File) {
         const val CUSTOM_ONLY = "custom_bridges_only"
         const val STRICT_UDP = "strict_udp"
         const val DIRECT_DOMAINS = "direct_domains"
+        const val EXIT_COUNTRY = "exit_country"
         const val ALLOW_LAN = "allow_lan"
         const val CAPTIVE_PORTAL = "captive_portal"
         const val ADAPTIVE_BRIDGES = "adaptive_bridges"
@@ -250,4 +270,11 @@ class Options(settingsDir: File) {
 
         fun isInteger(value: Any?): Boolean = value is Byte || value is Short || value is Int || value is Long
     }
+}
+
+
+internal fun normalizeExitCountry(value: String): String {
+    val country = value.trim().lowercase(Locale.ROOT)
+    require(country.isEmpty() || country in SharedPolicy.EXIT_COUNTRY_CODES) { "Некорректная страна выхода Tor" }
+    return country
 }

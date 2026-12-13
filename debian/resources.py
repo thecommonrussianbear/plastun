@@ -21,7 +21,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from shared_policy import DEFAULTS, RESOURCES as RESOURCE_ROWS
+from shared_policy import DEFAULTS, EXIT_COUNTRY_CODES, RESOURCES as RESOURCE_ROWS
 from vless import outbound
 
 LIB = Path("/usr/lib/plastun")
@@ -70,12 +70,26 @@ def normalize_direct_domains(values):
     return list(domains)
 
 
+def normalize_exit_country(value):
+    if not isinstance(value, str):
+        raise ValueError("exit_country: укажите код страны или пустую строку")
+    code = value.strip().lower()
+    if code and code not in EXIT_COUNTRY_CODES:
+        raise ValueError("exit_country: неизвестный код страны")
+    return code
+
+
 def settings(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         value = {}
-    if not isinstance(value, dict) or set(value) - {"mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi", "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges", "direct_domains"}:
+    known_keys = {
+        "mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi",
+        "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges",
+        "direct_domains", "exit_country",
+    }
+    if not isinstance(value, dict) or set(value) - known_keys:
         raise ValueError("Неизвестное поле настроек")
     for key, default in DEFAULTS.items():
         if not isinstance(value.get(key, default), bool):
@@ -83,6 +97,7 @@ def settings(path):
         value.setdefault(key, default)
     value.pop("lan_proxy", None)
     value["direct_domains"] = normalize_direct_domains(value.get("direct_domains", []))
+    value["exit_country"] = normalize_exit_country(value.get("exit_country", ""))
     applications = value.get("applications", {})
     if not isinstance(applications, dict) or any(
         not isinstance(path, str) or not Path(path).is_absolute() or mode not in ("tor", "direct", "block")

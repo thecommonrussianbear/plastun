@@ -8,7 +8,7 @@ import org.junit.Test
 import java.io.File
 
 class TorConfigTest {
-    private val torrc = TorConfig.build(
+    private fun config(country: String = "") = TorConfig.build(
         socksSocket = File("/data/user/0/app.plastun/files/tor/socks"),
         transports = mapOf("obfs4" to "127.0.0.1:40529", "webtunnel" to "127.0.0.1:43933"),
         geoip = File("/data/user/0/app.plastun/files/resources/tor-geoip"),
@@ -18,7 +18,19 @@ class TorConfigTest {
             Bridge("vanilla", "185.1.2.3:9001 0123456789ABCDEF0123456789ABCDEF01234567"),
         ),
         logFile = File("/data/user/0/app.plastun/files/logs/tor-daemon.log"),
+        exitCountry = country,
     )
+
+    private val torrc = config()
+
+    @Test
+    fun `automatic and explicit exit countries generate consistent torrc`() {
+        assertFalse(torrc.lines().any { it.startsWith("ExitNodes ") })
+        assertTrue("ExitNodes {de}" in config(" DE ").lines())
+        assertTrue("ExcludeExitNodes {ru},{by}" in config("de").lines())
+        assertTrue("ExitNodes {ru}" in config("ru").lines())
+        assertTrue("ExcludeExitNodes {by}" in config("ru").lines())
+    }
 
     @Test
     fun `no TCP listeners`() {

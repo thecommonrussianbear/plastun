@@ -222,6 +222,15 @@ def edit_mirrors(mode, screen):
     return "Настройки сохранены. [R] Переподключить" if changed else "Настройки без изменений"
 
 
+def change_exit(mode, screen):
+    helper = ["/usr/bin/python3", str(library / "run"), "--newnym", mode]
+    if mode == "vpn":
+        terminal_command(screen, ["sudo", *helper])
+    else:
+        command(*helper)
+    return "Новая цепочка запрошена. IP может совпасть."
+
+
 def update_now(mode, screen):
     if mode == "vpn":
         terminal_command(screen, ["sudo", "systemctl", "--no-block", "start", UPDATE_UNIT])
@@ -327,7 +336,7 @@ def draw(screen, colors, mode, tab, current, offset, notice):
         else:
             put(body + 5, 2, "Россия → напрямую  /  Остальной TCP → Tor", muted)
         connect = "Отключить" if current.state in ("active", "activating") else "Подключить"
-        actions = f"[Enter] {connect}   [M] Режим   [Q] Выход"
+        actions = f"[Enter] {connect}   [N] Сменить ноду   [M] Режим   [Q] Выход"
     elif tab == 1:
         labels = {"activating": "Скачивание…", "active": "Скачивание…",
                   "failed": "Часть ресурсов не обновилась", "inactive": "Ресурсы"}
@@ -371,7 +380,8 @@ def draw(screen, colors, mode, tab, current, offset, notice):
         except (OSError, ValueError):
             marker = "ошибка настроек"
         put(body + 5, 2, f"[O] Только маскируемые мосты  ·  {marker}", teal)
-        put(body + 6, 2, "[E] Настройки · прямые домены (direct_domains)", teal)
+        put(body + 6, 2, "[E] Настройки · прямые домены и страна Tor", teal)
+        put(body + 7, 2, 'Страна выхода · поле exit_country в sources.json', muted)
         actions = "[R] Переподключить  [Q] Выход"
 
     put(height - 3, 2, notice, teal)
@@ -441,6 +451,8 @@ def interface(screen, mode):
                     change(action, mode, screen)
                     notice = "Запрошено отключение" if action == "stop" else "Запрошено подключение"
                     next_poll = 0.0
+                elif tab == 0 and key in (ord("n"), ord("N")):
+                    notice = change_exit(mode, screen)
                 elif tab == 1 and key in (ord("u"), ord("U")):
                     notice = update_now(mode, screen)
                     next_poll = 0.0

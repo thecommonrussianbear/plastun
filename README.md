@@ -88,7 +88,7 @@ Tor carries TCP traffic. Plastun rejects QUIC for destinations routed through To
 
 ## Configuration
 
-- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **New Tor circuits** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
+- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **Сменить выходную ноду** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
 - **DEB.** In the Resources tab, press `U` to download updates or `E` to configure mirrors. System Proxy reads `${XDG_CONFIG_HOME:-~/.config}/plastun/sources.json`. TUN reads `/etc/plastun/sources.json`.
 - **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `E` to open settings or `U` to download updates.
 
@@ -104,6 +104,7 @@ Example desktop configuration:
   "strict_udp": false,
   "allow_lan": true,
   "direct_domains": ["example.org", "пример.рф"],
+  "exit_country": "",
   "applications": {
     "/usr/bin/example": "block"
   },
@@ -125,6 +126,12 @@ Add a domain such as `example.org` to route it and its subdomains directly. Use 
 - **Debian, AppImage and Windows.** Open Settings, press `E`, and fill the `direct_domains` array in `sources.json`. Reconnect to apply the new rules. On Debian the editor opens the configuration for the selected mode.
 
 Remove all entries or use an empty array to clear your direct-domain rules.
+
+### Tor exit country
+
+On Android, open **Настройки → Страна выхода Tor**. On Debian, AppImage and Windows, press `E` in Settings and set `exit_country` in `sources.json` to a two-letter country code such as `"de"`. Use an empty string for automatic selection. The new country applies on reconnect. Automatic mode keeps the default RU and BY exclusions. Selecting one of those countries explicitly allows Tor to use exits there.
+
+On Android, tap **Сменить выходную ноду** on the Network tab when connected. On desktop, press `N` on the Network tab. Debian TUN uses sudo to access the system Tor instance. Tor is asked for a fresh circuit for new connections and may pick the same exit IP. A country with few eligible exits can reduce speed or make some destinations unavailable. Direct traffic keeps its existing route.
 
 ### Adaptive bridges
 

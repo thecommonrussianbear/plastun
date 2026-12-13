@@ -1,6 +1,7 @@
 package app.plastun.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -55,9 +56,11 @@ import app.plastun.core.BundledResources
 import app.plastun.core.CustomBridges
 import app.plastun.core.DirectDomains
 import app.plastun.core.LogTail
+import app.plastun.core.Options
 import app.plastun.core.Paths
 import app.plastun.core.Tethering
 import app.plastun.core.ResourceUpdater
+import app.plastun.core.SharedPolicy
 import app.plastun.core.SourceSettings
 import app.plastun.vpn.CoreService
 import app.plastun.vpn.CorePhase
@@ -73,6 +76,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.Collator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -215,7 +219,7 @@ private fun HomeScreen(status: CoreStatus) {
             } else if (status.reconnectNeeded) {
                 // Only if the automatic reconnect could not run (e.g. the app went to the background).
                 Text(
-                    "! анти-DPI или белые списки изменены — переподключитесь, чтобы применить",
+                    "! настройки Tor изменены — переподключитесь, чтобы применить",
                     style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
                 )
             }
@@ -236,10 +240,10 @@ private fun HomeScreen(status: CoreStatus) {
 
         if (status.connected) {
             PixelButton(
-                "Новые цепочки Tor",
+                "Сменить выходную ноду",
                 {
                     context.sendBroadcast(Intent(CoreService.ACTION_NEW_IDENTITY).setPackage(context.packageName))
-                    Toast.makeText(context, "Запрос отправлен; результат — в журнале", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Запрошена новая цепочка Tor. Выходной IP может совпасть.", Toast.LENGTH_SHORT).show()
                 },
                 Modifier.fillMaxWidth(),
             )
@@ -251,7 +255,6 @@ private fun HomeScreen(status: CoreStatus) {
             RouteLine("всё остальное (TCP)", "TOR")
             RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
             RouteLine("прочий UDP", if (strictUdp) "БЛОК" else "НАПРЯМУЮ")
-            Text("выходы TOR в RU/BY исключены", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -473,6 +476,7 @@ private fun SettingsScreen() {
         AntiDpiPanel(paths)
         WhitelistPanel(paths)
         CustomBridgesPanel(paths)
+        ExitCountryPanel(paths)
         NetworkPolicyPanel(paths)
         AlwaysOnPanel()
         SettingsSection("РАЗДАЧА И ДОСТУП") {
@@ -738,6 +742,43 @@ private fun SourceEditor(settings: SourceSettings, name: String, label: String) 
                 height = 40.dp,
             )
         }
+    }
+}
+
+@Composable
+private fun ExitCountryPanel(paths: Paths) {
+    val context = LocalContext.current
+    val options = remember(paths) { Options(paths) }
+    var country by remember(paths) { mutableStateOf(options.exitCountry) }
+    val countries = remember {
+        val locale = Locale.forLanguageTag("ru")
+        val collator = Collator.getInstance(locale)
+        val names = SharedPolicy.EXIT_COUNTRY_CODES.map { code ->
+            val region = code.uppercase(Locale.ROOT)
+            code to "${Locale.Builder().setRegion(region).build().getDisplayCountry(locale)} ($region)"
+        }
+        listOf("" to "Автоматически") + names.sortedWith { first, second -> collator.compare(first.second, second.second) }
+    }
+    val label = countries.first { it.first == country }.second
+    PixelPanel("СТРАНА ВЫХОДА TOR") {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        PixelButton("Выбрать страну", {
+            AlertDialog.Builder(context)
+                .setTitle("Страна выхода Tor")
+                .setSingleChoiceItems(countries.map { it.second }.toTypedArray(),
+                    countries.indexOfFirst { it.first == country }) { dialog, index ->
+                    val selected = countries[index].first
+                    dialog.dismiss()
+                    if (selected != country && saveOption(context) { options.exitCountry = selected }) {
+                        country = selected
+                        Reconnector.settingsChanged(context, "Tor exit country")
+                    }
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        })
+        Text("Применяется при переподключении. Доступность зависит от выходных узлов Tor.",
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 

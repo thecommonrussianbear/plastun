@@ -61,6 +61,16 @@ class ResourceTests(unittest.TestCase):
                     resources.settings(self.config)
                 self.assertEqual(original, self.config.read_text(encoding="utf-8"))
 
+    def test_exit_country_is_optional_and_validated(self):
+        self.assertEqual("", resources.settings(self.config)["exit_country"])
+        self.config.write_text('{"exit_country": " DE "}')
+        self.assertEqual("de", resources.settings(self.config)["exit_country"])
+        for value in (None, 1, "zz", "{de}", "de,fr", "de\nStrictNodes 1"):
+            with self.subTest(value=value):
+                self.config.write_text(json.dumps({"exit_country": value}))
+                with self.assertRaises(ValueError):
+                    resources.settings(self.config)
+
     def test_invalid_mirror_ports(self):
         for port in ("zero", "0", "65536"):
             with self.subTest(port=port):

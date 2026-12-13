@@ -84,7 +84,11 @@ def network_profile(policy):
                         addresses.add(source)
             except OSError:
                 continue
-    return digest(f"{sorted(addresses)}|{int(policy['whitelist'])}|{int(policy['anti_dpi'])}") if addresses else None
+    if not addresses:
+        return None
+    profile = f"{sorted(addresses)}|{int(policy['whitelist'])}|{int(policy['anti_dpi'])}"
+    country = policy.get("exit_country")
+    return digest(f"{profile}|{country}" if country else profile)
 
 
 def usable_source(address):
