@@ -13,6 +13,7 @@ if os.name == "nt":
 else:
     import fcntl
 import ipaddress
+from itertools import zip_longest
 import json
 from pathlib import Path
 import re
@@ -87,7 +88,7 @@ def settings(path):
     known_keys = {
         "mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi",
         "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges",
-        "direct_domains", "exit_country",
+        "direct_domains", "exit_country", "strict_privacy", "allow_direct_resource_bootstrap",
     }
     if not isinstance(value, dict) or set(value) - known_keys:
         raise ValueError("Неизвестное поле настроек")
@@ -177,6 +178,56 @@ def cache_file(directory, name):
         return cached
 
 
+def vless_candidates(subscription, *, private=False):
+    if not subscription.is_file():
+        return []
+    servers = []
+    for link in dict.fromkeys(subscription.read_text(encoding="utf-8").splitlines()):
+        value = outbound(link, f"vless-{len(servers)}")
+        if value and (not private or value.get("tls", {}).get("enabled")):
+            servers.append(value)
+        if len(servers) == 20:
+            break
+    return servers
+
+
+def publish_vless_feed(directory, *, private=False):
+    """Publish parsed candidates for the native live outbound after validated downloads."""
+    servers = vless_candidates(cache_file(directory, "whitelist-vless.txt"), private=private)
+    if not servers:
+        return None
+    bridge_path = cache_file(directory, "bridges.txt")
+    targets = []
+    if bridge_path.is_file():
+        for line in bridge_lines(bridge_path.read_text(encoding="utf-8")):
+            if line.startswith("webtunnel "):
+                targets.extend(word.removeprefix("url=") for word in line.split() if word.startswith("url=https://"))
+    path = directory / "vless-bridge-pool.json"
+    payload = json.dumps({"servers": servers, "targets": list(dict.fromkeys(targets))[:16]}).encode()
+    if not path.is_file() or path.read_bytes() != payload:
+        save(path, payload)
+    return path
+
+
+def reject_vless_trial(feed):
+    try:
+        save(feed.with_suffix(".json.reject"), str(time.monotonic_ns()).encode())
+    except OSError:
+        pass
+
+
+def runtime_rule_sets(directory, names):
+    """Keep local rule-set paths stable so sing-box can watch atomic replacements."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with update_lock(directory / "updates.lock"):
+        paths = {name: directory / f"{name}.srs" for name in names}
+        for name, path in paths.items():
+            source = cache_file(directory, f"{name}.srs")
+            if source != path:
+                save(path, source.read_bytes())
+    return paths
+
+
 def read_state(directory, *, strict=False):
     """Read update history; writers must not replace damaged JSON with defaults."""
     try:
@@ -234,19 +285,22 @@ def validate(resource, path):
     return path.read_bytes()
 
 
-def download(resource, mirrors, socks, dest):
+def download(resource, mirrors, socks, dest, *, private=False, allow_bootstrap=False):
     # Tor GeoIP is ~10 MB: through Tor bridges it needs minutes, as on Android.
     timeout = 300 if resource.name.startswith("tor/") else 20
     if isinstance(socks, str):
         proxies = ("", socks) if socks else ("",)
     else:
         proxies = ("", f"socks5h://localhost{socks}") if socks.is_socket() else ("",)
+    if private:
+        proxies = proxies[1:] if len(proxies) > 1 else ("",) if allow_bootstrap else ()
+    protocols = "=https" if private else "=http,https"
     for proxy in proxies:
         for url in mirrors:
             try:
                 subprocess.run(
                     [CURL, "--disable", "--globoff", "--fail", "--silent", "--location",
-                     "--proto", "=http,https", "--proto-redir", "=http,https",
+                     "--proto", protocols, "--proto-redir", protocols,
                      "--connect-timeout", "6", "--max-time", str(timeout), "--max-filesize", str(MAX_BYTES),
                      "--proxy", proxy, "--noproxy", "" if proxy else "*", "--output", dest, "--url", url],
                     timeout=timeout + 2, check=True,
@@ -257,13 +311,13 @@ def download(resource, mirrors, socks, dest):
     return None, None
 
 
-def refresh(resource, sources, socks, directory):
+def refresh(resource, sources, socks, directory, **download_policy):
     groups = (sources[resource.name],) if resource.name in sources else resource.mirrors
     payloads, hosts = [], []
     with tempfile.TemporaryDirectory(dir=directory) as temp:
         dest = Path(temp) / "download"
         for mirrors in groups:
-            data, host = download(resource, mirrors, socks, dest)
+            data, host = download(resource, mirrors, socks, dest, **download_policy)
             if data is not None:
                 payloads.append(data)
                 hosts.append(host)
@@ -273,8 +327,14 @@ def refresh(resource, sources, socks, directory):
     if resource.name == "bridges.txt":
         content = ("\n".join(bridge_lines(b"".join(payloads).decode())) + "\n").encode()
     if resource.name == "whitelist-vless.txt":
-        content = b"\n".join(dict.fromkeys(b"".join(payloads).splitlines())) + b"\n"
-    save(directory / resource.name, content)
+        # Whitelist mode only probes the first 20 servers. Give each subscription a share.
+        rounds = zip_longest(*(payload.splitlines() for payload in payloads))
+        content = b"\n".join(dict.fromkeys(line for row in rounds for line in row if line)) + b"\n"
+    target = directory / resource.name
+    if not target.is_file() or target.read_bytes() != content:
+        if target.is_file():
+            save(target.with_name(f"{target.name}.prev"), target.read_bytes())
+        save(target, content)
     return list(dict.fromkeys(hosts))
 
 
@@ -316,16 +376,25 @@ def update_lock(path):
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def update(directory, settings_path, socks, force):
-    sources = settings(settings_path).get("mirrors", {})
+def update(directory, settings_path, socks, force, *, recovery=False):
+    policy = settings(settings_path)
+    sources = policy.get("mirrors", {})
+    download_policy = {}
+    if policy["strict_privacy"]:
+        download_policy = {"private": True, "allow_bootstrap": policy["allow_direct_resource_bootstrap"]}
+        if not policy["allow_direct_resource_bootstrap"]:
+            if not (bool(socks) if isinstance(socks, str) else socks.is_socket()):
+                return force
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with update_lock(directory / "updates.lock"):
         state = read_state(directory, strict=True)
         now = int(time.time())
         due = []
         for resource in RESOURCES:
+            if recovery and resource.name not in ("bridges.txt", "whitelist-vless.txt"):
+                continue
             previous = state.get(resource.name, {})
-            delay = RETRY if previous.get("result") == "failed" else resource.interval
+            delay = RETRY if recovery or previous.get("result") == "failed" else resource.interval
             attempt = previous.get("attempt", 0)
             missing = not cache_file(directory, resource.name).is_file()
             if force or attempt > now or now - attempt >= delay or missing and previous.get("result") != "failed":
@@ -334,7 +403,7 @@ def update(directory, settings_path, socks, force):
             publish_status(state)
             return False
         with ThreadPoolExecutor(max_workers=6) as pool:
-            jobs = {pool.submit(refresh, item, sources, socks, directory): item for item in due}
+            jobs = {pool.submit(refresh, item, sources, socks, directory, **download_policy): item for item in due}
             for job in as_completed(jobs):
                 item = jobs[job]
                 try:
@@ -348,13 +417,19 @@ def update(directory, settings_path, socks, force):
                 print(f"{item.name}: " + (", ".join(hosts) if hosts else "загрузка не удалась"), flush=True)
                 save(directory / "updates.json", json.dumps(state, indent=2).encode())
                 publish_status(state)
+        if any(item.name in ("bridges.txt", "whitelist-vless.txt") and
+               state[item.name]["result"] == "ok" for item in due):
+            try:
+                publish_vless_feed(directory, private=policy["strict_privacy"])
+            except (OSError, UnicodeError):
+                print("VLESS: не удалось подготовить список для активного подключения", flush=True)
         return any(state[item.name]["result"] == "failed" for item in due)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("scope", choices=("proxy", "vpn"))
-    parser.add_argument("action", choices=("scheduled", "force", "validate", "normalize"))
+    parser.add_argument("action", choices=("scheduled", "force", "recover", "validate", "normalize"))
     parser.add_argument("file", nargs="?", type=Path)
     args = parser.parse_args()
     if args.action in ("validate", "normalize"):
@@ -373,7 +448,8 @@ def main():
         base = Path(os.environ["STATE_DIRECTORY"])
         config = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
         runtime = Path("/run/plastun")
-    failed = update(base / "resources", config, runtime / "tor.sock", args.action == "force")
+    failed = update(base / "resources", config, runtime / "tor.sock", args.action == "force",
+                    recovery=args.action == "recover")
     if failed and args.action == "force":
         raise SystemExit(1)
 

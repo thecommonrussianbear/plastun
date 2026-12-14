@@ -38,7 +38,7 @@ class SourceSettingsTest {
         val settings = SourceSettings(paths)
 
         assertTrue(settings.text("bridges.txt").isNotEmpty()) // Display fallback only.
-        assertThrows(IOException::class.java) { settings.urlsForUpdate("bridges.txt") }
+        assertThrows(IOException::class.java) { settings.customUrlsForUpdate("bridges.txt") }
         assertEquals("Не удалось сохранить источники", settings.save("bridges.txt", "https://example.org/list"))
         assertEquals("{ damaged", file.readText())
     }
@@ -70,7 +70,7 @@ class SourceSettingsTest {
         val settings = SourceSettings(paths)
 
         assertTrue(settings.text("bridges.txt").isNotEmpty())
-        assertThrows(IOException::class.java) { settings.urlsForUpdate("bridges.txt") }
+        assertThrows(IOException::class.java) { settings.customUrlsForUpdate("bridges.txt") }
         assertEquals("Не удалось сохранить источники", settings.save("bridges.txt", "https://example.org/list"))
         assertEquals(original, file.readText())
     }
@@ -108,7 +108,7 @@ class SourceSettingsTest {
         }
         val resource = ResourceUpdater.Resource(
             "bridges.txt", ResourceUpdater.Kind.BRIDGES, 0,
-            listOf("https://example.org/bridges"), 1,
+            listOf(listOf("https://example.org/bridges")), 1,
         )
 
         val result = updater.update(resource)
@@ -117,6 +117,55 @@ class SourceSettingsTest {
         assertTrue(result.source.orEmpty().contains("напрямую"))
         assertTrue(result.changed)
         assertEquals(5, app.plastun.tor.Bridge.parseAll(paths.resource("bridges.txt").readText()).size)
+    }
+
+    @Test
+    fun `subscriptions merge in order with independent mirror and Tor fallback`() {
+        val paths = paths(directory.newFolder()).apply { ensure() }
+        val updater = ResourceUpdater(paths, log = {}, torSocks = { "/tor.sock" })
+        val primary = "https://primary.example/list"
+        val mirror = "https://mirror.example/list"
+        val unused = "https://spare.example/list"
+        val second = "https://second.example/list"
+        val links = (1..4).map {
+            "vless://00000000-0000-4000-8000-00000000000$it@server$it.example:443?security=tls"
+        }
+        val calls = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, String>>()
+        updater.fetch = { url, socks, _, _ ->
+            calls.add(url to socks)
+            when (url to socks) {
+                primary to "" -> "<html>Unavailable</html>"
+                mirror to "" -> links.take(3).joinToString("\n")
+                second to "/tor.sock" -> listOf(links[3], links[1]).joinToString("\n")
+                else -> throw IOException("unreachable")
+            }.toByteArray()
+        }
+        val resource = ResourceUpdater.Resource(
+            "whitelist-vless.txt", ResourceUpdater.Kind.VLESS, 0,
+            listOf(listOf(primary, mirror, unused), listOf(second)), 1,
+        )
+
+        assertTrue(updater.update(resource).changed)
+        assertEquals(listOf(links[0], links[3], links[1], links[2]), paths.resource(resource.name).readLines())
+        assertEquals(listOf(primary to "", mirror to ""), calls.filter { it.first != second })
+        assertEquals(listOf(second to "", second to "/tor.sock"), calls.filter { it.first == second })
+    }
+
+    @Test
+    fun `private updater never falls back to direct when its Tor download fails`() {
+        val paths = paths(directory.newFolder()).apply { ensure() }
+        val updater = ResourceUpdater(paths, log = {}, privateDownloads = true, torSocks = { "/tor.sock" })
+        val calls = mutableListOf<String>()
+        updater.fetch = { _, socks, _, _ ->
+            calls += socks
+            throw IOException("unreachable")
+        }
+        val resource = ResourceUpdater.Resource(
+            "whitelist-vless.txt", ResourceUpdater.Kind.VLESS, 0,
+            listOf(listOf("https://example.org/vless")), 1,
+        )
+        assertEquals(null, updater.update(resource).source)
+        assertEquals(listOf("/tor.sock"), calls)
     }
 
     private fun paths(files: File): Paths {

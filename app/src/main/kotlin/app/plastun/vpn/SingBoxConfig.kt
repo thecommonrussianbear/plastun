@@ -64,6 +64,7 @@ object SingBoxConfig {
         val blockedPackages: List<String> = emptyList(),
         /** Reject non-Russian UDP instead of sending it outside Tor. */
         val strictUdp: Boolean = SharedPolicy.STRICT_UDP,
+        val strictPrivacy: Boolean = false,
         val directDomains: List<String> = emptyList(),
         /** Whether private/local addresses may bypass Tor. */
         val allowLan: Boolean = SharedPolicy.ALLOW_LAN,
@@ -71,6 +72,7 @@ object SingBoxConfig {
         val ptProxy: PtProxy? = null,
         /** White-list mode: VLESS outbounds that carry lyrebird's bridge connections. */
         val whitelist: List<JSONObject> = emptyList(),
+        val whitelistFeed: String? = null,
         /** Shadowsocks-2022 entry for a computer on the hotspot/USB tethering, or null. */
         val share: Share? = null,
         /** Plain HTTP/SOCKS proxy on [LAN_PROXY_PORT] for the hotspot, no setup on the client. */
@@ -124,13 +126,20 @@ object SingBoxConfig {
         "dns" to obj(
             "servers" to arr(
                 obj("type" to "udp", "tag" to "dns-ru", "server" to RU_DNS),
+                *(if (p.strictPrivacy) arrayOf(
+                    obj("type" to "https", "tag" to "dns-tor", "server" to "1.1.1.1", "detour" to "tor"),
+                ) else emptyArray()),
                 obj(
                     "type" to "fakeip", "tag" to "dns-fake",
                     "inet4_range" to FAKEIP_RANGES[0],
                     "inet6_range" to FAKEIP_RANGES[1],
                 ),
             ),
-            "rules" to arr(
+            "rules" to if (p.strictPrivacy) arr(
+                *customDomainDnsRules(p),
+                obj("query_type" to arr("A", "AAAA"), "server" to "dns-fake"),
+                obj("server" to "dns-tor"),
+            ) else arr(
                 *customDomainDnsRules(p),
                 // Russian names get IPv6 answers only when the physical network has
                 // IPv6. Otherwise the browser connects over IPv6 into the tunnel, the
@@ -162,7 +171,7 @@ object SingBoxConfig {
                 ),
             ),
             // Never reached: every query matches a rule above.
-            "final" to "dns-ru",
+            "final" to if (p.strictPrivacy) "dns-tor" else "dns-ru",
         ),
         "inbounds" to arr(
             *(
@@ -215,7 +224,7 @@ object SingBoxConfig {
                 if (p.whitelist.isEmpty()) emptyArray()
                 else arrayOf(
                     obj(
-                        "type" to "urltest", "tag" to "wl",
+                        "type" to "urltest", "tag" to if (p.whitelistFeed != null) "wl-bootstrap" else "wl",
                         "outbounds" to arr(*p.whitelist.map { it.getString("tag") }.toTypedArray()),
                         "url" to "https://www.gstatic.com/generate_204",
                         "interval" to "5m",
@@ -223,6 +232,10 @@ object SingBoxConfig {
                     ),
                 )
             ),
+            *(p.whitelistFeed?.let { file ->
+                arrayOf(obj("type" to "plastun-bridge-pool", "tag" to "wl",
+                    "path" to file, "fallback" to "wl-bootstrap"))
+            } ?: emptyArray()),
         ),
         "route" to obj(
             "rule_set" to arr(
@@ -273,28 +286,12 @@ object SingBoxConfig {
                 ),
                 obj("action" to "sniff"),
                 obj("protocol" to "dns", "action" to "hijack-dns"),
-                // The fake IPv6 range is inside fc00::/7: it is not a LAN destination.
-                *(
-                    if (p.allowLan) emptyArray()
-                    else arrayOf(obj("ip_cidr" to arr(*FAKEIP_RANGES.toTypedArray()), "outbound" to "tor"))
-                ),
-                if (p.allowLan) obj("ip_is_private" to true, "outbound" to "direct")
-                else obj("ip_is_private" to true, "action" to "reject"),
-                // Per-app choice "always through tor" comes before the Russian rules.
-                // Tor cannot carry UDP, so do not leak it directly for these apps.
-                *(
-                    if (p.torPackages.isEmpty()) emptyArray()
-                    else arrayOf(
-                        obj("package_name" to arr(*p.torPackages.toTypedArray()), "network" to "udp", "action" to "reject"),
-                        obj("package_name" to arr(*p.torPackages.toTypedArray()), "outbound" to "tor"),
-                    )
-                ),
-                *customDomainRouteRules(p),
-                obj("domain_suffix" to arr(*RU_DOMAIN_SUFFIXES.toTypedArray()), "outbound" to "direct"),
-                obj("rule_set" to arr("geosite-ru", "geosite-ru-inside", "geoip-ru"), "outbound" to "direct"),
-                obj("network" to "udp", "port" to 443, "action" to "reject"),
-                if (p.strictUdp) obj("network" to "udp", "action" to "reject")
-                else obj("network" to "udp", "outbound" to "direct"),
+                *(if (p.strictPrivacy) arrayOf(
+                    obj("network" to "udp", "action" to "reject"),
+                    *customDomainRouteRules(p.copy(allowLan = false)),
+                    obj("ip_cidr" to arr(*FAKEIP_RANGES.toTypedArray()), "outbound" to "tor"),
+                    obj("ip_is_private" to true, "action" to "reject"),
+                ) else normalRoutes(p)),
             ),
             "final" to "tor",
             "auto_detect_interface" to true,
@@ -308,6 +305,31 @@ object SingBoxConfig {
             ),
         ),
     ).toString(2)
+
+    private fun normalRoutes(p: Params): Array<JSONObject> = arrayOf(
+        // The fake IPv6 range is inside fc00::/7: it is not a LAN destination.
+        *(
+            if (p.allowLan) emptyArray()
+            else arrayOf(obj("ip_cidr" to arr(*FAKEIP_RANGES.toTypedArray()), "outbound" to "tor"))
+        ),
+        if (p.allowLan) obj("ip_is_private" to true, "outbound" to "direct")
+        else obj("ip_is_private" to true, "action" to "reject"),
+        // Per-app choice "always through tor" comes before the Russian rules.
+        // Tor cannot carry UDP, so do not leak it directly for these apps.
+        *(
+            if (p.torPackages.isEmpty()) emptyArray()
+            else arrayOf(
+                obj("package_name" to arr(*p.torPackages.toTypedArray()), "network" to "udp", "action" to "reject"),
+                obj("package_name" to arr(*p.torPackages.toTypedArray()), "outbound" to "tor"),
+            )
+        ),
+        *customDomainRouteRules(p),
+        obj("domain_suffix" to arr(*RU_DOMAIN_SUFFIXES.toTypedArray()), "outbound" to "direct"),
+        obj("rule_set" to arr("geosite-ru", "geosite-ru-inside", "geoip-ru"), "outbound" to "direct"),
+        obj("network" to "udp", "port" to 443, "action" to "reject"),
+        if (p.strictUdp) obj("network" to "udp", "action" to "reject")
+        else obj("network" to "udp", "outbound" to "direct"),
+    )
 
     private fun localRuleSet(tag: String, path: String) = obj(
         "type" to "local", "tag" to tag, "format" to "binary", "path" to path,

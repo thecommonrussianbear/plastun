@@ -8,7 +8,7 @@ import java.io.IOException
 /**
  * User-editable download sources of the updatable resources: one URL per line.
  *
- * Bridges are collected from every listed URL and merged (in line order,
+ * Bridges and VLESS servers are collected from every custom URL and merged (in line order,
  * without duplicates); the other resources are binary files, so their URLs
  * are tried in order until one answers. Stored as JSON in a file that both
  * app processes read.
@@ -20,7 +20,7 @@ class SourceSettings(paths: Paths) {
     fun urls(name: String): List<String> = custom(name) ?: defaults(name)
 
     /** Updates do not silently replace a damaged custom source list with defaults. */
-    internal fun urlsForUpdate(name: String): List<String> = custom(readStrict(), name) ?: defaults(name)
+    internal fun customUrlsForUpdate(name: String): List<String>? = custom(readStrict(), name)
 
     fun isCustom(name: String) = custom(name) != null
 

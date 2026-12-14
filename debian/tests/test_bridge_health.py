@@ -78,12 +78,12 @@ class BridgeHealthTests(unittest.TestCase):
         canceled = Event()
         clock = [100]
 
-        def probe(candidate, cancel):
+        def probe(candidate, cancel, main_socks):
             self.assertEqual("candidate", candidate)
             started.set()
             if cancel.wait(2):
                 canceled.set()
-            return 0.01
+            return health.ProbeSample(0.01, True)
 
         supervisor = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, ["candidate"],
                                          "main", probe, lambda: clock[0])
@@ -101,18 +101,117 @@ class BridgeHealthTests(unittest.TestCase):
             clock[0] += 3
             self.assertFalse(supervisor.tick(True, 0))
             self.assertTrue(canceled.wait(2))
-            supervisor.pending.result(timeout=2)
+            supervisor.probing.result(timeout=2)
             self.assertFalse(supervisor.tick(True, 0))
             self.assertFalse(self.history_path.exists())
 
-    def test_disabled_checks_never_use_network_or_worker(self):
+    def test_speed_comparison_uses_three_paired_rounds(self):
+        for durations, expected in (
+            ((0.70, 1.00, 1.00, 0.74, 0.91, 1.00), True),
+            ((0.70, 1.00, 1.00, 0.76, 0.91, 1.00), False),
+            ((0.70, None), False),
+        ):
+            with self.subTest(durations=durations), patch.object(health, "measure", side_effect=durations) as measure:
+                sample = health.measure_candidate("candidate", "active", Event())
+                self.assertEqual(expected, sample.faster)
+                self.assertEqual(["candidate", "active", "active", "candidate", "candidate", "active"][:len(durations)],
+                                 [call.args[0] for call in measure.call_args_list])
+
+    def test_live_health_preempts_running_candidate(self):
+        clock = [100]
+        started, canceled = Event(), Event()
+
+        def probe(_, cancel, _socks):
+            started.set()
+            if cancel.wait(2):
+                canceled.set()
+            return None
+
+        checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, ["candidate"],
+                                     "main", probe, lambda: clock[0])
+        self.addCleanup(checks.close)
+        outcomes = iter((True, True, False))
+        with patch.object(health, "network_profile", return_value="wifi"), \
+                patch.object(health, "healthy", side_effect=lambda *_: next(outcomes)):
+            checks.tick(True, 0)
+            checks.pending.result(timeout=2)
+            clock[0] += 60
+            checks.tick(True, 0)
+            checks.pending.result(timeout=2)
+            checks.tick(True, 0)
+            self.assertTrue(started.wait(2))
+            clock[0] += 60
+            checks.tick(True, 0)
+            checks.pending.result(timeout=2)
+            checks.tick(True, 0)
+            self.assertTrue(canceled.wait(2))
+            self.assertEqual(1, checks.failures)
+
+    def test_supervisor_offers_fast_candidate_after_metered_probe(self):
+        clock = [100]
+        probe = lambda _, cancel, socks: health.ProbeSample(0.25, socks == "main")
+        checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, ["candidate"],
+                                     "main", probe, lambda: clock[0], custom={"user"})
+        self.addCleanup(checks.close)
+        with patch.object(health, "network_profile", return_value="wifi"), patch.object(health, "healthy", return_value=True):
+            checks.tick(True, 0, ("active",))
+            checks.pending.result(timeout=2)
+            clock[0] += health.BRIDGE_CHECKS["health_interval"]
+            checks.tick(True, 0, ("active",))
+            checks.pending.result(timeout=2)
+            checks.tick(True, 0, ("active",))
+            checks.probing.result(timeout=2)
+            self.assertFalse(checks.tick(True, 0, ("active",)))
+            self.assertEqual("candidate", checks.promotion)
+            checks.promoted()
+            self.assertFalse(checks.can_promote(clock[0], ("active",)))
+            checks.tick(True, 1, ("candidate",))
+            checks.pending.result(timeout=2)
+            checks.tick(True, 1, ("candidate",))
+            self.assertTrue(checks.confirmed)
+            clock[0] += health.BRIDGE_CHECKS["promotion_cooldown"]
+            self.assertTrue(checks.can_promote(clock[0], ("active",)))
+            self.assertFalse(checks.can_promote(clock[0], ("user",)))
+
+    def test_downloaded_bridge_reader_picks_up_updated_resources(self):
+        with patch.object(health.resources, "cache_file", side_effect=lambda directory, name: directory / name):
+            load = health.downloaded_bridge_reader(self.root, {"192.0.2.2:443"}, {})
+            path = self.root / "bridges.txt"
+            path.write_text("192.0.2.1:443\n192.0.2.2:443\n")
+            self.assertEqual(["192.0.2.1:443"], load())
+            path.write_text("192.0.2.3:443\n")
+            self.assertEqual(["192.0.2.3:443"], load())
+            checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": False}, [],
+                                        "main", None, refresh=load)
+            self.addCleanup(checks.close)
+            batches = [["192.0.2.1:443"]]
+            checks.refresh_fallback(batches)
+            checks.refresh_fallback(batches)
+            self.assertEqual([["192.0.2.1:443"], ["192.0.2.3:443"]], batches)
+
+    def test_disabled_optimization_keeps_health_checks(self):
         supervisor = health.BridgeChecks(self.history_path, {"adaptive_bridges": False},
                                          ["candidate"], "main", None)
         self.addCleanup(supervisor.close)
-        with patch.object(health, "network_profile") as network:
+        with patch.object(health, "network_profile", return_value="wifi"), \
+                patch.object(health, "healthy", return_value=True) as live:
             self.assertFalse(supervisor.tick(True, 0))
-            network.assert_not_called()
-            self.assertIsNone(supervisor.pending)
+            supervisor.pending.result(timeout=2)
+            live.assert_called_once()
+            self.assertIsNone(supervisor.probing)
+
+    def test_failed_candidate_requests_immediate_restore(self):
+        checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": True}, [],
+                                     "main", None, lambda: 100)
+        self.addCleanup(checks.close)
+        with patch.object(health, "network_profile", return_value="wifi"), \
+                patch.object(health, "healthy", return_value=False) as live:
+            checks.promoted()
+            self.assertFalse(checks.tick(True, 1))
+            checks.pending.result(timeout=2)
+            self.assertTrue(checks.tick(True, 1))
+            live.assert_called_once_with("main", checks.cancel, fresh=True)
+            self.assertFalse(checks.confirmed)
 
     def test_unhealthy_can_rotate_after_bootstrap_but_one_batch_is_left_alone(self):
         requests = []
@@ -156,8 +255,8 @@ class BridgeHealthTests(unittest.TestCase):
                 def render(directory, *_):
                     work.append(directory)
                     return "probe configuration"
-                with patch.object(run, "tor_control", control), patch.object(run, "measure", return_value=0.25) as measure:
-                    self.assertEqual(0.25, run.probe_bridge("192.0.2.2:443", Event(), self.root, process, render))
+                with patch.object(run, "tor_control", control), patch.object(run, "measure_candidate", return_value=health.ProbeSample(0.25, False)) as measure:
+                    self.assertEqual(health.ProbeSample(0.25, False), run.probe_bridge("192.0.2.2:443", Event(), self.root, process, render))
                 self.assertEqual(f"socks5h://localhost{work[0] / 'tor.sock'}", measure.call_args.args[0])
                 self.assertFalse(work[0].exists())
                 return
@@ -210,8 +309,8 @@ class BridgeHealthTests(unittest.TestCase):
 
         primary = self.root / "main.sock"
         primary.touch()
-        with patch.object(run, "measure", return_value=0.25) as measure:
-            self.assertEqual(0.25, run.probe_bridge("192.0.2.2:443", Event(), self.root, start, render,
+        with patch.object(run, "measure_candidate", return_value=health.ProbeSample(0.25, False)) as measure:
+            self.assertEqual(health.ProbeSample(0.25, False), run.probe_bridge("192.0.2.2:443", Event(), self.root, start, render,
                                                      tcp_loopback=windows))
         expected = "socks5h://127.0.0.1:44999" if windows else f"socks5h://localhost{work[0] / 'tor.sock'}"
         self.assertEqual(expected, measure.call_args.args[0])

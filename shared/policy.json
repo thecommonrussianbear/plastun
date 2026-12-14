@@ -22,6 +22,8 @@
     "anti_dpi": true,
     "whitelist": false,
     "strict_udp": false,
+    "strict_privacy": false,
+    "allow_direct_resource_bootstrap": false,
     "allow_lan": true,
     "captive_portal": true,
     "adaptive_bridges": true
@@ -52,7 +54,9 @@
     "download_bytes": 57609,
     "health_interval": 60,
     "profile_timeout": 604800,
-    "probe_interval": 600,
+    "probe_interval": 300,
+    "promotion_gain_percent": 25,
+    "promotion_cooldown": 900,
     "failure_threshold": 3
   },
   "mirrors": {
@@ -61,11 +65,21 @@
       "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/",
       "https://raw.githack.com/igareck/vpn-configs-for-russia/main/",
       "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/",
-      "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/"
+      "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/",
+      "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/",
+      "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/",
+      "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/"
+    ],
+    "zieng2": [
+      "https://raw.githubusercontent.com/zieng2/wl/main/",
+      "https://cdn.jsdelivr.net/gh/zieng2/wl@main/",
+      "https://raw.githack.com/zieng2/wl/main/"
     ],
     "runet": [
       "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/",
-      "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/"
+      "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/",
+      "https://raw.githubusercontent.com/JaJaBiX/russia-v2ray-rules-srs/release/sing-box/",
+      "https://jajabix.github.io/russia-v2ray-rules-srs/sing-box/"
     ],
     "tor": [
       "https://tpo.pages.torproject.net/network-health/metrics/geoip-data/",
@@ -76,7 +90,7 @@
     {
       "name": "bridges.txt",
       "kind": "BRIDGES",
-      "hours": 6,
+      "hours": 2,
       "min_bytes": 200,
       "mirror_group": "igareck",
       "parts": [
@@ -101,7 +115,7 @@
     {
       "name": "whitelist-vless.txt",
       "kind": "VLESS",
-      "hours": 6,
+      "hours": 2,
       "min_bytes": 200,
       "mirror_group": "igareck",
       "parts": [
@@ -112,6 +126,12 @@
         {
           "path": "Vless-Reality-White-Lists-Rus-Mobile.txt",
           "bootstrap_min_bytes": 1000
+        },
+        {
+          "path": "vless_universal.txt",
+          "mirror_group": "zieng2",
+          "bootstrap_min_bytes": 200,
+          "bootstrap_optional": true
         }
       ],
       "android": "whitelist-vless.txt",

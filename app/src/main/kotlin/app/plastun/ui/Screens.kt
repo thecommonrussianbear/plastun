@@ -289,6 +289,14 @@ private fun requestResourceUpdate(context: Context, vpnRunning: Boolean) {
         Toast.makeText(app, "Проверяю обновления…", Toast.LENGTH_SHORT).show()
         return
     }
+    val saved = runCatching { Options(Paths(app)).snapshot() }.getOrElse {
+        Toast.makeText(app, "Не удалось прочитать настройки обновления", Toast.LENGTH_LONG).show()
+        return
+    }
+    if (saved.strictPrivacy && !saved.allowDirectResourceBootstrap) {
+        Toast.makeText(app, "Подключите Tor для обновления ресурсов", Toast.LENGTH_LONG).show()
+        return
+    }
     if (!directUpdateStarted.compareAndSet(false, true)) {
         Toast.makeText(app, "Обновление уже выполняется", Toast.LENGTH_SHORT).show()
         return
@@ -300,7 +308,11 @@ private fun requestResourceUpdate(context: Context, vpnRunning: Boolean) {
         val message = try {
             val paths = Paths(app)
             BundledResources.install(app, paths)
-            val results = ResourceUpdater(paths, log = { android.util.Log.i("Plastun", it) }) { null }
+            val policy = Options(paths).snapshot()
+            val results = ResourceUpdater(
+                paths, log = { android.util.Log.i("Plastun", it) },
+                privateDownloads = policy.strictPrivacy, allowDirectBootstrap = policy.allowDirectResourceBootstrap,
+            ) { null }
                 .updateDue(force = true)
             val succeeded = results.count { it.source != null }
             val changed = results.count { it.changed }
@@ -818,6 +830,18 @@ private fun NetworkPolicyPanel(paths: Paths) {
             })
         }
         PolicySwitch(
+            "СТРОГАЯ ПРИВАТНОСТЬ",
+            "DNS через Tor, блокировка UDP и только явные прямые домены. Нужна системная блокировка подключений без VPN. Применяется при переподключении.",
+            remember { runCatching { options.strictPrivacy }.getOrDefault(false) },
+            { options.strictPrivacy = it }, ::changed,
+        )
+        PolicySwitch(
+            "ПРЯМАЯ ЗАГРУЗКА ДО ЗАПУСКА TOR",
+            "Разрешить загрузку ресурсов напрямую, пока Tor недоступен в строгом режиме.",
+            remember { runCatching { options.allowDirectResourceBootstrap }.getOrDefault(false) },
+            { options.allowDirectResourceBootstrap = it }, ::changed,
+        )
+        PolicySwitch(
             "СТРОГИЙ UDP",
             "Блокировать зарубежный UDP вместо выхода напрямую. QUIC блокируется всегда; приложениям может понадобиться TCP.",
             remember { runCatching { options.strictUdp }.getOrDefault(false) },
@@ -837,7 +861,7 @@ private fun NetworkPolicyPanel(paths: Paths) {
         )
         PolicySwitch(
             "АДАПТИВНЫЕ МОСТЫ",
-            "Проверять скачанные мосты отдельно от текущего соединения и предпочитать устойчивые и быстрые. Свои мосты сохраняют порядок.",
+            "Проверять скачанные мосты в фоне. Переключаться после двух заметно более быстрых замеров. Свои мосты сохраняют приоритет.",
             remember { runCatching { options.adaptiveBridges }.getOrDefault(true) },
             { options.adaptiveBridges = it }, ::changed,
         )

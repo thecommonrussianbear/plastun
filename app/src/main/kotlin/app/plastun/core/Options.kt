@@ -41,6 +41,14 @@ class Options(settingsDir: File) {
         get() = read().optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP)
         set(value) = setOption(STRICT_UDP, value)
 
+    var strictPrivacy: Boolean
+        get() = read().optBoolean(STRICT_PRIVACY, SharedPolicy.STRICT_PRIVACY)
+        set(value) = setOption(STRICT_PRIVACY, value)
+
+    var allowDirectResourceBootstrap: Boolean
+        get() = read().optBoolean(DIRECT_BOOTSTRAP, SharedPolicy.ALLOW_DIRECT_RESOURCE_BOOTSTRAP)
+        set(value) = setOption(DIRECT_BOOTSTRAP, value)
+
     /** Domains and their subdomains that use the direct route. */
     var directDomains: List<String>
         get() = read().let(::domainsFrom)
@@ -116,6 +124,8 @@ class Options(settingsDir: File) {
         val whitelistMode: Boolean,
         val customBridgesOnly: Boolean,
         val strictUdp: Boolean,
+        val strictPrivacy: Boolean,
+        val allowDirectResourceBootstrap: Boolean,
         val directDomains: List<String>,
         val exitCountry: String,
         val allowLan: Boolean,
@@ -140,6 +150,8 @@ class Options(settingsDir: File) {
             whitelistMode = json.optBoolean(WHITELIST, SharedPolicy.WHITELIST),
             customBridgesOnly = json.optBoolean(CUSTOM_ONLY, SharedPolicy.CUSTOM_ONLY),
             strictUdp = json.optBoolean(STRICT_UDP, SharedPolicy.STRICT_UDP),
+            strictPrivacy = json.optBoolean(STRICT_PRIVACY, SharedPolicy.STRICT_PRIVACY),
+            allowDirectResourceBootstrap = json.optBoolean(DIRECT_BOOTSTRAP, SharedPolicy.ALLOW_DIRECT_RESOURCE_BOOTSTRAP),
             directDomains = domainsFrom(json),
             exitCountry = exitCountryFrom(json),
             allowLan = json.optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN),
@@ -252,6 +264,8 @@ class Options(settingsDir: File) {
         const val SHARE = "share"
         const val CUSTOM_ONLY = "custom_bridges_only"
         const val STRICT_UDP = "strict_udp"
+        const val STRICT_PRIVACY = "strict_privacy"
+        const val DIRECT_BOOTSTRAP = "allow_direct_resource_bootstrap"
         const val DIRECT_DOMAINS = "direct_domains"
         const val EXIT_COUNTRY = "exit_country"
         const val ALLOW_LAN = "allow_lan"
@@ -264,7 +278,7 @@ class Options(settingsDir: File) {
         const val SHARE_PORT = "share_port"
         const val SHARE_KEY = "share_key"
         val BOOLEAN_KEYS = listOf(
-            ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, STRICT_UDP, ALLOW_LAN,
+            ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, STRICT_UDP, STRICT_PRIVACY, DIRECT_BOOTSTRAP, ALLOW_LAN,
             CAPTIVE_PORTAL, ADAPTIVE_BRIDGES, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED,
         )
 

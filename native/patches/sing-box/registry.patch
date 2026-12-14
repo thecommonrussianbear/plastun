@@ -10,11 +10,12 @@ index 9bb9220..b65c0f1 100644
  	"github.com/sagernet/sing-box/protocol/ssh"
  	"github.com/sagernet/sing-box/protocol/tor"
  	"github.com/sagernet/sing-box/protocol/trojan"
-@@ -89,6 +90,7 @@ func OutboundRegistry() *outbound.Registry {
+@@ -89,6 +90,8 @@ func OutboundRegistry() *outbound.Registry {
  	group.RegisterURLTest(registry)
  
  	socks.RegisterOutbound(registry)
 +	torunix.RegisterOutbound(registry)
++	torunix.RegisterBridgePool(registry)
  	http.RegisterOutbound(registry)
  	shadowsocks.RegisterOutbound(registry)
  	snell.RegisterOutbound(registry)

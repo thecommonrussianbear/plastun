@@ -58,7 +58,10 @@ grep -hE '^(obfs4 |webtunnel |[0-9]|\[)' "$TMP"/bridges.txt.* \
 rm "$TMP"/bridges.txt.*
 
 if compgen -G "$TMP/whitelist-vless.txt.*" > /dev/null; then
-  awk '/^vless:\/\// { sub(/\r$/, ""); if (!seen[$0]++) print }' "$TMP"/whitelist-vless.txt.* > "$TMP/whitelist-vless.txt"
+  # Interleave the subscriptions so each contributes to the first 20 usable servers.
+  awk 'FNR == 1 { rank = 0 } /^vless:\/\// { sub(/\r$/, ""); printf "%d\t%s\n", ++rank, $0 }' \
+    "$TMP"/whitelist-vless.txt.* | sort -s -n -k1,1 | cut -f2- \
+    | awk '!seen[$0]++' > "$TMP/whitelist-vless.txt"
   rm "$TMP"/whitelist-vless.txt.*
   if [ "$(wc -l < "$TMP/whitelist-vless.txt")" -lt 3 ]; then
     rm "$TMP/whitelist-vless.txt"

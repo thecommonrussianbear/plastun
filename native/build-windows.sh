@@ -12,6 +12,7 @@ export CGO_ENABLED=0 GOOS=windows GOARCH=amd64
 git clone --depth 1 --branch "$SING_BOX_VERSION" https://github.com/SagerNet/sing-box "$work/sing-box"
 patches="$root/patches/sing-box"
 install -D "$patches/protocol/torunix/outbound.go" "$work/sing-box/protocol/torunix/outbound.go"
+install -D "$patches/protocol/torunix/bridge_pool.go" "$work/sing-box/protocol/torunix/bridge_pool.go"
 git -C "$work/sing-box" apply "$patches/registry.patch"
 (
   cd "$work/sing-box"

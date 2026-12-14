@@ -92,6 +92,45 @@ class ResourceTests(unittest.TestCase):
             self.assertFalse(resources.update(self.directory, self.config, self.root / "sock", False))
             download.assert_not_called()
 
+    def test_default_vless_subscriptions_share_the_candidate_list(self):
+        subscription = next(r for r in resources.RESOURCES if r.name == "whitelist-vless.txt")
+        first, second, third = subscription.mirrors
+        downloads = {
+            first: (b"first\nthird\nfourth\n", "first.example"),
+            second: (None, None),
+            third: (b"second\nthird\n", "second.example"),
+        }
+        with patch.object(resources, "download", side_effect=lambda _, mirrors, *_args: downloads[mirrors]):
+            hosts = resources.refresh(subscription, {}, "", self.directory)
+
+        self.assertEqual(["first.example", "second.example"], hosts)
+        self.assertEqual(b"first\nsecond\nthird\nfourth\n", (self.directory / subscription.name).read_bytes())
+
+    def test_private_resource_updates_do_not_fall_back_to_direct(self):
+        with patch.object(resources.subprocess, "run", side_effect=OSError) as curl:
+            dest = self.directory / "download"
+            mirrors = ("https://example.org/list",)
+            resources.download(self.resource, mirrors, "", dest, private=True)
+            curl.assert_not_called()
+            resources.download(self.resource, mirrors, "socks5h://localhost:9050", dest, private=True)
+            curl.assert_called_once()
+            args = curl.call_args.args[0]
+            self.assertEqual("socks5h://localhost:9050", args[args.index("--proxy") + 1])
+            self.assertEqual("=https", args[args.index("--proto-redir") + 1])
+
+    def test_runtime_rule_set_keeps_the_watched_path_after_first_update(self):
+        packaged = self.root / "packaged"
+        packaged.mkdir()
+        (packaged / "geoip-ru.srs").write_bytes(b"bundled")
+        with patch.object(resources, "PACKAGED", packaged):
+            paths = resources.runtime_rule_sets(self.directory, ["geoip-ru"])
+            watched = paths["geoip-ru"]
+            self.assertEqual(self.directory / "geoip-ru.srs", watched)
+            self.assertEqual(b"bundled", watched.read_bytes())
+            resources.save(watched, b"updated")
+            self.assertEqual(paths, resources.runtime_rule_sets(self.directory, ["geoip-ru"]))
+            self.assertEqual(b"updated", watched.read_bytes())
+
     def test_clock_rollback_does_not_block_updates(self):
         resources.save(self.directory / "updates.json", json.dumps({
             "bridges.txt": {"attempt": 2000, "result": "ok"}

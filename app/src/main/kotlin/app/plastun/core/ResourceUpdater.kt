@@ -9,26 +9,28 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Keeps the runtime resources fresh: tor bridges, VLESS servers for the
  * white-list mode, the Russian geoip/geosite rule-sets and tor's GeoIP database.
  *
- * Each resource has mirrors, first tried directly and then, if tor is up,
- * through tor: bridges and VLESS servers are merged from all of them, the
- * other files come from the first that answers. A download replaces the current file only after
+ * Each part is downloaded from the first valid mirror, directly or through Tor.
+ * Bridge and VLESS parts are merged in catalog order. A download replaces the current file only after
  * validation (format, minimum size, no sudden shrinking), atomically; the
  * previous copy is kept as "<name>.prev".
  */
 class ResourceUpdater(
     private val paths: Paths,
     private val log: (String) -> Unit,
+    private val privateDownloads: Boolean = false,
+    private val allowDirectBootstrap: Boolean = false,
     /** tor's SOCKS unix socket when tor is ready, else null. */
     private val torSocks: () -> String?,
 ) {
     internal var fetch: (url: String, socks: String, timeoutSeconds: Int, maxBytes: Long) -> ByteArray =
         { url, socks, timeoutSeconds, maxBytes -> Libbox.plastunFetch(url, socks, timeoutSeconds, maxBytes) }
+
+    internal var checkRuleSet: (ByteArray) -> Unit = { Libbox.plastunValidateRuleSet(it) }
 
     enum class Kind { BRIDGES, RULE_SET, TOR_GEOIP, VLESS }
 
@@ -36,39 +38,42 @@ class ResourceUpdater(
         val name: String,
         val kind: Kind,
         val intervalMs: Long,
-        /** Default URLs: all merged for bridges, tried in order for the rest. */
-        val urls: List<String>,
+        val mirrors: List<List<String>>,
         val minBytes: Int,
         /** Per download: big files through tor bridges need minutes. */
         val timeoutSeconds: Int = 60,
-    )
+    ) {
+        val urls: List<String> get() = mirrors.flatten()
+    }
 
     data class Result(val name: String, val changed: Boolean, val source: String?)
 
     private val settings = SourceSettings(paths)
 
     /** Updates every resource that is due (all of them with [force]). */
-    fun updateDue(force: Boolean = false): List<Result> {
+    fun updateDue(force: Boolean = false, recovery: Boolean = false): List<Result> {
+        if (privateDownloads && !allowDirectBootstrap && torSocks() == null) return emptyList()
         paths.resources.mkdirs()
         // The UI process can update without the VPN while :core is starting its own update.
         RandomAccessFile(File(paths.resources, "update.lock"), "rw").use { stream ->
             stream.channel.use { channel ->
                 channel.lock().use {
-                    return updateDueLocked(force)
+                    return updateDueLocked(force, recovery)
                 }
             }
         }
     }
 
-    private fun updateDueLocked(force: Boolean): List<Result> {
+    private fun updateDueLocked(force: Boolean, recovery: Boolean): List<Result> {
         // A damaged state file must not be replaced by an empty update history.
         val state = readStateStrict()
         val now = System.currentTimeMillis()
         val results = ArrayList<Result>()
         for (resource in RESOURCES) {
+            if (recovery && resource.kind !in setOf(Kind.BRIDGES, Kind.VLESS)) continue
             val entry = state.optJSONObject(resource.name) ?: JSONObject()
             // After a failure, retry soon instead of waiting a full interval.
-            val interval = if (entry.has("error")) RETRY_MS else resource.intervalMs
+            val interval = if (recovery || entry.has("error")) RETRY_MS else resource.intervalMs
             if (!force && now - entry.optLong("checkedAt", 0) < interval) continue
             val result = try {
                 update(resource)
@@ -94,88 +99,103 @@ class ResourceUpdater(
     }
 
     internal fun update(resource: Resource): Result {
-        val urls = settings.urlsForUpdate(resource.name)
+        val custom = settings.customUrlsForUpdate(resource.name)
         val viaTor = torSocks()
-        val routes = listOfNotNull("" to "напрямую", viaTor?.let { it to "через Tor" })
-        for ((socks, how) in routes) {
-            val got = when (resource.kind) {
-                Kind.BRIDGES -> mergeLines(resource, urls, socks, how) { line -> Bridge.parse(line)?.line }
-                Kind.VLESS -> mergeLines(resource, urls, socks, how) { line ->
-                    line.trim().takeIf { it.startsWith("vless://") && VlessLink.parse(it, "x") != null }
-                }
-                else -> firstAnswer(resource, urls, socks, how)
-            }
-            val (data, source) = got ?: continue
-            val problem = validate(resource, data)
-            if (problem != null) {
-                log("resources: ${resource.name} from $source rejected: $problem")
-                continue
-            }
-            val target = paths.resource(resource.name)
-            val changed = !target.exists() || !sha256(target.readBytes()).contentEquals(sha256(data))
-            if (changed) install(target, data)
-            log("resources: ${resource.name} ${if (changed) "updated" else "up to date"} ($source, $how, ${data.size} B)")
-            return Result(resource.name, changed, "$source, $how")
+        val throughTor = viaTor?.let { it to "через Tor" }
+        val routes = when {
+            !privateDownloads -> listOfNotNull("" to "напрямую", throughTor)
+            throughTor != null -> listOf(throughTor)
+            allowDirectBootstrap -> listOf("" to "напрямую")
+            else -> return Result(resource.name, false, null)
         }
-        log("resources: ${resource.name}: no source reachable")
-        return Result(resource.name, false, null)
+        val parts = custom?.map { listOf(it) } ?: resource.mirrors
+        val got = when (resource.kind) {
+            Kind.BRIDGES -> mergeLines(resource, parts, routes) { line -> Bridge.parse(line)?.line }
+            Kind.VLESS -> mergeLines(resource, parts, routes, interleave = custom == null) { line ->
+                line.trim().takeIf { it.startsWith("vless://") && VlessLink.parse(it, "x") != null }
+            }
+            else -> firstAnswer(resource, custom ?: resource.urls, routes, resource.timeoutSeconds) {
+                it.takeIf { validate(resource, it) == null }
+            }
+        }
+        if (got == null) {
+            log("resources: ${resource.name}: no source reachable")
+            return Result(resource.name, false, null)
+        }
+        val (data, source) = got
+        val problem = validate(resource, data)
+        if (problem != null) {
+            log("resources: ${resource.name} from $source rejected: $problem")
+            return Result(resource.name, false, null)
+        }
+        val target = paths.resource(resource.name)
+        val changed = !target.exists() || !sha256(target.readBytes()).contentEquals(sha256(data))
+        if (changed) install(target, data)
+        log("resources: ${resource.name} ${if (changed) "updated" else "up to date"} ($source, ${data.size} B)")
+        return Result(resource.name, changed, source)
     }
 
-    /** Binary resources: the first URL that answers with a valid file. */
-    private fun firstAnswer(resource: Resource, urls: List<String>, socks: String, how: String): Pair<ByteArray, String>? {
-        for (url in urls) {
-            val data = runCatching { fetch(url, socks, resource.timeoutSeconds, MAX_BYTES) }
-                .onFailure { log("resources: ${resource.name} ${host(url)} $how: ${it.message}") }
-                .getOrNull() ?: continue
-            if (validate(resource, data) == null) return data to host(url)
-            log("resources: ${resource.name} ${host(url)} $how: invalid file")
+    private fun <T : Any> firstAnswer(
+        resource: Resource,
+        urls: List<String>,
+        routes: List<Pair<String, String>>,
+        timeoutSeconds: Int,
+        accept: (ByteArray) -> T?,
+    ): Pair<T, String>? {
+        for ((socks, how) in routes) {
+            for (url in urls) {
+                if (privateDownloads && !url.startsWith("https://")) continue
+                val data = runCatching { fetch(url, socks, timeoutSeconds, MAX_BYTES) }
+                    .onFailure { log("resources: ${resource.name} ${host(url)} $how: ${it.message}") }
+                    .getOrNull() ?: continue
+                val accepted = accept(data)
+                if (accepted != null) return accepted to "${host(url)}, $how"
+                log("resources: ${resource.name} ${host(url)} $how: invalid file")
+            }
         }
         return null
     }
 
     /**
-     * Downloads in batches to bound the response bodies in memory and merges accepted lines in
-     * the order of the URLs (the first, igareck's TOP100, is ranked by tests
-     * from Russia), dropping duplicates. Unreachable URLs are skipped.
+     * Fetches independent parts concurrently. Interleaved subscriptions each get candidates
+     * into the first 20 servers used by whitelist mode.
      */
     private fun mergeLines(
         resource: Resource,
-        urls: List<String>,
-        socks: String,
-        how: String,
+        parts: List<List<String>>,
+        routes: List<Pair<String, String>>,
+        interleave: Boolean = false,
         accept: (String) -> String?,
     ): Pair<ByteArray, String>? {
-        val lines = LinkedHashSet<String>()
-        val hosts = LinkedHashSet<String>()
-        var answered = 0
+        val lists = ArrayList<List<String>>()
+        val sources = LinkedHashSet<String>()
         val pool = Executors.newFixedThreadPool(MIRROR_CONCURRENCY)
         try {
-            for (batch in urls.chunked(MIRROR_CONCURRENCY)) {
-                val downloads = batch.map { url ->
-                    pool.submit<ByteArray?> {
-                        runCatching { fetch(url, socks, 40, MAX_BYTES) }.getOrNull()
+            for (batch in parts.chunked(MIRROR_CONCURRENCY)) {
+                val downloads = batch.map { mirrors ->
+                    pool.submit<Pair<List<String>, String>?> {
+                        firstAnswer(resource, mirrors, routes, 40) { body ->
+                            String(body).lineSequence().mapNotNull(accept).distinct().toList().takeIf { it.isNotEmpty() }
+                        }
                     }
                 }
-                for ((index, download) in downloads.withIndex()) {
-                    val body = runCatching { download.get(90, TimeUnit.SECONDS) }
-                        .onFailure { download.cancel(true) }
-                        .getOrNull() ?: continue
-                    answered++
-                    val accepted = String(body).lineSequence().mapNotNull(accept).iterator()
-                    if (!accepted.hasNext()) continue
-                    do {
-                        lines += accepted.next()
-                    } while (accepted.hasNext())
-                    hosts += host(batch[index])
+                for (download in downloads) {
+                    val (accepted, source) = download.get() ?: continue
+                    lists += accepted
+                    sources += source
                 }
             }
         } finally {
             pool.shutdownNow()
         }
-        if (answered < urls.size) log("resources: ${resource.name} $how: $answered/${urls.size} sources answered")
-        if (lines.isEmpty()) return null
-        val label = if (hosts.size <= 2) hosts.joinToString() else "${hosts.size} источников"
-        return lines.joinToString("\n", postfix = "\n").toByteArray() to label
+        if (lists.isEmpty()) return null
+        val lines = if (interleave) {
+            (0 until lists.maxOf { it.size }).flatMap { index -> lists.mapNotNull { it.getOrNull(index) } }
+        } else {
+            lists.flatten()
+        }
+        val label = if (sources.size <= 2) sources.joinToString() else "${sources.size} источников"
+        return lines.distinct().joinToString("\n", postfix = "\n").toByteArray() to label
     }
 
     private fun validate(resource: Resource, data: ByteArray): String? {
@@ -191,7 +211,7 @@ class ResourceUpdater(
                 val count = String(data).lineSequence().count { it.startsWith("vless://") }
                 if (count < 3) "only $count VLESS servers" else null
             }
-            Kind.RULE_SET -> if (data.size < 3 || String(data, 0, 3) != "SRS") "not a sing-box rule-set" else null
+            Kind.RULE_SET -> runCatching { checkRuleSet(data) }.exceptionOrNull()?.let { "invalid sing-box rule-set" }
             Kind.TOR_GEOIP -> {
                 val sample = String(data, 0, minOf(data.size, 4096))
                 if (sample.lineSequence().none { GEOIP_LINE.matches(it) }) "not a tor geoip file" else null

@@ -30,7 +30,9 @@ Plastun brings Tor, sing-box, and lyrebird together in one app. By default, loca
 | Project | Contribution to Plastun |
 | --- | --- |
 | [vpn-configs-for-russia](https://github.com/igareck/vpn-configs-for-russia) | Public Tor bridge lists and VLESS whitelist configurations maintained by the igareck project. |
+| [zieng2/wl](https://github.com/zieng2/wl) | Additional public VLESS whitelist subscription. |
 | [russia-v2ray-rules-dat](https://github.com/runetfreedom/russia-v2ray-rules-dat) | Russian GeoIP and Geosite rule-sets maintained by Runet Freedom. |
+| [russia-v2ray-rules-srs](https://github.com/JaJaBiX/russia-v2ray-rules-srs) | Backup publication of the Runet Freedom rule-sets. |
 | [Tor network-health GeoIP data](https://tpo.pages.torproject.net/network-health/metrics/geoip-data/) | IPv4 and IPv6 country data used by Tor. |
 | [jsDelivr](https://www.jsdelivr.com/), [Githack](https://raw.githack.com/), and [Codeberg](https://codeberg.org/) | Additional public mirrors that improve resource availability. |
 
@@ -84,13 +86,15 @@ In the desktop interface, press `Enter` to connect or disconnect, `M` to switch 
 
 **System Proxy** listens on `127.0.0.1:12334` for HTTP and SOCKS5. On Linux, automatic configuration uses GSettings and a user D-Bus session. On Windows, it uses the current user's proxy settings. Under i3, you can configure apps that do not use GSettings to connect to this address manually. **TUN** changes system routes and requires elevated privileges. To use it with the AppImage, run the file with `sudo`.
 
-Tor carries TCP traffic. Plastun rejects QUIC for destinations routed through Tor so apps can fall back to TCP. Other UDP traffic goes directly by default; **Strict UDP** rejects it instead. **LAN access** controls whether private and local addresses may bypass Tor. On Android, an app set to **TOR** sends external TCP through Tor, including Russian destinations, while its UDP is rejected. **DIRECT** bypasses the VPN entirely, and **BLOCK** rejects both traffic and DNS before DNS hijacking. Desktop TUN supports the same `block` process rule. Desktop TUN behavior after a crash has yet to be verified in end-to-end testing.
+The default profile splits routes. Russian routes and explicit direct domains can use the physical network. QUIC to Tor destinations is blocked so clients can retry over TCP. **Strict UDP** blocks the UDP that would otherwise fall through to a direct route. **LAN access** controls access to local destinations. On Android, **TOR** sends an app's external TCP through Tor. System DNS is shared in the split profile, so an app's Russian DNS queries can still reach the direct resolver. **DIRECT** excludes an app from the Android VPN. **BLOCK** is evaluated before DNS interception for traffic attributed to the app or desktop process. Use **Strict privacy** for a tunnel-wide DNS policy.
 
 ## Configuration
 
 - **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **Сменить выходную ноду** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
 - **DEB.** In the Resources tab, press `U` to download updates or `E` to configure mirrors. System Proxy reads `${XDG_CONFIG_HOME:-~/.config}/plastun/sources.json`. TUN reads `/etc/plastun/sources.json`.
 - **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `E` to open settings or `U` to download updates.
+
+All builds combine the default VLESS subscriptions from igareck and zieng2 for whitelist mode. Bridge lists from igareck can also be fetched from Gitea, Bitbucket and SourceHut. Each part is fetched from its first working mirror. JaJaBiX is an additional fallback for the RunetFreedom rule-sets. The Tor Project bridge website and Telegram bot provide lines you can enter under custom bridges.
 
 Example desktop configuration:
 
@@ -102,6 +106,8 @@ Example desktop configuration:
   "obfuscated_only": false,
   "adaptive_bridges": true,
   "strict_udp": false,
+  "strict_privacy": false,
+  "allow_direct_resource_bootstrap": false,
   "allow_lan": true,
   "direct_domains": ["example.org", "пример.рф"],
   "exit_country": "",
@@ -114,13 +120,22 @@ Example desktop configuration:
 }
 ```
 
-List mirror URLs in order of preference or leave `mirrors` empty to use the built-in sources. Downloads that fail validation leave the existing data in place. Routing settings and updated resources take effect when you reconnect.
+List mirror URLs in order of preference or leave `mirrors` empty to use the built-in sources. An invalid download leaves the existing file in place. Active sing-box instances watch validated local routing files and read atomic replacements without a TUN restart. Bridge and VLESS updates can be used while connected. Desktop policy settings apply on reconnect. Android applies ordinary routing edits while connected and applies a change to the privacy profile on reconnect.
 
-Existing settings and update history are read strictly before any write or core policy update. Invalid known values are not silently replaced with defaults, and a damaged file is left untouched; unknown fields remain forward-compatible. Generated Linux and Windows computer-sharing installers also verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
+Existing settings and update history are read before writes and policy updates. A damaged file is left untouched. Generated Linux and Windows computer-sharing installers verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
+
+### Strict privacy
+
+- **Android 10+.** Enable **Settings → Защита и маршрутизация → Строгая приватность** and reconnect. Android must have **Always-on VPN** and **Block connections without VPN** enabled for Plastun. Captive-portal bypass, LAN sharing, and the per-app **DIRECT** exclusions are suspended in this profile.
+- **Debian, AppImage and Windows.** Set `"strict_privacy": true` and reconnect in **TUN** mode. System Proxy is refused in this profile. Desktop protection applies while the TUN engine is running. Blocking traffic after the desktop process exits or crashes requires a separate system firewall policy.
+- Captured traffic uses Tor by default. A and AAAA queries receive local FakeIP answers and their names are resolved when connections are opened through Tor. Other DNS query types use HTTPS through Tor. Captured non-DNS UDP and ordinary local-network access are blocked. The explicit `direct_domains` list remains a TCP exception and resolves through the direct resolver. Bootstrap infrastructure can also require direct DNS to reach the first transport.
+- Bridge selection excludes vanilla bridges in strict mode. Whitelist candidates in this profile must use TLS or REALITY. Android reports a transport startup failure instead of retrying lyrebird without the configured proxy. Resource updates use HTTPS through Tor. Enable **Прямая загрузка до запуска Tor**, or set `"allow_direct_resource_bootstrap": true`, to explicitly allow direct HTTPS downloads when the Tor SOCKS route is unavailable. With that option disabled, the starter or last validated resources remain available offline.
+
+The strict profile controls network routing. Bridge transports affect what the access network can see. Browser fingerprinting and application identity are controlled by the applications themselves.
 
 ### Direct domains
 
-Add a domain such as `example.org` to route it and its subdomains directly. Use bare hostnames. Internationalized domains are supported. Applications explicitly assigned to Tor or Block keep their existing routing policy.
+Add a domain such as `example.org` to route it and its subdomains directly. Use bare hostnames. Internationalized domains are supported. The split profile gives explicitly assigned Tor and Block apps priority. In the strict profile, explicit direct domains are TCP exceptions for the tunnel as a whole, subject to attributed Block rules.
 
 - **Android.** Open **Settings → Защита и маршрутизация → Прямые домены**. Enter one domain per line and press **Сохранить домены**.
 - **Debian, AppImage and Windows.** Open Settings, press `E`, and fill the `direct_domains` array in `sources.json`. Reconnect to apply the new rules. On Debian the editor opens the configuration for the selected mode.
@@ -135,11 +150,17 @@ On Android, tap **Сменить выходную ноду** on the Network tab 
 
 ### Adaptive bridges
 
-Android, Debian, AppImage and Windows can check downloaded bridges while Tor is connected. An isolated Tor process tests one bridge at a time. Its configuration, control socket and SOCKS listener are separate from the main connection. The check times a small download through Tor and remembers recent results locally. Android keeps separate results for Wi-Fi and mobile data. Desktop builds group results by local network and transport settings. Previously successful bridges are preferred at the next connection, and repeated successes take priority over a single fast download. Custom bridges keep their order and are excluded from background tests.
+Android, Debian, AppImage and Windows can test one downloaded bridge in an isolated Tor process while the main connection remains active. A separate health check monitors the live route about once a minute. A failed check preempts the candidate and schedules a quicker retry. Three consecutive failures can move to a fallback. Health recovery stays on when adaptive speed testing is disabled.
 
-Short requests through the main Tor instance check whether it can still carry traffic after bootstrap. Three consecutive failed checks can advance to another permitted bridge set. This recovery can interrupt existing connections. Measuring a candidate leaves existing connections with the main Tor instance. The app pauses checks when it detects that the network is unavailable. When adaptive ordering is off, startup bridge fallback remains active.
+The default candidate interval is five minutes. A candidate is compared to the main route using three alternating pairs of downloads. The median ratio must show a gain of at least 25%. Speed-based attempts have a 15-minute cooldown. The new bridge is provisional until a health request using fresh SOCKS isolation passes through the main Tor instance. If that check fails, Plastun restores the previous bridge set. Changing bridges can affect existing circuits. User-entered bridges keep their priority and are excluded from speed probes.
 
-The checks run through Tor with small requests to the Tor Project and Example Domain. The candidate downloads a fixed 57,609-byte image from this project's GitHub repository. These requests use no browsing data. To turn both checks off, disable adaptive bridge ordering on Android or set `"adaptive_bridges": false` in desktop `sources.json` and reconnect.
+Bridge and VLESS feeds are normally due every two hours, routing sets every day, and Tor GeoIP every week. Recovery can bring forward bridge and VLESS downloads, with a 30-minute minimum interval since the previous check. Each list uses its first valid mirror. Current data is preserved on failed downloads; Android also decodes binary rule sets before replacing them.
+
+### VLESS whitelist transport
+
+When whitelist mode is enabled, the initial sing-box group starts with up to 20 candidates drawn from the configured subscriptions. When public WebTunnel targets are available and **only my bridges** is off, the live pool checks new VLESS candidates through the HTTPS origins of up to two public WebTunnel hosts. New streams can use a verified route without restarting TUN. Existing streams retain their prior transport. If a live Tor health check fails during the two-minute trial, the pool restores its previous route. This check measures HTTPS reachability to the WebTunnel host; a complete Tor bootstrap is measured separately by the bridge probe. The bootstrap group remains available if there is no qualified live route.
+
+The Tor checks run through Tor against the Tor Project and Example Domain. The speed sample is a fixed 57,609-byte file. These checks use their own test requests.
 
 ## Architecture
 

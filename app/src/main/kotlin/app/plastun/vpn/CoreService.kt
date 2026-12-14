@@ -48,6 +48,8 @@ import app.plastun.tor.TorController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -99,13 +101,17 @@ class CoreService : VpnService() {
         return true
     }
 
-    private data class ConnectOptions(val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String)
+    private data class ConnectOptions(
+        val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean,
+    )
+
+    private val privateRouting get() = connectOptions?.strictPrivacy == true
 
     /** Settings applied at the start of the current Tor connection. */
     @Volatile
     private var connectOptions: ConnectOptions? = null
 
-    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi, whitelistMode, exitCountry)
+    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi || strictPrivacy, whitelistMode, exitCountry, strictPrivacy)
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -272,6 +278,11 @@ class CoreService : VpnService() {
             try {
                 val snapshot = options.snapshot()
                 val (antiDpi, whitelistMode, exitCountry) = snapshot.connectOptions().also { connectOptions = it }
+                if (privateRouting) {
+                    check(Build.VERSION.SDK_INT >= 29 && isLockdownEnabled) {
+                        "Для строгой приватности включите Always-on VPN и «Блокировать соединения без VPN» (Android 10+)"
+                    }
+                }
                 strictUdp = snapshot.strictUdp
                 directDomains = snapshot.directDomains
                 allowLan = snapshot.allowLan
@@ -281,7 +292,10 @@ class CoreService : VpnService() {
 
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
                 whitelist = if (whitelistMode) loadWhitelist() else emptyList()
-                if (whitelistMode) check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
+                if (whitelistMode) {
+                    check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
+                    publishWhitelistFeed(whitelist)
+                }
                 monitor.start()
                 withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
                 val batches = loadBridgeBatches(snapshot)
@@ -317,7 +331,9 @@ class CoreService : VpnService() {
                     val server = Libbox.newCommandServer(commandHandler, platform)
                     commandServer = server
                     server.start()
-                    server.startOrReloadService(singBoxConfig(), OverrideOptions())
+                    val config = singBoxConfig()
+                    server.startOrReloadService(config, OverrideOptions())
+                    appliedSingBoxConfig = config
                 }
                 tor.note("sing-box started, VPN is up")
                 // Stopped while sing-box was starting: the stop tears everything down.
@@ -414,22 +430,30 @@ class CoreService : VpnService() {
         if (monitor.currentNetwork == null || monitor.captivePortal) return null
         val type = monitor.networkType ?: return null
         val options = connectOptions ?: return null
-        val profile = "$type|${options.antiDpi}|${options.whitelist}"
-        return if (options.exitCountry.isEmpty()) profile else "$profile|${options.exitCountry}"
+        return buildString {
+            append("$type|${options.antiDpi}|${options.whitelist}")
+            if (options.strictPrivacy) append("|private")
+            if (options.exitCountry.isNotEmpty()) append("|${options.exitCountry}")
+        }
     }
 
-    /** Use the live route for health and a different Tor process for candidate measurements. */
+    /** The candidate process may take over a minute to start; it never owns the health loop. */
     private suspend fun bridgeHealthLoop(transports: Map<String, String>, exitCountry: String) {
         val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP), exitCountry)
         var network: Network? = null
         var failures = 0
         var nextHealth = 0L
         var nextProbe = 0L
+        var nextPromotion = 0L
         var active: List<Bridge>? = null
+        var probation: Pair<List<Bridge>, List<Bridge>>? = null
+        var measurement: Deferred<Pair<Bridge, BridgeProbe.Sample?>>? = null
         while (!phase.finishing) {
             delay(2_000)
             val profile = bridgeProfile()
-            if (!adaptiveBridges || !tor.state.value.ready || profile == null) {
+            if (!adaptiveBridges) measurement?.cancel()
+            if (!tor.state.value.ready || profile == null) {
+                measurement?.cancel()
                 network = null
                 continue
             }
@@ -437,6 +461,7 @@ class CoreService : VpnService() {
             val activeBatch = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) }
             val now = SystemClock.elapsedRealtime()
             if (currentNetwork != network || activeBatch != active) {
+                measurement?.cancel()
                 network = currentNetwork
                 active = activeBatch
                 failures = 0
@@ -444,45 +469,81 @@ class CoreService : VpnService() {
                 nextProbe = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
             }
             val stillCurrent = {
-                !phase.finishing && adaptiveBridges && monitor.currentNetwork == currentNetwork &&
+                !phase.finishing && monitor.currentNetwork == currentNetwork &&
                     bridgeProfile() == profile && tor.state.value.ready
             }
             if (now >= nextHealth) {
                 nextHealth = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
-                val healthy = BridgeProbe.healthy(paths.torSocks, stillCurrent)
+                val trial = probation?.takeIf { it.first == activeBatch }
+                val validating = trial != null
+                val healthy = BridgeProbe.healthy(paths.torSocks, fresh = validating, stillCurrent = stillCurrent)
                 if (!stillCurrent()) continue
+                if (probation != null) {
+                    if (validating && healthy) tor.note("new Tor route passed verification")
+                    probation = null
+                }
                 failures = if (healthy) 0 else failures + 1
-                if (failures >= SharedPolicy.BRIDGE_FAILURE_THRESHOLD) {
+                if (!healthy) {
+                    if (connectOptions?.whitelist == true) runCatching {
+                        whitelistFeed.resolveSibling("${whitelistFeed.name}.reject")
+                            .writeText(SystemClock.elapsedRealtime().toString())
+                    }
+                    measurement?.cancel()
+                    nextHealth = minOf(nextHealth, SystemClock.elapsedRealtime() + 10_000)
+                }
+                if ((!healthy && validating) || failures >= SharedPolicy.BRIDGE_FAILURE_THRESHOLD) {
                     failures = 0
                     bridgeLock.withLock {
-                        if (!stillCurrent() || bridgeBatches.size < 2 ||
-                            bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
-                        tor.note("Tor health checks failed; trying the next bridge set")
-                        if (!applyBridgeBatch((batchIndex + 1) % bridgeBatches.size)) {
-                            onTorDied()
-                        }
+                        if (!stillCurrent() || bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
+                        if (trial != null && trial.second !in bridgeBatches) bridgeBatches = bridgeBatches + listOf(trial.second)
+                        if (bridgeBatches.size < 2) return@withLock
+                        val fallback = trial?.let { bridgeBatches.indexOf(it.second) } ?: ((batchIndex + 1) % bridgeBatches.size)
+                        if (trial != null) probeHistory.record(profile, trial.first.single(), null)
+                        tor.note("Tor health checks failed; restoring a fallback bridge set")
+                        if (!applyBridgeBatch(fallback)) onTorDied()
+                    }
+                    // Force a due-list check without re-downloading resources on every packet failure.
+                    scope.launch { runResourceUpdate(force = false, recovery = true) }
+                }
+            } else if (measurement?.isCompleted == true) {
+                val job = checkNotNull(measurement)
+                measurement = null
+                if (job.isCancelled || !adaptiveBridges || failures != 0) continue
+                val (candidate, sample) = job.await()
+                bridgeLock.withLock {
+                    if (!stillCurrent() || candidate !in probeCandidates ||
+                        bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
+                    probeHistory.record(profile, candidate, sample?.elapsedMs)
+                    if (sample?.faster == true && activeBatch != null &&
+                        batchIndex >= customBatchCount && promoteBridge(candidate)) {
+                        probation = listOf(candidate) to activeBatch
+                        nextPromotion = SystemClock.elapsedRealtime() + SharedPolicy.BRIDGE_PROMOTION_COOLDOWN * 1000L
                     }
                 }
-            } else if (now >= nextProbe && failures == 0) {
+            } else if (adaptiveBridges && measurement == null && now >= nextProbe && failures == 0) {
                 nextProbe = now + SharedPolicy.BRIDGE_PROBE_INTERVAL * 1000L
-                val candidates = bridgeLock.withLock {
-                    probeCandidates.filter { it.isVanilla || it.transport in transports }
+                val (candidates, mayPromote) = bridgeLock.withLock {
+                    val eligible = probeCandidates.filter {
+                        (it.isVanilla || it.transport in transports) && activeBatch != listOf(it)
+                    }
+                    val downloadedActive = batchIndex >= customBatchCount && activeBatch != null
+                    eligible to (downloadedActive && now >= nextPromotion)
                 }
                 val candidate = probeHistory.next(profile, candidates) ?: continue
-                try {
-                    val duration = probe.measure(candidate, transports, stillCurrent)
-                    if (stillCurrent()) bridgeLock.withLock {
-                        if (candidate in probeCandidates) probeHistory.record(profile, candidate, duration)
+                measurement = scope.async {
+                    val sample = try {
+                        probe.measure(candidate, transports, paths.torSocks.takeIf { mayPromote }, stillCurrent)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
+                        null
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: java.io.IOException) {
-                    tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
-                } catch (e: IllegalStateException) {
-                    tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
+                    candidate to sample
                 }
             }
         }
+        measurement?.cancel()
     }
 
     private val bridgeLock = kotlinx.coroutines.sync.Mutex()
@@ -497,11 +558,32 @@ class CoreService : VpnService() {
         return true
     }
 
+    /** The previous set is the first fallback if the newly selected bridge stops working. */
+    private suspend fun promoteBridge(candidate: Bridge): Boolean {
+        val chosen = listOf(candidate)
+        if (bridgeBatches.getOrNull(batchIndex) == chosen || !tor.setBridges(chosen)) return false
+        val before = bridgeBatches.take(batchIndex).filterNot { it == chosen }
+        val after = bridgeBatches.drop(batchIndex).filterNot { it == chosen }
+        bridgeBatches = before + listOf(chosen) + after
+        batchIndex = before.size
+        status.update { it.copy(detail = batchLabel(batchIndex, bridgeBatches.size)) }
+        tor.note("checking the candidate on the live route; fresh circuits requested: ${tor.newIdentity()}")
+        return true
+    }
+
     private suspend fun replaceBridgeBatches(batches: List<List<Bridge>>) {
-        bridgeBatches = batches
-        batchIndex = -1
+        val active = bridgeBatches.getOrNull(batchIndex)
         val t = tor.state.value
-        if (t.running && !t.ready) applyBridgeBatch(0)
+        if (t.ready && active != null) {
+            val updated = batches.toMutableList()
+            if (active !in updated) updated.add(customBatchCount.coerceAtMost(updated.size), active)
+            bridgeBatches = updated
+            batchIndex = updated.indexOf(active)
+        } else {
+            bridgeBatches = batches
+            batchIndex = -1
+            if (t.running && !t.ready) applyBridgeBatch(0)
+        }
     }
 
     /**
@@ -510,7 +592,7 @@ class CoreService : VpnService() {
      * pluggable-transport bridges (they go through VLESS; vanilla ones cannot).
      */
     private fun loadBridgeBatches(snapshot: Options.Snapshot = options.snapshot()): List<List<Bridge>> {
-        fun usable(b: Bridge) = whitelist.isEmpty() || !b.isVanilla
+        fun usable(b: Bridge) = (!privateRouting && whitelist.isEmpty()) || !b.isVanilla
         val own = CustomBridges(paths).bridges().filter(::usable)
         // Explicit user order always wins over learned statistics.
         val ownBatches = BridgeSelector.batches(own)
@@ -541,6 +623,7 @@ class CoreService : VpnService() {
         }
         tor.note("custom bridges: $customBatchCount own sets, ${batches.size} sets in all")
         replaceBridgeBatches(batches)
+        if (connectOptions?.whitelist == true) publishWhitelistFeed(loadWhitelist())
     }
 
     private val appRules by lazy { AppRules(paths) }
@@ -567,6 +650,27 @@ class CoreService : VpnService() {
 
     @Volatile
     private var whitelist: List<org.json.JSONObject> = emptyList()
+    private val whitelistFeed get() = paths.settings.resolve("vless-bridge-pool.json")
+
+    private fun publishWhitelistFeed(servers: List<org.json.JSONObject>) {
+        val downloaded = if (options.customBridgesOnly) emptyList()
+            else paths.resource(BundledResources.BRIDGES).readLines()
+        val targets = downloaded.asSequence().filter { it.startsWith("webtunnel ") }
+            .mapNotNull { line -> line.split(' ').firstOrNull { it.startsWith("url=https://") }?.removePrefix("url=") }
+            .distinct().take(16).toList()
+        val content = org.json.JSONObject().put("servers", org.json.JSONArray(servers))
+            .put("targets", org.json.JSONArray(targets)).toString()
+        val file = whitelistFeed
+        if (file.isFile && file.readText() == content) return
+        file.parentFile?.mkdirs()
+        val temp = file.resolveSibling("${file.name}.tmp")
+        try {
+            temp.writeText(content)
+            check(temp.renameTo(file)) { "cannot commit VLESS feed" }
+        } finally {
+            temp.delete()
+        }
+    }
 
     @Volatile
     private var share: SingBoxConfig.Share? = null
@@ -604,6 +708,7 @@ class CoreService : VpnService() {
         paths.resource(BundledResources.WHITELIST_VLESS).readLines()
             .asSequence()
             .mapIndexedNotNull { i, line -> app.plastun.vpn.VlessLink.parse(line, "wl-$i") }
+            .filter { !privateRouting || it.optJSONObject("tls")?.optBoolean("enabled") == true }
             .take(20)
             .toList()
 
@@ -624,6 +729,7 @@ class CoreService : VpnService() {
             pt.stop()
             kotlinx.coroutines.delay(1_000)
         }
+        check(!privateRouting) { "Не удалось запустить транспорт моста в строгом режиме" }
         // On a white-list network direct bridge connections cannot work: say so.
         check(whitelist.isEmpty()) {
             "белые списки: транспорт мостов не смог подключиться через VLESS-серверы " +
@@ -642,24 +748,30 @@ class CoreService : VpnService() {
         return SingBoxConfig.PtProxy(port, token(), token())
     }
 
-    private val updater by lazy {
-        ResourceUpdater(paths, log = { tor.note(it) }) {
-            if (tor.state.value.ready) paths.torSocks.absolutePath else null
-        }
+    private fun resourceUpdater(): ResourceUpdater {
+        val privacy = options.snapshot()
+        return ResourceUpdater(
+            paths, log = { tor.note(it) },
+            privateDownloads = privateRouting || privacy.strictPrivacy,
+            allowDirectBootstrap = privacy.allowDirectResourceBootstrap,
+        ) { if (tor.state.value.ready) paths.torSocks.absolutePath else null }
     }
     private val updateLock = kotlinx.coroutines.sync.Mutex()
 
     /** Checks resources right away and then every 30 minutes while the VPN runs. */
     private suspend fun resourceLoop() {
+        if (privateRouting && !options.allowDirectResourceBootstrap) {
+            while (!phase.finishing && !tor.state.value.ready) delay(2_000)
+        }
         while (!phase.finishing) {
             runResourceUpdate(force = false)
-            kotlinx.coroutines.delay(30 * 60_000L)
+            delay(30 * 60_000L)
         }
     }
 
-    private suspend fun runResourceUpdate(force: Boolean) = updateLock.withLock {
+    private suspend fun runResourceUpdate(force: Boolean, recovery: Boolean = false) = updateLock.withLock {
         val results = withContext(Dispatchers.IO) {
-            runCatching { updater.updateDue(force) }
+            runCatching { resourceUpdater().updateDue(force, recovery) }
                 .onFailure { tor.logError("resource update failed: $it") }
                 .getOrDefault(emptyList())
         }
@@ -679,7 +791,12 @@ class CoreService : VpnService() {
                 }
             }.onFailure { tor.logError("cannot apply updated bridges: $it") }
         }
-        if (changed.any { it.endsWith(".srs") }) reloadSingBox("rule-sets changed")
+        // The local rule-set watcher applies validated files in-place, without restarting TUN.
+        if (connectOptions?.whitelist == true &&
+            (BundledResources.WHITELIST_VLESS in changed || BundledResources.BRIDGES in changed)) {
+            runCatching { publishWhitelistFeed(loadWhitelist()) }
+                .onFailure { tor.logError("cannot publish VLESS candidates: ${it.javaClass.simpleName}") }
+        }
     }
 
     private fun batchLabel(index: Int, total: Int) =
@@ -770,6 +887,7 @@ class CoreService : VpnService() {
     }
 
     private val reloadLock = kotlinx.coroutines.sync.Mutex()
+    private var appliedSingBoxConfig: String? = null
 
     /** Rebuilds the config and reloads sing-box; serialized, and only after the first start. */
     private suspend fun reloadSingBox(reason: String) {
@@ -779,8 +897,26 @@ class CoreService : VpnService() {
             if (!phase.vpnUp) return
             val server = commandServer ?: return
             tor.note("reloading sing-box: $reason")
-            runCatching { server.startOrReloadService(singBoxConfig(), OverrideOptions()) }
-                .onFailure { tor.logError("sing-box reload failed: $it") }
+            val previous = appliedSingBoxConfig
+            val oldIpv6 = configIpv6
+            val oldCaptive = configCaptivePortal
+            val updated = singBoxConfig()
+            if (updated == previous) return@withLock
+            var attempted = false
+            try {
+                Libbox.checkConfig(updated)
+                attempted = true
+                server.startOrReloadService(updated, OverrideOptions())
+                appliedSingBoxConfig = updated
+            } catch (e: Exception) {
+                configIpv6 = oldIpv6
+                configCaptivePortal = oldCaptive
+                tor.logError("sing-box reload failed: ${e.javaClass.simpleName}")
+                if (attempted && previous != null) {
+                    runCatching { server.startOrReloadService(previous, OverrideOptions()) }
+                        .onFailure { onTorDied() }
+                }
+            }
         }
     }
 
@@ -794,7 +930,7 @@ class CoreService : VpnService() {
     /** Rebuilds when IPv6 or the system captive-portal state changes. */
     private fun onNetworkChanged() {
         if (!phase.vpnUp) return
-        val captive = captivePortalBypass && monitor.captivePortal
+        val captive = !privateRouting && captivePortalBypass && monitor.captivePortal
         if (monitor.hasIpv6 == configIpv6 && captive == configCaptivePortal) return
         scope.launch {
             reloadSingBox(
@@ -810,12 +946,15 @@ class CoreService : VpnService() {
             geositeRu = paths.resource(BundledResources.GEOSITE_RU).absolutePath,
             geositeRuInside = paths.resource(BundledResources.GEOSITE_RU_INSIDE).absolutePath,
             excludedPackages = (
-                listOf(packageName) + appRules.packages(AppRules.Mode.DIRECT) +
-                    if (captivePortalBypass && monitor.captivePortal) CAPTIVE_PORTAL_PACKAGES else emptyList()
+                listOf(packageName) + if (privateRouting) emptyList() else (
+                    appRules.packages(AppRules.Mode.DIRECT) +
+                        if (captivePortalBypass && monitor.captivePortal) CAPTIVE_PORTAL_PACKAGES else emptyList()
+                )
                 ).distinct(),
             torPackages = appRules.packages(AppRules.Mode.TOR),
             blockedPackages = appRules.packages(AppRules.Mode.BLOCK),
             strictUdp = strictUdp,
+            strictPrivacy = privateRouting,
             directDomains = directDomains,
             allowLan = allowLan,
             logFile = paths.singBoxLog.absolutePath,
@@ -824,10 +963,11 @@ class CoreService : VpnService() {
             logLevel = if (BuildConfig.DEBUG) "info" else "error",
             cacheFile = java.io.File(paths.singBox, "cache.db").absolutePath,
             ipv6 = monitor.hasIpv6.also { configIpv6 = it },
-            ptProxy = ptProxy.also { configCaptivePortal = captivePortalBypass && monitor.captivePortal },
+            ptProxy = ptProxy.also { configCaptivePortal = !privateRouting && captivePortalBypass && monitor.captivePortal },
             whitelist = whitelist,
-            share = share,
-            lanProxy = lanProxy,
+            whitelistFeed = whitelistFeed.absolutePath.takeIf { whitelist.isNotEmpty() && !options.customBridgesOnly },
+            share = share.takeUnless { privateRouting },
+            lanProxy = lanProxy && !privateRouting,
             lanProxySources = lanProxySources,
         ),
     )

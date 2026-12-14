@@ -15,10 +15,15 @@ import sys
 import tempfile
 import time
 
-from bridge_health import BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, measure, network_profile
-from shared_policy import BRIDGE_CHECKS, DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
+from bridge_health import (
+    BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, downloaded_bridge_reader, measure_candidate, network_profile,
+)
+from shared_policy import DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
 from vless import outbound
-from resources import TRANSPORTS, bridge_lines, cache_file, normalize_exit_country, proxy_config_dir, proxy_state_dir, settings
+from resources import (
+    TRANSPORTS, bridge_lines, cache_file, normalize_exit_country, proxy_config_dir,
+    proxy_state_dir, publish_vless_feed, reject_vless_trial, runtime_rule_sets, settings, vless_candidates,
+)
 
 LIB = Path("/usr/lib/plastun")
 RESOURCES = Path("/usr/share/plastun")
@@ -40,7 +45,7 @@ def has_ipv6(table=Path("/proc/net/ipv6_route")):
 
 
 def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, policy=None, transport_proxy=None, vless=(),
-                    ipv6=True):
+                    ipv6=True, vless_feed=None):
     if proxy:
         inbounds = [{"type": "mixed", "tag": "proxy-in", "listen": "127.0.0.1", "listen_port": PROXY_PORT}]
     else:
@@ -57,8 +62,11 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             "stack": "gvisor",
         }]
     policy = policy or {}
+    private = policy.get("strict_privacy", False)
+    if private and proxy:
+        raise ValueError("Строгая приватность доступна в режиме TUN")
     direct_domains = policy.get("direct_domains", [])
-    allow_lan = policy.get("allow_lan", True)
+    allow_lan = policy.get("allow_lan", True) and not private
     domain_dns = []
     domain_routes = []
     if direct_domains:
@@ -95,9 +103,12 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             ))
     transport_outbounds = list(vless)
     if vless:
-        transport_outbounds.append({"type": "urltest", "tag": "bridge-vless",
+        transport_outbounds.append({"type": "urltest", "tag": "bridge-vless-bootstrap" if vless_feed else "bridge-vless",
                                     "outbounds": [item["tag"] for item in vless],
                                     "url": "https://www.gstatic.com/generate_204", "interval": "5m"})
+        if vless_feed:
+            transport_outbounds.append({"type": "plastun-bridge-pool", "tag": "bridge-vless",
+                                        "fallback": "bridge-vless-bootstrap", "path": str(vless_feed)})
     blocked_rules = []
     if not proxy:
         blocked = [path for path, action in policy.get("applications", {}).items() if action == "block"]
@@ -108,18 +119,22 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
     for mode in (() if proxy else ("tor", "direct")):
         paths = [path for path, action in policy.get("applications", {}).items() if action == mode]
         if paths:
+            if mode == "tor":
+                app_rules.append({"inbound": ["tun-in"], "process_path": paths, "network": "udp", "action": "reject"})
             app_rules.append({"inbound": ["tun-in"], "process_path": paths, "outbound": mode})
     rule_paths = {tag: resources / f"{tag}.srs" for tag in RULE_SETS}
     if updated is not None:
-        rule_paths = {tag: cache_file(updated, f"{tag}.srs") for tag in RULE_SETS}
+        rule_paths = runtime_rule_sets(updated, RULE_SETS)
     return {
         "log": {"level": "error", "timestamp": True},
         "dns": {
             "servers": [
                 {"type": "udp", "tag": "dns-ru", "server": RU_DNS},
+                *([{"type": "https", "tag": "dns-tor", "server": "1.1.1.1", "detour": "tor"}] if private else []),
                 {"type": "fakeip", "tag": "dns-fake", "inet4_range": FAKEIP_RANGES[0], "inet6_range": FAKEIP_RANGES[1]},
             ],
-            "rules": [
+            "rules": [*domain_dns, {"query_type": ["A", "AAAA"], "server": "dns-fake"},
+                      {"server": "dns-tor"}] if private else [
                 *domain_dns,
                 # Without IPv6 on the host, Russian names get no AAAA answer (as on Android):
                 # otherwise an app connects over IPv6 into the TUN, the direct dial fails after
@@ -151,17 +166,24 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                 *blocked_rules,
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
-                # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
-                *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
-                ({"ip_is_private": True, "outbound": "direct"} if allow_lan
-                 else {"ip_is_private": True, "action": "reject"}),
-                *app_rules,
-                *domain_routes,
-                {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
-                {"rule_set": RULE_SETS, "outbound": "direct"},
-                {"network": "udp", "port": 443, "action": "reject"},
-                ({"network": "udp", "action": "reject"} if policy.get("strict_udp", False)
-                 else {"network": "udp", "outbound": "direct"}),
+                *([
+                    {"network": "udp", "action": "reject"},
+                    *domain_routes,
+                    {"ip_cidr": FAKEIP_RANGES, "outbound": "tor"},
+                    {"ip_is_private": True, "action": "reject"},
+                ] if private else [
+                    # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
+                    *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
+                    ({"ip_is_private": True, "outbound": "direct"} if allow_lan
+                     else {"ip_is_private": True, "action": "reject"}),
+                    *app_rules,
+                    *domain_routes,
+                    {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
+                    {"rule_set": RULE_SETS, "outbound": "direct"},
+                    {"network": "udp", "port": 443, "action": "reject"},
+                    ({"network": "udp", "action": "reject"} if policy.get("strict_udp", False)
+                     else {"network": "udp", "outbound": "direct"}),
+                ]),
             ],
             "final": "tor",
             "auto_detect_interface": True,
@@ -174,7 +196,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
 
 
 def bridge_plan(custom, bundled, options, history_path):
-    obfuscated = options.get("obfuscated_only", False) or options.get("whitelist", False)
+    obfuscated = any(options.get(key, False) for key in ("obfuscated_only", "whitelist", "strict_privacy"))
     own = bridge_lines(custom, obfuscated)
     known = set(own)
     fallback = [] if options.get("custom_only", False) else [
@@ -248,6 +270,11 @@ def check_build():
                 )), encoding="utf-8")
                 subprocess.run([project / "native/build/linux/sing-box", "check", "-c", config], check=True)
         resource_path = project / "build/debian-assets"
+        config.write_text(json.dumps(sing_box_config(
+            999, work, work, resource_path, policy={"strict_privacy": True},
+            transport_proxy=(12335, "test", "test"), vless=[sample], vless_feed=work / "vless-feed.json",
+        )), encoding="utf-8")
+        subprocess.run([project / "native/build/linux/sing-box", "check", "-c", config], check=True)
         tor_path = project / "build/debian-tor"
         torrc = work / "torrc"
         bundled = (resource_path / "bridges.txt").read_text(encoding="utf-8")
@@ -327,7 +354,26 @@ def check_bridge_progress(control, batches, index, previous, since, unhealthy=Fa
     return index, progress, since
 
 
-def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False):
+def promote_bridge(control, batches, index, candidate):
+    """Apply a measured bridge and keep the prior set next in the fallback order."""
+    chosen = [candidate]
+    if index < 0 or batches[index] == chosen:
+        return None
+    before = [batch for batch in batches[:index] if batch != chosen]
+    after = [batch for batch in batches[index:] if batch != chosen]
+    with control() as command:
+        command("SETCONF Bridge=" + json.dumps(candidate))
+        # Configuration is already committed by Tor, even if it declines NEWNYM.
+        batches[:] = [*before, chosen, *after]
+        try:
+            command("SIGNAL NEWNYM")
+        except OSError:
+            print("Tor accepted the bridge but could not immediately request fresh circuits", flush=True)
+    print("Tor accepted a candidate bridge; checking the live route", flush=True)
+    return len(before)
+
+
+def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False, main_socks=None):
     """Run only the candidate in a separate Tor instance, without touching sing-box."""
     with tempfile.TemporaryDirectory(prefix="b-", dir=runtime) as temporary:
         work = Path(temporary)
@@ -366,7 +412,7 @@ def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False):
                 cancel.wait(0.5)
             else:
                 return None
-            return measure(socks, BRIDGE_CHECKS["download_url"], BRIDGE_CHECKS["download_bytes"], cancel)
+            return measure_candidate(socks, main_socks, cancel)
 
 
 def check_proxy_port():
@@ -447,18 +493,11 @@ def run():
     vless = []
     if policy.get("whitelist", False):
         subscription = cache_file(updated, "whitelist-vless.txt")
-        if subscription.is_file():
-            links = dict.fromkeys(subscription.read_text(encoding="utf-8").splitlines())
-            for link in links:
-                item = outbound(link, f"bridge-vless-{len(vless)}")
-                if item:
-                    vless.append(item)
-                if len(vless) == 20:
-                    break
+        vless = vless_candidates(subscription, private=policy["strict_privacy"])
         if not vless:
             raise RuntimeError("No supported VLESS servers; download resources before connecting")
     transport_proxy = None
-    if vless or policy.get("anti_dpi", False):
+    if vless or policy["anti_dpi"] or policy["strict_privacy"]:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             transport_proxy = (listener.getsockname()[1], secrets.token_hex(16), secrets.token_hex(16))
@@ -475,7 +514,9 @@ def run():
     config = runtime / "sing-box.json"
     ipv6 = has_ipv6()
     print(f"IPv6 default route: {'yes' if ipv6 else 'no'}", flush=True)
-    config.write_text(json.dumps(sing_box_config(os.getuid(), runtime, state, RESOURCES, proxy=proxy, updated=updated, policy=policy, transport_proxy=transport_proxy, vless=vless, ipv6=ipv6)), encoding="utf-8")
+    vless_feed = (publish_vless_feed(updated, private=policy["strict_privacy"])
+                  if vless and not policy["custom_only"] else None)
+    config.write_text(json.dumps(sing_box_config(os.getuid(), runtime, state, RESOURCES, proxy=proxy, updated=updated, policy=policy, transport_proxy=transport_proxy, vless=vless, ipv6=ipv6, vless_feed=vless_feed)), encoding="utf-8")
 
     # Tor and its pluggable transport do not need the tunnel's network capability.
     tor_command = [str(LIB / "tor"), "--defaults-torrc", "/dev/null", "-f"]
@@ -497,10 +538,15 @@ def run():
         return tor_config(work, work, [bridge], LIB / "lyrebird", RESOURCES / "tor",
                           updated, transport_proxy, listeners, exit_country=policy["exit_country"])
 
-    def probe(candidate, cancel):
-        return probe_bridge(candidate, cancel, runtime, start_probe, render_probe)
+    def probe(candidate, cancel, main_socks):
+        return probe_bridge(candidate, cancel, runtime, start_probe, render_probe, main_socks=main_socks)
 
-    checks = BridgeChecks(history_path, policy, candidates, f"socks5h://localhost{runtime / 'tor.sock'}", probe)
+    own = set(bridge_lines(custom))
+    refresh = downloaded_bridge_reader(updated, own, policy)
+    checks = BridgeChecks(history_path, policy, candidates, f"socks5h://localhost{runtime / 'tor.sock'}", probe,
+                          custom=own, refresh=refresh,
+                          reject_transport=(lambda: reject_vless_trial(vless_feed)) if vless_feed else None)
+    recovery_updater = None
     try:
         if stopping:
             return
@@ -557,12 +603,32 @@ def run():
 
         while not stopping and all(child.poll() is None for child in children):
             now = time.monotonic()
-            unhealthy = checks.tick(progress >= 100, generation)
+            unhealthy = checks.tick(progress >= 100, generation, batches[index])
+            if unhealthy and (recovery_updater is None or recovery_updater.poll() is not None):
+                try:
+                    recovery_updater = subprocess.Popen(
+                        [sys.executable, str(LIB / "resources.py"), "proxy" if proxy else "vpn", "recover"],
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    print(f"Failed to start resource recovery: {error}", flush=True)
+            if checks.confirmed:
+                print("The new Tor route passed verification", flush=True)
+            if checks.promotion is not None:
+                try:
+                    promoted = promote_bridge(control, batches, index, checks.promotion)
+                    if promoted is not None:
+                        index = promoted
+                        checks.promoted()
+                        generation += 1
+                except OSError as error:
+                    print(f"Tor could not activate the faster bridge: {error}", flush=True)
             if unhealthy or progress < 100 and now >= next_sample:
                 try:
+                    checks.refresh_fallback(batches)
                     next_index, progress, since = check_bridge_progress(
                         control, batches, index, progress, since, unhealthy,
-                        online=bool(checks.profile if policy["adaptive_bridges"] else network_profile(policy)))
+                        online=bool(checks.profile))
                     if index != next_index:
                         generation += 1
                         index = next_index
@@ -580,6 +646,8 @@ def run():
     finally:
         checks.close()
         stop_children([verifier] if verifier is not None else children)
+        if recovery_updater is not None:
+            stop_children([recovery_updater])
 
 
 if __name__ == "__main__":

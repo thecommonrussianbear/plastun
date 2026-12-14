@@ -25,6 +25,26 @@ class SingBoxConfigTest {
     private val config = JSONObject(json)
 
     @Test
+    fun `strict routing uses Tor DNS and blocks UDP before explicit direct domains`() {
+        val strict = JSONObject(SingBoxConfig.build(
+            params.copy(strictPrivacy = true, directDomains = listOf("direct.example")),
+        ))
+        val dns = strict.getJSONObject("dns")
+        val servers = dns.getJSONArray("servers")
+        assertEquals("tor", servers.getJSONObject(1).getString("detour"))
+        val dnsRules = dns.getJSONArray("rules")
+        assertEquals("dns-tor", dnsRules.getJSONObject(dnsRules.length() - 1).getString("server"))
+        val rules = strict.getJSONObject("route").getJSONArray("rules")
+        val routeRules = (0 until rules.length()).map(rules::getJSONObject)
+        val udp = routeRules.indexOfFirst { it.optString("network") == "udp" && it.optString("action") == "reject" }
+        val direct = routeRules.indexOfFirst { it.optString("outbound") == "direct" }
+        assertTrue(udp >= 0 && direct > udp)
+        assertEquals("direct.example", routeRules[direct].getJSONArray("domain_suffix").getString(0))
+        File("build/test-config").mkdirs()
+        File("build/test-config/sing-box-strict.json").writeText(strict.toString(2))
+    }
+
+    @Test
     fun `writes configs for external validation`() {
         // Checked with the real sing-box binary: sing-box check -c <file>
         val dir = File("build/test-config")

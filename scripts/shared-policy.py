@@ -12,7 +12,7 @@ POLICY = json.loads((ROOT / "shared/policy.json").read_text(encoding="utf-8"))
 
 def groups(resource):
     return tuple(
-        tuple(base + part["path"] for base in POLICY["mirrors"][resource["mirror_group"]])
+        tuple(base + part["path"] for base in POLICY["mirrors"][part.get("mirror_group", resource["mirror_group"])])
         for part in resource["parts"]
     )
 
@@ -48,13 +48,11 @@ def kotlin():
     for entry in POLICY["resources"]:
         if not entry["android"]:
             continue
-        # Android keeps its existing mirror-first ordering for merged lists.
-        urls = [url for mirror in zip(*groups(entry), strict=True) for url in mirror]
         lines.extend((
             f'        ResourceUpdater.Resource({entry["id"]}, ResourceUpdater.Kind.{entry["kind"]},',
             f'            {entry["hours"] * 3600000}L,',
             "            listOf(",
-            *(f"                {quote(url)}," for url in urls),
+            *(f"                {strings(mirrors)}," for mirrors in groups(entry)),
             "            ),",
             f'            {entry["min_bytes"]}, {entry["android_timeout_seconds"]}),',
         ))
@@ -93,7 +91,8 @@ def starter_sources(platform):
         if not name:
             continue
         for index, (part, mirrors) in enumerate(zip(entry["parts"], groups(entry), strict=True)):
-            required = "optional" if platform == "desktop" and entry.get("desktop_optional", False) else "required"
+            optional = part.get("bootstrap_optional") or platform == "desktop" and entry.get("desktop_optional")
+            required = "optional" if optional else "required"
             print(name, f"{index:04d}", part["bootstrap_min_bytes"], required, *mirrors, sep="\t")
 
 

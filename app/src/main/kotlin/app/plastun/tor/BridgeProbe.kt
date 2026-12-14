@@ -25,11 +25,14 @@ internal class BridgeProbe(
     private val geoip: File,
     private val exitCountry: String,
 ) {
+    data class Sample(val elapsedMs: Long, val faster: Boolean)
+
     suspend fun measure(
         candidate: Bridge,
         transports: Map<String, String>,
+        mainSocks: File?,
         stillCurrent: () -> Boolean,
-    ): Long? = withContext(Dispatchers.IO) {
+    ): Sample? = withContext(Dispatchers.IO) {
         val root = context.getDir(BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
         val socks = File(root, Paths.TOR_SOCKS_NAME)
         val control = root.resolve("data/ControlSocket")
@@ -66,13 +69,37 @@ internal class BridgeProbe(
                 false
             }
             if (bootstrapped != true || !stillCurrent()) return@withContext null
-            val start = SystemClock.elapsedRealtime()
-            val count = fetch(SharedPolicy.BRIDGE_DOWNLOAD_URL, socks, SharedPolicy.BRIDGE_DOWNLOAD_BYTES.toLong())
-            (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
-                .takeIf { count == SharedPolicy.BRIDGE_DOWNLOAD_BYTES && stillCurrent() }
+            compare(socks, mainSocks, stillCurrent)
         } finally {
             context.unbindService(conn)
         }
+    }
+
+    private fun compare(socks: File, mainSocks: File?, stillCurrent: () -> Boolean): Sample? {
+        if (mainSocks == null) return downloadTime(socks, stillCurrent)?.let { Sample(it, false) }
+        val samples = ArrayList<Long>(3)
+        val ratios = ArrayList<Double>(3)
+        repeat(3) { index ->
+            val (candidate, current) = if (index % 2 == 0) {
+                downloadTime(socks, stillCurrent) to downloadTime(mainSocks, stillCurrent)
+            } else {
+                val active = downloadTime(mainSocks, stillCurrent)
+                downloadTime(socks, stillCurrent) to active
+            }
+            if (candidate == null) return null
+            samples += candidate
+            if (current == null) return Sample(samples.sorted()[samples.size / 2], false)
+            ratios += candidate.toDouble() / current
+        }
+        return Sample(samples.sorted()[1], wins(ratios.sorted()[1]))
+    }
+
+    private fun downloadTime(socks: File, stillCurrent: () -> Boolean): Long? {
+        if (!stillCurrent()) return null
+        val start = SystemClock.elapsedRealtime()
+        val count = fetch(SharedPolicy.BRIDGE_DOWNLOAD_URL, socks, SharedPolicy.BRIDGE_DOWNLOAD_BYTES.toLong())
+        return (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
+            .takeIf { count == SharedPolicy.BRIDGE_DOWNLOAD_BYTES && stillCurrent() }
     }
 
     private fun isBootstrapped(control: File): Boolean {
@@ -92,12 +119,20 @@ internal class BridgeProbe(
     }
 
     companion object {
-        internal suspend fun healthy(socks: File, stillCurrent: () -> Boolean): Boolean =
+        internal fun wins(medianRatio: Double): Boolean =
+            medianRatio <= (100 - SharedPolicy.BRIDGE_PROMOTION_GAIN_PERCENT) / 100.0
+
+        internal suspend fun healthy(socks: File, fresh: Boolean = false, stillCurrent: () -> Boolean): Boolean =
             withContext(Dispatchers.IO) {
-                SharedPolicy.BRIDGE_HEALTH_URLS.any { stillCurrent() && fetch(it, socks, 16_384) != null }
+                val identity = if (fresh) java.util.UUID.randomUUID().toString() else "plastun-check"
+                SharedPolicy.BRIDGE_HEALTH_URLS.any { url ->
+                    stillCurrent() && runCatching {
+                        Libbox.plastunFetchWithIdentity(url, socks.absolutePath, 10, 16_384, identity)
+                    }.isSuccess
+                }
             }
 
         private fun fetch(url: String, socks: File, limit: Long): Int? =
-            runCatching { Libbox.plastunFetch(url, socks.absolutePath, 10, limit).size }.getOrNull()
+            runCatching { Libbox.plastunFetchWithIdentity(url, socks.absolutePath, 10, limit, "plastun-check").size }.getOrNull()
     }
 }

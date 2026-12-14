@@ -17,10 +17,9 @@ import subprocess
 import sys
 import time
 
-from bridge_health import BridgeChecks, network_profile
+from bridge_health import BridgeChecks, downloaded_bridge_reader
 import core
 import resources
-from vless import outbound
 if os.name == "nt":
     import msvcrt
     from platform_win import Job, Proxy, ascii_alias
@@ -113,13 +112,7 @@ def prepare(mode, config):
     servers = []
     if policy["whitelist"]:
         source = resources.cache_file(updated, "whitelist-vless.txt")
-        if source.is_file():
-            for link in dict.fromkeys(source.read_text(encoding="utf-8").splitlines()):
-                server = outbound(link, f"vless-{len(servers)}")
-                if server:
-                    servers.append(server)
-                if len(servers) == 20:
-                    break
+        servers = resources.vless_candidates(source, private=policy["strict_privacy"])
         if not servers:
             raise ValueError("Нет VLESS-серверов. Сначала скачайте ресурсы клавишей U.")
     custom_file = DATA / "bridges.txt"
@@ -127,8 +120,10 @@ def prepare(mode, config):
     bundled = "" if policy.get("custom_only") else resources.cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
     history = DATA / f"bridge-history-{mode}.json"
     batches, candidates = core.bridge_plan(custom, bundled, policy, history)
+    vless_feed = (resources.publish_vless_feed(updated, private=policy["strict_privacy"])
+                  if servers and not policy["custom_only"] else None)
     sb = core.sing_box_config(0, runtime, state, PACKAGED, proxy=mode == "proxy",
-                              updated=updated, policy=policy, transport_proxy=transport, vless=servers)
+                              updated=updated, policy=policy, transport_proxy=transport, vless=servers, vless_feed=vless_feed)
     for inbound in sb["inbounds"]:
         inbound.pop("exclude_uid", None)
     for entry in sb["outbounds"]:
@@ -137,7 +132,7 @@ def prepare(mode, config):
             entry.update(type="socks", tag="tor", server="127.0.0.1", server_port=tor_port, version="5")
     for rule in sb["route"]["rules"]:
         if "tls_fragment" in rule:
-            rule["tls_fragment"] = policy["anti_dpi"]
+            rule["tls_fragment"] = policy["anti_dpi"] or policy["strict_privacy"]
     config_file = runtime / "sing-box.json"
     config_file.write_text(json.dumps(sb), encoding="utf-8")
     tor_runtime, tor_state, lyrebird, geoip, tor_updated, cookie = tor_layout(runtime, state, updated)
@@ -159,10 +154,15 @@ def prepare(mode, config):
             config = config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
         return config
 
-    def probe(candidate, cancel):
-        return core.probe_bridge(candidate, cancel, tor_runtime, start_probe, render_probe, tcp_loopback=True)
+    def probe(candidate, cancel, main_socks):
+        return core.probe_bridge(candidate, cancel, tor_runtime, start_probe, render_probe,
+                                 tcp_loopback=True, main_socks=main_socks)
 
-    checks = BridgeChecks(history, policy, candidates, f"socks5h://127.0.0.1:{tor_port}", probe)
+    own = set(resources.bridge_lines(custom))
+    refresh = downloaded_bridge_reader(updated, own, policy)
+    checks = BridgeChecks(history, policy, candidates, f"socks5h://127.0.0.1:{tor_port}", probe,
+                          custom=own, refresh=refresh,
+                          reject_transport=(lambda: resources.reject_vless_trial(vless_feed)) if vless_feed else None)
     return config_file, tor_file, tor_port, control_port, batches, transport, checks
 
 
@@ -281,7 +281,7 @@ class Application:
             self.progress = 0
             self.control_port = None
 
-    def update(self, scheduled=False):
+    def update(self, scheduled=False, recovery=False):
         if self.updater and self.updater.poll() is None:
             self.message = "Ресурсы уже скачиваются"
             return
@@ -289,7 +289,8 @@ class Application:
         socks = f"socks5h://localhost:{self.tor_port}" if self.children else ""
         self.update_job = Job()
         try:
-            self.updater = subprocess.Popen([*args, "--scheduled" if scheduled else "--update", socks], **PROCESS_OPTIONS)
+            action = "--recover-resources" if recovery else "--scheduled" if scheduled else "--update"
+            self.updater = subprocess.Popen([*args, action, socks], **PROCESS_OPTIONS)
             self.update_job.add(self.updater)
         except Exception:
             self.update_job.close()
@@ -318,7 +319,7 @@ class Application:
 
     def tick(self):
         if self.updater and self.updater.poll() is not None:
-            self.message = "Ресурсы обновлены. Переподключитесь." if self.updater.returncode == 0 else "Часть ресурсов не обновилась"
+            self.message = "Проверка обновлений завершена" if self.updater.returncode == 0 else "Часть ресурсов не обновилась"
             self.updater = None
             self.update_job.close()
             self.update_job = None
@@ -339,16 +340,31 @@ class Application:
         if now >= self.next_update:
             self.update(scheduled=True)
             self.next_update = now + 15 * 60
-        unhealthy = self.checks.tick(self.progress >= 100, self.generation)
+        unhealthy = self.checks.tick(self.progress >= 100, self.generation, self.batches[self.index])
+        if unhealthy and self.updater is None:
+            self.update(recovery=True)
+        if self.checks.confirmed:
+            self.message = "Новый маршрут Tor проверен"
+        if self.checks.promotion is not None:
+            try:
+                promoted = core.promote_bridge(self.tor_control, self.batches, self.index, self.checks.promotion)
+                if promoted is not None:
+                    self.index = promoted
+                    self.checks.promoted()
+                    self.generation += 1
+                    self.message = "Проверяем новый маршрут Tor…"
+            except OSError as error:
+                self.message = f"Не удалось применить более быстрый мост: {error}"
         if not unhealthy and now - self.last_sample < 3:
             return
         self.last_sample = now
 
         try:
+            if unhealthy or self.progress < 100:
+                self.checks.refresh_fallback(self.batches)
             index, self.progress, self.since = core.check_bridge_progress(
                 self.tor_control, self.batches, self.index, self.progress, self.since, unhealthy,
-                online=bool(self.checks.profile if self.checks.policy["adaptive_bridges"]
-                            else network_profile(self.checks.policy)))
+                online=bool(self.checks.profile))
             if index != self.index:
                 self.generation += 1
                 self.index = index
@@ -522,20 +538,23 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--scheduled", nargs="?", const="", default=None, metavar="SOCKS")
+    parser.add_argument("--recover-resources", nargs="?", const="", default=None, metavar="SOCKS")
     args = parser.parse_args()
     config = configure()
-    if args.update is not None or args.scheduled is not None:
+    recovery = args.recover_resources is not None
+    if args.update is not None or args.scheduled is not None or recovery:
         force = args.update is not None
-        socks = args.update if force else args.scheduled
-        raise SystemExit(resources.update(DATA / "resources", config, socks, force))
+        socks = args.recover_resources if recovery else args.update if force else args.scheduled
+        raise SystemExit(resources.update(DATA / "resources", config, socks, force, recovery=recovery))
     if args.check:
-        for mode in ("proxy", "vpn"):
+        modes = ("vpn",) if resources.settings(config)["strict_privacy"] else ("proxy", "vpn")
+        for mode in modes:
             cfg, torrc, *_ = prepare(mode, config)
             command, cwd = sing_box_command(cfg, "check")
             subprocess.run(command, cwd=cwd, check=True)
             command, cwd = tor_command(torrc)
             subprocess.run([*command, "--verify-config"], cwd=cwd, check=True)
-        print("Конфигурации System Proxy и TUN проверены")
+        print("Конфигурации проверены: " + ", ".join(modes))
         return
     if args.smoke:
         if not WINDOWS:

@@ -10,7 +10,9 @@ internal object SharedPolicy {
     const val BRIDGE_DOWNLOAD_BYTES = 57609
     const val BRIDGE_HEALTH_INTERVAL = 60
     const val BRIDGE_PROFILE_TIMEOUT = 604800
-    const val BRIDGE_PROBE_INTERVAL = 600
+    const val BRIDGE_PROBE_INTERVAL = 300
+    const val BRIDGE_PROMOTION_GAIN_PERCENT = 25
+    const val BRIDGE_PROMOTION_COOLDOWN = 900
     const val BRIDGE_FAILURE_THRESHOLD = 3
     val EXIT_COUNTRY_CODES = listOf(
         "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw", "ax",
@@ -37,6 +39,8 @@ internal object SharedPolicy {
     const val ANTI_DPI = true
     const val WHITELIST = false
     const val STRICT_UDP = false
+    const val STRICT_PRIVACY = false
+    const val ALLOW_DIRECT_RESOURCE_BOOTSTRAP = false
     const val ALLOW_LAN = true
     const val CAPTIVE_PORTAL = true
     const val ADAPTIVE_BRIDGES = true
@@ -49,66 +53,43 @@ internal object SharedPolicy {
 
     fun resources() = listOf(
         ResourceUpdater.Resource(BRIDGES, ResourceUpdater.Kind.BRIDGES,
-            21600000L,
+            7200000L,
             listOf(
-                "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
-                "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
-                "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
-                "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
-                "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
-                "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
-                "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
-                "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
-                "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
-                "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
-                "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
-                "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
-                "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt",
-                "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt",
-                "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt",
+                listOf("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt", "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt"),
+                listOf("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt", "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/TOR-BRIDGES/TOR_BRIDGES_WEBTUNNEL.txt"),
+                listOf("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://raw.githack.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt", "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt"),
             ),
             200, 60),
         ResourceUpdater.Resource(WHITELIST_VLESS, ResourceUpdater.Kind.VLESS,
-            21600000L,
+            7200000L,
             listOf(
-                "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
-                "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-                "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt",
-                "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-                "https://raw.githack.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
-                "https://raw.githack.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-                "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/WHITE-CIDR-RU-checked.txt",
-                "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-                "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/WHITE-CIDR-RU-checked.txt",
-                "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+                listOf("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt", "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt", "https://raw.githack.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt", "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/WHITE-CIDR-RU-checked.txt", "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/WHITE-CIDR-RU-checked.txt", "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/WHITE-CIDR-RU-checked.txt", "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/WHITE-CIDR-RU-checked.txt", "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/WHITE-CIDR-RU-checked.txt"),
+                listOf("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://raw.githack.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://gitea.com/igareck/vpn-configs-for-russia/raw/branch/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt", "https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/Vless-Reality-White-Lists-Rus-Mobile.txt"),
+                listOf("https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt", "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless_universal.txt", "https://raw.githack.com/zieng2/wl/main/vless_universal.txt"),
             ),
             200, 60),
         ResourceUpdater.Resource(GEOIP_RU, ResourceUpdater.Kind.RULE_SET,
             86400000L,
             listOf(
-                "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geoip/geoip-ru.srs",
-                "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geoip/geoip-ru.srs",
+                listOf("https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geoip/geoip-ru.srs", "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geoip/geoip-ru.srs", "https://raw.githubusercontent.com/JaJaBiX/russia-v2ray-rules-srs/release/sing-box/rule-set-geoip/geoip-ru.srs", "https://jajabix.github.io/russia-v2ray-rules-srs/sing-box/rule-set-geoip/geoip-ru.srs"),
             ),
             20000, 60),
         ResourceUpdater.Resource(GEOSITE_RU, ResourceUpdater.Kind.RULE_SET,
             86400000L,
             listOf(
-                "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-ru.srs",
-                "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-ru.srs",
+                listOf("https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-ru.srs", "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-ru.srs", "https://raw.githubusercontent.com/JaJaBiX/russia-v2ray-rules-srs/release/sing-box/rule-set-geosite/geosite-category-ru.srs", "https://jajabix.github.io/russia-v2ray-rules-srs/sing-box/rule-set-geosite/geosite-category-ru.srs"),
             ),
             2000, 60),
         ResourceUpdater.Resource(GEOSITE_RU_INSIDE, ResourceUpdater.Kind.RULE_SET,
             86400000L,
             listOf(
-                "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs",
-                "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs",
+                listOf("https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs", "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs", "https://raw.githubusercontent.com/JaJaBiX/russia-v2ray-rules-srs/release/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs", "https://jajabix.github.io/russia-v2ray-rules-srs/sing-box/rule-set-geosite/geosite-ru-available-only-inside.srs"),
             ),
             200, 60),
         ResourceUpdater.Resource(TOR_GEOIP, ResourceUpdater.Kind.TOR_GEOIP,
             604800000L,
             listOf(
-                "https://tpo.pages.torproject.net/network-health/metrics/geoip-data/geoip",
-                "https://gitlab.torproject.org/tpo/core/tor/-/raw/main/src/config/geoip",
+                listOf("https://tpo.pages.torproject.net/network-health/metrics/geoip-data/geoip", "https://gitlab.torproject.org/tpo/core/tor/-/raw/main/src/config/geoip"),
             ),
             1000000, 300),
     )

@@ -1,7 +1,10 @@
 """Measure a bridge in its own Tor process and rank future connections."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
+from statistics import median
+import uuid
 import ipaddress
 import json
 import os
@@ -87,6 +90,8 @@ def network_profile(policy):
     if not addresses:
         return None
     profile = f"{sorted(addresses)}|{int(policy['whitelist'])}|{int(policy['anti_dpi'])}"
+    if policy.get("strict_privacy"):
+        profile += "|private"
     country = policy.get("exit_country")
     return digest(f"{profile}|{country}" if country else profile)
 
@@ -151,12 +156,12 @@ class BridgeHistory:
         return min(bridges, key=lambda bridge: entries.get(digest(bridge), (0,))[0], default=None)
 
 
-def measure(socks, url, size, cancel):
+def measure(socks, url, size, cancel, *, identity="plastun-check"):
     if cancel.is_set():
         return None
     try:
         args = [resources.CURL, "--disable", "--silent", "--fail", "--proto", "=https",
-                "--noproxy", "", "--proxy", socks, "--proxy-user", "plastun-check:check",
+                "--noproxy", "", "--proxy", socks, "--proxy-user", f"{identity}:check",
                 "--max-time", str(REQUEST_TIMEOUT), "--max-filesize", str(size or 16384),
                 "--output", os.devnull, "--write-out", "%{http_code} %{size_download} %{time_total}", "--url", url]
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
@@ -181,23 +186,87 @@ def measure(socks, url, size, cancel):
     return None
 
 
-def healthy(socks, cancel):
-    return any(measure(socks, url, 0, cancel) is not None for url in BRIDGE_CHECKS["health_urls"])
+def healthy(socks, cancel, *, fresh=False):
+    identity = uuid.uuid4().hex if fresh else "plastun-check"
+    return any(measure(socks, url, 0, cancel, identity=identity) is not None
+               for url in BRIDGE_CHECKS["health_urls"])
+
+
+@dataclass(frozen=True)
+class ProbeSample:
+    elapsed: float
+    faster: bool
+
+
+def measure_candidate(socks, main_socks, cancel):
+    url = BRIDGE_CHECKS["download_url"]
+    size = BRIDGE_CHECKS["download_bytes"]
+    if main_socks is None:
+        elapsed = measure(socks, url, size, cancel)
+        return None if elapsed is None else ProbeSample(elapsed, False)
+    samples, ratios = [], []
+    for attempt in range(3):
+        routes = (socks, main_socks) if attempt % 2 == 0 else (main_socks, socks)
+        times = {route: measure(route, url, size, cancel) for route in routes}
+        candidate, current = times[socks], times[main_socks]
+        if candidate is None or candidate <= 0:
+            return None
+        samples.append(candidate)
+        if current is None or current <= 0:
+            return ProbeSample(median(samples), False)
+        ratios.append(candidate / current)
+    factor = (100 - BRIDGE_CHECKS["promotion_gain_percent"]) / 100
+    return ProbeSample(median(samples), median(ratios) <= factor)
+
+
+def downloaded_bridge_reader(directory, own, policy):
+    """Re-read validated downloaded bridges for the next background probe."""
+    obfuscated = any(policy.get(key, False) for key in ("obfuscated_only", "whitelist", "strict_privacy"))
+    previous = None
+    candidates = []
+
+    def load():
+        nonlocal previous, candidates
+        if policy.get("custom_only", False):
+            return []
+        path = resources.cache_file(directory, "bridges.txt")
+        try:
+            stat = path.stat()
+            revision = path, stat.st_mtime_ns, stat.st_size
+            if revision != previous:
+                lines = resources.bridge_lines(path.read_text(encoding="utf-8"), obfuscated)
+                candidates = [line for line in lines if line not in own]
+                previous = revision
+        except (OSError, UnicodeError):
+            pass
+        return candidates
+
+    return load
 
 
 class BridgeChecks:
-    """One worker. Its results are applied only to the network that started them."""
+    """Health and candidate checks run independently and carry their connection generation."""
 
-    def __init__(self, path, policy, candidates, main_socks, probe, clock=time.monotonic):
+    def __init__(self, path, policy, candidates, main_socks, probe, clock=time.monotonic, *,
+                 custom=(), refresh=None, reject_transport=None):
         self.history = BridgeHistory(path)
         self.policy = policy
         self.candidates = candidates if policy["adaptive_bridges"] else []
+        self.custom = set(custom)
+        self.refresh = refresh
+        self.reject_transport = reject_transport
+        self.promotion = None
+        self.promoted_at = float("-inf")
         self.main_socks = main_socks
         self.probe = probe
         self.clock = clock
         self.cancel = Event()
-        self.executor = ThreadPoolExecutor(max_workers=1) if policy["adaptive_bridges"] else None
+        self.executor = ThreadPoolExecutor(max_workers=2 if policy["adaptive_bridges"] else 1)
         self.pending = None
+        self.probing = None
+        self.probe_cancel = Event()
+        self.activating = False
+        self.confirmed = False
         self.profile = None
         self.next_health = 0
         self.next_probe = 0
@@ -206,9 +275,9 @@ class BridgeChecks:
         self.epoch = 0
         self.next_profile = 0
 
-    def tick(self, ready, generation):
-        if self.executor is None:
-            return False
+    def tick(self, ready, generation, active=()):
+        self.promotion = None
+        self.confirmed = False
         now = self.clock()
         profile = self.profile
         if now >= self.next_profile:
@@ -217,44 +286,94 @@ class BridgeChecks:
         if self.profile != profile or self.generation != generation:
             self.cancel.set()
             self.cancel = Event()
+            self.cancel_probe()
             self.epoch += 1
             self.profile = profile
             self.generation = generation
             self.failures = 0
             self.next_health = now
             self.next_probe = now + BRIDGE_CHECKS["health_interval"]
-        if self.pending is not None:
-            if not self.pending.done():
-                return False
-            try:
-                result = self.pending.result()
-            except (OSError, ValueError, subprocess.SubprocessError):
-                result = None
+        if self.pending is not None and self.pending.done():
+            result = self.result(self.pending)
             self.pending = None
-            if result is not None and ready and result[0:2] == (profile, self.epoch):
-                _, _, candidate, value = result
-                if candidate is None:
-                    self.failures = 0 if value else self.failures + 1
-                    if self.failures >= BRIDGE_CHECKS["failure_threshold"]:
-                        self.failures = 0
+            if result is not None and ready and result[:2] == (profile, self.epoch):
+                passed = result[2]
+                self.failures = 0 if passed else self.failures + 1
+                if not passed:
+                    if self.reject_transport is not None:
+                        self.reject_transport()
+                    self.cancel_probe()
+                    self.next_health = min(self.next_health, now + 10)
+                if self.activating or self.failures >= BRIDGE_CHECKS["failure_threshold"]:
+                    self.confirmed = self.activating and passed
+                    self.activating = False
+                    self.failures = 0
+                    if not passed:
                         return True
-                else:
-                    self.history.record(profile, candidate, value)
+        if self.probing is not None and self.probing.done():
+            result = self.result(self.probing)
+            self.probing = None
+            if result is not None and ready and result[:2] == (profile, self.epoch):
+                _, _, candidate, value = result
+                self.history.record(profile, candidate, value.elapsed if value else None)
+                if value and value.faster and self.failures == 0 and self.can_promote(now, active):
+                    if self.refresh is not None:
+                        self.candidates = self.refresh()
+                    if candidate in self.candidates:
+                        self.promotion = candidate
         if not ready or profile is None:
             return False
         epoch, cancel = self.epoch, self.cancel
-        if now >= self.next_health:
+        if self.pending is None and now >= self.next_health:
             self.next_health = now + BRIDGE_CHECKS["health_interval"]
+            fresh = self.activating
             self.pending = self.executor.submit(
-                lambda: (profile, epoch, None, healthy(self.main_socks, cancel)))
-        elif self.failures == 0 and self.candidates and now >= self.next_probe:
-            candidate = self.history.next_candidate(profile, self.candidates)
+                lambda: (profile, epoch, healthy(self.main_socks, cancel, fresh=True) if fresh
+                        else healthy(self.main_socks, cancel)))
+        elif (self.policy["adaptive_bridges"] and self.pending is None and self.probing is None
+              and not self.activating and self.failures == 0 and now >= self.next_probe):
             self.next_probe = now + BRIDGE_CHECKS["probe_interval"]
-            self.pending = self.executor.submit(
-                lambda: (profile, epoch, candidate, self.probe(candidate, cancel)))
+            if self.refresh is not None:
+                self.candidates = self.refresh()
+            active_bridge = active[0] if len(active) == 1 else None
+            candidates = [bridge for bridge in self.candidates if bridge != active_bridge]
+            candidate = self.history.next_candidate(profile, candidates)
+            if candidate is not None:
+                main_socks = self.main_socks if self.can_promote(now, active) else None
+                probe_cancel = self.probe_cancel
+                def sample():
+                    value = self.probe(candidate, probe_cancel, main_socks)
+                    return None if probe_cancel.is_set() else (profile, epoch, candidate, value)
+                self.probing = self.executor.submit(sample)
         return False
+
+    def cancel_probe(self):
+        self.probe_cancel.set()
+        self.probe_cancel = Event()
+
+    @staticmethod
+    def result(future):
+        try:
+            return future.result()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def refresh_fallback(self, batches):
+        if self.refresh is None:
+            return
+        known = {bridge for batch in batches for bridge in batch}
+        added = [bridge for bridge in self.refresh() if bridge not in known]
+        batches.extend(added[index:index + 12] for index in range(0, len(added), 12))
+
+    def can_promote(self, now, active):
+        return (bool(active) and not self.activating and not self.custom.intersection(active)
+                and now - self.promoted_at >= BRIDGE_CHECKS["promotion_cooldown"])
+
+    def promoted(self):
+        self.promoted_at = self.clock()
+        self.activating = True
 
     def close(self):
         self.cancel.set()
-        if self.executor is not None:
-            self.executor.shutdown(wait=True, cancel_futures=True)
+        self.cancel_probe()
+        self.executor.shutdown(wait=True, cancel_futures=True)

@@ -20,6 +20,21 @@ def route(dest, prefix, iface):
 
 
 class RunTests(unittest.TestCase):
+    def test_strict_dns_uses_tor_and_udp_is_rejected_before_direct_routes(self):
+        policy = {"strict_privacy": True, "direct_domains": ["direct.example"],
+                  "applications": {"/usr/bin/app": "direct"}}
+        config = run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), policy=policy)
+        self.assertEqual({"type": "https", "tag": "dns-tor", "server": "1.1.1.1", "detour": "tor"},
+                         config["dns"]["servers"][1])
+        self.assertEqual({"server": "dns-tor"}, config["dns"]["rules"][-1])
+        self.assertNotIn("dns-ru", [rule.get("server") for rule in config["dns"]["rules"]])
+        rules = config["route"]["rules"]
+        self.assertLess(rules.index({"network": "udp", "action": "reject"}),
+                        rules.index({"domain_suffix": ["direct.example"], "outbound": "direct"}))
+        self.assertFalse(any("process_path" in rule for rule in rules))
+        with self.assertRaises(ValueError):
+            run.sing_box_config(1000, Path("/r"), Path("/s"), Path("/res"), proxy=True, policy=policy)
+
     def table(self, text):
         temp = tempfile.NamedTemporaryFile("w", delete=False)
         temp.write(text)
@@ -55,6 +70,34 @@ class RunTests(unittest.TestCase):
         self.assertEqual(["GETINFO status/bootstrap-phase"], requests)
         run.request_newnym(tor_with_progress(100))
         self.assertEqual(["GETINFO status/bootstrap-phase", "SIGNAL NEWNYM"], requests[-2:])
+
+    def test_speed_switch_preserves_previous_bridge_set_for_recovery(self):
+        commands = []
+
+        @contextmanager
+        def control():
+            yield commands.append
+
+        faster = "192.0.2.2:443"
+        previous = ["192.0.2.1:443"]
+        other = ["192.0.2.3:443"]
+        batches = [[faster], previous, other]
+        index = run.promote_bridge(control, batches, 1, faster)
+        self.assertEqual(0, index)
+        self.assertEqual([[faster], previous, other], batches)
+        self.assertEqual(['SETCONF Bridge="192.0.2.2:443"', "SIGNAL NEWNYM"], commands)
+
+    def test_rejected_promotion_keeps_the_active_and_fallback_batches(self):
+        @contextmanager
+        def control():
+            def fail(_):
+                raise OSError("Tor rejected the bridge")
+            yield fail
+
+        batches = [["one"], ["two"]]
+        with self.assertRaises(OSError):
+            run.promote_bridge(control, batches, 0, "two")
+        self.assertEqual([["one"], ["two"]], batches)
 
     def test_ipv6_default_route(self):
         self.assertTrue(run.has_ipv6(self.table(route(ZERO, "00", "wlan0"))))

@@ -12,9 +12,12 @@ export CGO_ENABLED=0 GOOS=linux
 git clone --depth 1 --branch "$SING_BOX_VERSION" https://github.com/SagerNet/sing-box "$work/sing-box"
 patches="$root/patches/sing-box"
 install -D "$patches/protocol/torunix/outbound.go" "$work/sing-box/protocol/torunix/outbound.go"
+install -D "$patches/protocol/torunix/bridge_pool.go" "$work/sing-box/protocol/torunix/bridge_pool.go"
+install -D "$patches/protocol/torunix/bridge_pool_test.go" "$work/sing-box/protocol/torunix/bridge_pool_test.go"
 git -C "$work/sing-box" apply "$patches/registry.patch"
 (
   cd "$work/sing-box"
+  go test -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix
   go build -trimpath -buildvcs=false -tags "$SING_BOX_TAGS" \
     -ldflags "-checklinkname=0 -s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION#v}" \
     -o "$out/sing-box" ./cmd/sing-box

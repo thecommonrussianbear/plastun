@@ -4,6 +4,8 @@
   "anti_dpi": true,
   "whitelist": false,
   "strict_udp": false,
+  "strict_privacy": false,
+  "allow_direct_resource_bootstrap": false,
   "allow_lan": true,
   "captive_portal": true,
   "adaptive_bridges": true,

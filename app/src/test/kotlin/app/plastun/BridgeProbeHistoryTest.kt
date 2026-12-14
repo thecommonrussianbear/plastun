@@ -1,6 +1,7 @@
 package app.plastun
 
 import app.plastun.tor.Bridge
+import app.plastun.tor.BridgeProbe
 import app.plastun.tor.BridgeProbeHistory
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -13,6 +14,12 @@ class BridgeProbeHistoryTest {
 
     private val first = Bridge("vanilla", "192.0.2.1:443")
     private val second = Bridge("vanilla", "192.0.2.2:443")
+
+    @Test
+    fun `speed comparison needs at least a quarter less download time`() {
+        org.junit.Assert.assertTrue(BridgeProbe.wins(0.750))
+        org.junit.Assert.assertFalse(BridgeProbe.wins(0.751))
+    }
 
     @Test
     fun `repeated successful measurements outweigh a one off faster result`() {
