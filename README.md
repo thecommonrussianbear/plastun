@@ -120,7 +120,7 @@ Example desktop configuration:
 }
 ```
 
-List mirror URLs in order of preference or leave `mirrors` empty to use the built-in sources. An invalid download leaves the existing file in place. Active sing-box instances watch validated local routing files and read atomic replacements without a TUN restart. Bridge and VLESS updates can be used while connected. Desktop policy settings apply on reconnect. Android applies ordinary routing edits while connected and applies a change to the privacy profile on reconnect.
+Leave `mirrors` empty to use the built-in sources. For custom `bridges.txt` and `whitelist-vless.txt`, **every listed URL is contacted** and valid results are combined in order, with duplicate lines removed. This changes desktop behavior for lists previously treated as fallback mirrors. Remove any backup URL you do not want queried routinely. For binary files, the first valid mirror wins. An invalid download leaves the existing file in place. Active sing-box instances watch validated local routing files and read atomic replacements without a TUN restart. Bridge and VLESS updates can be used while connected. Desktop policy settings apply on reconnect. Android applies ordinary routing edits while connected and applies a change to the privacy profile on reconnect. Switching “Только свои” or editing bridges in that mode requests an Android VPN reconnect. Check the connection status if Android blocks the restart. Desktop strict and ordinary connections use separate VLESS candidate files.
 
 Existing settings and update history are read before writes and policy updates. A damaged file is left untouched. Generated Linux and Windows computer-sharing installers verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
 
@@ -129,7 +129,7 @@ Existing settings and update history are read before writes and policy updates. 
 - **Android 10+.** Enable **Settings → Защита и маршрутизация → Строгая приватность** and reconnect. Android must have **Always-on VPN** and **Block connections without VPN** enabled for Plastun. Captive-portal bypass, LAN sharing, and the per-app **DIRECT** exclusions are suspended in this profile.
 - **Debian, AppImage and Windows.** Set `"strict_privacy": true` and reconnect in **TUN** mode. System Proxy is refused in this profile. Desktop protection applies while the TUN engine is running. Blocking traffic after the desktop process exits or crashes requires a separate system firewall policy.
 - Captured traffic uses Tor by default. A and AAAA queries receive local FakeIP answers and their names are resolved when connections are opened through Tor. Other DNS query types use HTTPS through Tor. Captured non-DNS UDP and ordinary local-network access are blocked. The explicit `direct_domains` list remains a TCP exception and resolves through the direct resolver. Bootstrap infrastructure can also require direct DNS to reach the first transport.
-- Bridge selection excludes vanilla bridges in strict mode. Whitelist candidates in this profile must use TLS or REALITY. Android reports a transport startup failure instead of retrying lyrebird without the configured proxy. Resource updates use HTTPS through Tor. Enable **Прямая загрузка до запуска Tor**, or set `"allow_direct_resource_bootstrap": true`, to explicitly allow direct HTTPS downloads when the Tor SOCKS route is unavailable. With that option disabled, the starter or last validated resources remain available offline.
+- Bridge selection excludes vanilla bridges in strict mode. Whitelist candidates in this profile must use TLS or REALITY. Android reports a transport startup failure instead of retrying lyrebird without the configured proxy. Resource updates use HTTPS through Tor. Enable **Прямая загрузка до запуска Tor**, or set `"allow_direct_resource_bootstrap": true`, to explicitly allow direct HTTPS downloads when there is no configured Tor SOCKS endpoint. A timed-out download through an existing endpoint does not automatically trigger direct HTTPS in strict mode. With that option disabled, the starter or last validated resources remain available offline.
 
 The strict profile controls network routing. Bridge transports affect what the access network can see. Browser fingerprinting and application identity are controlled by the applications themselves.
 
@@ -154,13 +154,27 @@ Android, Debian, AppImage and Windows can test one downloaded bridge in an isola
 
 The default candidate interval is five minutes. A candidate is compared to the main route using three alternating pairs of downloads. The median ratio must show a gain of at least 25%. Speed-based attempts have a 15-minute cooldown. The new bridge is provisional until a health request using fresh SOCKS isolation passes through the main Tor instance. If that check fails, Plastun restores the previous bridge set. Changing bridges can affect existing circuits. User-entered bridges keep their priority and are excluded from speed probes.
 
-Bridge and VLESS feeds are normally due every two hours, routing sets every day, and Tor GeoIP every week. Recovery can bring forward bridge and VLESS downloads, with a 30-minute minimum interval since the previous check. Each list uses its first valid mirror. Current data is preserved on failed downloads; Android also decodes binary rule sets before replacing them.
+### Recovery after sleep or a stalled connection
+
+On Android, Debian, AppImage and Windows, a gap of more than 30 seconds in the monitoring loop triggers a new check when the loop runs again and Tor and the network are available. A network change also triggers a check. These checks and failure retries use fresh SOCKS isolation. The app does not wake a sleeping device. The probes test HTTPS through Tor SOCKS and cannot diagnose every application DNS or TUN failure.
+
+After three consecutive failures Plastun requests new Tor circuits even with one bridge set, rotates to another set if available, and requests a resource check. A successful health request clears the outage history. Switching bridge sets alone does not. If failures persist for at least three minutes and three rounds, the next failed round (including the third if already eligible) triggers stronger recovery.
+
+- Android requests a VPN service restart. Use Android VPN lockdown to prevent direct traffic during restarts.
+- Debian relies on systemd restart on failure. Windows and AppImage use the built-in reconnect scheduler. A restart may interrupt open connections and temporarily remove desktop routing.
+- In strict desktop mode Plastun first resets Tor networking through its control socket while keeping TUN up. A control failure can still cause a service restart. Strict mode does not authorize direct downloads when Tor stalls.
+
+### Resource updates
+
+While running, Plastun normally checks for due updates about every 15 minutes. Bridge and VLESS feeds are normally due every hour, routing sets every day, and Tor GeoIP every week. Recovery can bring forward bridge and VLESS downloads, with a 10-minute minimum interval since the previous check. Each built-in list uses its first valid mirror. Current data is preserved on failed downloads; Android also decodes binary rule sets before replacing them.
 
 ### VLESS whitelist transport
 
 When whitelist mode is enabled, the initial sing-box group starts with up to 20 candidates drawn from the configured subscriptions. When public WebTunnel targets are available and **only my bridges** is off, the live pool checks new VLESS candidates through the HTTPS origins of up to two public WebTunnel hosts. New streams can use a verified route without restarting TUN. Existing streams retain their prior transport. If a live Tor health check fails during the two-minute trial, the pool restores its previous route. This check measures HTTPS reachability to the WebTunnel host; a complete Tor bootstrap is measured separately by the bridge probe. The bootstrap group remains available if there is no qualified live route.
 
 The Tor checks run through Tor against the Tor Project and Example Domain. The speed sample is a fixed 57,609-byte file. These checks use their own test requests.
+
+See the [review and manual verification checklist](docs/AUDIT-RU.md) for remaining limitations.
 
 ## Architecture
 

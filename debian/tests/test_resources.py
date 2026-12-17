@@ -23,7 +23,9 @@ class ResourceTests(unittest.TestCase):
 
     def test_defaults_preserve_explicit_choices(self):
         generated = Path(__file__).resolve().parents[1] / "sources.json"
-        resources.settings(generated)
+        self.assertNotIn("captive_portal", resources.settings(generated))
+        self.config.write_text('{"captive_portal":false}')
+        self.assertFalse(resources.settings(self.config)["captive_portal"])
         self.assertTrue(resources.settings(self.config)["anti_dpi"])
         self.assertFalse(resources.settings(self.config)["whitelist"])
         self.config.write_text('{"anti_dpi":false,"whitelist":true}', encoding="utf-8")
@@ -92,6 +94,47 @@ class ResourceTests(unittest.TestCase):
             self.assertFalse(resources.update(self.directory, self.config, self.root / "sock", False))
             download.assert_not_called()
 
+    def test_recovery_respects_ten_minute_limit(self):
+        with patch.object(resources, "RESOURCES", (self.resource,)), patch.object(
+                resources, "download", return_value=(None, None)) as download, patch.object(
+                resources.time, "time", return_value=10000) as clock:
+            for elapsed, expected in ((0, 1), (599, 1), (600, 2)):
+                clock.return_value = 10000 + elapsed
+                resources.update(self.directory, self.config, "", False, recovery=True)
+                self.assertEqual(expected, download.call_count)
+
+    def test_bridge_endpoint_syntax(self):
+        for value in ("192.0.2.1:+443", "[192.0.2.1]:443", "2001:db8::1:80", "[::1]:65536"):
+            self.assertEqual([], resources.bridge_lines("obfs4 " + value))
+        self.assertEqual(["[::1]:443"], resources.bridge_lines("[::1]:443"))
+
+    def test_custom_lists_merge_in_user_order(self):
+        urls = ["https://a.example/list", "https://b.example/list"]
+        for resource in resources.RESOURCES:
+            if resource.name not in ("bridges.txt", "whitelist-vless.txt"):
+                continue
+            with patch.object(resources, "download", side_effect=[
+                (b"192.0.2.1:80\n192.0.2.2:80\n", "a.example"),
+                (b"192.0.2.3:80\n192.0.2.1:80\n", "b.example"),
+            ]) as download:
+                resources.refresh(resource, {resource.name: urls}, "", self.directory)
+                self.assertEqual([[url] for url in urls], [call.args[1] for call in download.call_args_list])
+                self.assertEqual(["192.0.2.1:80", "192.0.2.2:80", "192.0.2.3:80"],
+                                 (self.directory / resource.name).read_text().splitlines())
+
+    def test_revalidated_cache_becomes_active_after_package_upgrade(self):
+        cache = self.directory / self.resource.name
+        cache.write_bytes(b"192.0.2.1:80\n")
+        os.utime(cache, (1, 1))
+        (self.root / "fetched-at").write_text("2025-01-01T00:00:00Z")
+        bundled = self.root / self.resource.name
+        bundled.write_text("192.0.2.2:80")
+        with patch.object(resources, "PACKAGED", self.root), patch.object(
+                resources, "download", return_value=(cache.read_bytes(), "example.org")):
+            self.assertEqual(bundled, resources.cache_file(self.directory, cache.name))
+            resources.refresh(self.resource, {}, "", self.directory)
+            self.assertEqual(cache, resources.cache_file(self.directory, cache.name))
+
     def test_default_vless_subscriptions_share_the_candidate_list(self):
         subscription = next(r for r in resources.RESOURCES if r.name == "whitelist-vless.txt")
         first, second, third = subscription.mirrors
@@ -105,6 +148,18 @@ class ResourceTests(unittest.TestCase):
 
         self.assertEqual(["first.example", "second.example"], hosts)
         self.assertEqual(b"first\nsecond\nthird\nfourth\n", (self.directory / subscription.name).read_bytes())
+
+    def test_active_strict_feed_is_isolated_from_settings_edits(self):
+        link = "vless://00000000-0000-4000-8000-000000000001@example.org:443?security="
+        path = self.directory / "whitelist-vless.txt"
+        path.write_text(link + "tls")
+        strict = resources.publish_vless_feed(self.directory, private=True)
+        original = strict.read_bytes()
+        path.write_text(link + "none")
+        ordinary = resources.publish_vless_feed(self.directory, private=False)
+        self.assertNotEqual(strict, ordinary)
+        self.assertEqual(original, strict.read_bytes())
+        self.assertIsNone(resources.publish_vless_feed(self.directory, private=True))
 
     def test_private_resource_updates_do_not_fall_back_to_direct(self):
         with patch.object(resources.subprocess, "run", side_effect=OSError) as curl:

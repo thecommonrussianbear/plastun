@@ -36,6 +36,7 @@ class StageDesktopTests(unittest.TestCase):
 from pathlib import Path
 import runpy
 client = runpy.run_path('plastun.py')
+assert len(set(client['local_ports']())) == 3
 config = Path('runtime/sing-box.json')
 command, cwd = client['sing_box_command'](config)
 assert command[-1] == config and cwd == client['LIB']
@@ -77,6 +78,11 @@ app.children = []
 app.reconnect_at = 0
 app.tick()
 app.start.assert_called_once()
+app.update = Mock(side_effect=OSError("updater unavailable"))
+app.background_update()
+app.background_update(recovery=True)
+assert app.update.call_count == 2 and "updater unavailable" in app.message
+app.stop.assert_called_once()
 app.restart_count = 3
 app.schedule_restart()
 assert app.reconnect_at is None

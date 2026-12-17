@@ -21,7 +21,7 @@ package app.plastun.vpn
  * - STARTING: resources, sing-box and tor are being launched; no VPN yet.
  * - CONNECTING: the VPN is up, Russian sites work, foreign traffic waits for
  *   tor (kill-switch) while it bootstraps through the bridges.
- * - CONNECTED: tor has bootstrapped; everything works.
+ * - CONNECTED: Tor has bootstrapped. Separate HTTPS checks monitor the route.
  * - FAILED: start failed; the error stays on screen until the next connection.
  *
  * Any event not in the table is ignored (for example a late "VPN is up" from

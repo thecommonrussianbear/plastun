@@ -95,7 +95,8 @@ def settings(path):
     for key, default in DEFAULTS.items():
         if not isinstance(value.get(key, default), bool):
             raise ValueError(f"{key} должен быть true или false")
-        value.setdefault(key, default)
+        if key != "captive_portal":
+            value.setdefault(key, default)
     value.pop("lan_proxy", None)
     value["direct_domains"] = normalize_direct_domains(value.get("direct_domains", []))
     value["exit_country"] = normalize_exit_country(value.get("exit_country", ""))
@@ -141,8 +142,11 @@ def bridge_lines(text, obfuscated_only=False):
             continue
         host, sep, port = parts[0].rpartition(":")
         try:
-            ipaddress.ip_address(host.strip("[]"))
-            if not sep or not 1 <= int(port) <= 65535:
+            literal = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+            address = ipaddress.ip_address(literal)
+            if (address.version == 6) != (literal != host) or "%" in literal:
+                continue
+            if not sep or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
                 continue
         except ValueError:
             continue
@@ -202,7 +206,8 @@ def publish_vless_feed(directory, *, private=False):
         for line in bridge_lines(bridge_path.read_text(encoding="utf-8")):
             if line.startswith("webtunnel "):
                 targets.extend(word.removeprefix("url=") for word in line.split() if word.startswith("url=https://"))
-    path = directory / "vless-bridge-pool.json"
+    # Settings can be edited while the running TUN still uses its previous profile.
+    path = directory / ("vless-bridge-pool-strict.json" if private else "vless-bridge-pool.json")
     payload = json.dumps({"servers": servers, "targets": list(dict.fromkeys(targets))[:16]}).encode()
     if not path.is_file() or path.read_bytes() != payload:
         save(path, payload)
@@ -312,7 +317,10 @@ def download(resource, mirrors, socks, dest, *, private=False, allow_bootstrap=F
 
 
 def refresh(resource, sources, socks, directory, **download_policy):
-    groups = (sources[resource.name],) if resource.name in sources else resource.mirrors
+    groups = resource.mirrors
+    if resource.name in sources:
+        urls = sources[resource.name]
+        groups = [[url] for url in urls] if resource.name in ("bridges.txt", "whitelist-vless.txt") else [urls]
     payloads, hosts = [], []
     with tempfile.TemporaryDirectory(dir=directory) as temp:
         dest = Path(temp) / "download"
@@ -328,13 +336,18 @@ def refresh(resource, sources, socks, directory, **download_policy):
         content = ("\n".join(bridge_lines(b"".join(payloads).decode())) + "\n").encode()
     if resource.name == "whitelist-vless.txt":
         # Whitelist mode only probes the first 20 servers. Give each subscription a share.
-        rounds = zip_longest(*(payload.splitlines() for payload in payloads))
+        rows = [payload.splitlines() for payload in payloads]
+        rounds = rows if resource.name in sources else zip_longest(*rows)
         content = b"\n".join(dict.fromkeys(line for row in rounds for line in row if line)) + b"\n"
     target = directory / resource.name
-    if not target.is_file() or target.read_bytes() != content:
-        if target.is_file():
-            save(target.with_name(f"{target.name}.prev"), target.read_bytes())
+    previous = target.read_bytes() if target.is_file() else None
+    if previous != content:
+        if previous is not None:
+            save(target.with_name(f"{target.name}.prev"), previous)
         save(target, content)
+    elif cache_file(directory, resource.name) != target:
+        # A newer package hid the cached copy. This download just revalidated it.
+        os.utime(target, None)
     return list(dict.fromkeys(hosts))
 
 
@@ -394,7 +407,7 @@ def update(directory, settings_path, socks, force, *, recovery=False):
             if recovery and resource.name not in ("bridges.txt", "whitelist-vless.txt"):
                 continue
             previous = state.get(resource.name, {})
-            delay = RETRY if recovery or previous.get("result") == "failed" else resource.interval
+            delay = 600 if recovery else RETRY if previous.get("result") == "failed" else resource.interval
             attempt = previous.get("attempt", 0)
             missing = not cache_file(directory, resource.name).is_file()
             if force or attempt > now or now - attempt >= delay or missing and previous.get("result") != "failed":

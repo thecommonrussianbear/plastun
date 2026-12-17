@@ -23,6 +23,18 @@ class SourceSettingsTest {
     }
 
     @Test
+    fun `saving unchanged defaults preserves mirror groups and rejects invalid edits`() {
+        val settings = SourceSettings(paths(directory.newFolder()))
+        val name = "bridges.txt"
+        assertEquals(null, settings.save(name, settings.text(name)))
+        assertTrue(!settings.isCustom(name))
+        for (url in listOf("https://", "https://user:secret@example.org/path", "http://host:65536")) {
+            assertTrue(settings.save(name, url) != null)
+        }
+        assertTrue(!settings.isCustom(name))
+    }
+
+    @Test
     fun `blank text means defaults`() {
         assertEquals(emptyList<String>(), SourceSettings.parse("  \n \n"))
     }
@@ -89,6 +101,20 @@ class SourceSettingsTest {
         assertEquals(0, updater.readState().length())
         assertThrows(IOException::class.java) { updater.updateDue() }
         assertEquals(original, file.readText())
+    }
+
+    @Test
+    fun `download errors never log the subscription URL`() {
+        val paths = paths(directory.newFolder()).apply { ensure() }
+        val logs = mutableListOf<String>()
+        val updater = ResourceUpdater(paths, log = { logs += it }, torSocks = { null })
+        updater.fetch = { url, _, _, _ -> throw IOException("Get $url: timeout") }
+        val source = "https://example.org/secret-path?token=secret"
+        updater.update(ResourceUpdater.Resource(
+            "bridges.txt", ResourceUpdater.Kind.BRIDGES, 0, listOf(listOf(source)), 1,
+        ))
+        assertTrue(logs.any { "example.org" in it })
+        assertTrue(logs.none { "secret" in it })
     }
 
     @Test

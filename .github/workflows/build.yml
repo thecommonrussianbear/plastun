@@ -196,7 +196,7 @@ jobs:
       - name: Check runtime configuration
         run: |
           python3 -m py_compile debian/run debian/desktop-proxy debian/plastun debian/resources.py debian/vless.py
-          PYTHONPATH=debian python3 -m unittest discover -s debian/tests -v
+          PLASTUN_TEST_TOR="$PWD/build/debian-tor/tor" PYTHONPATH=debian python3 -m unittest discover -s debian/tests -v
           python3 debian/run --check-build
           python3 appimage/smoke_test.py
       # The desktop resource list differs from Android's (e.g. Tor GeoIP for IPv6).

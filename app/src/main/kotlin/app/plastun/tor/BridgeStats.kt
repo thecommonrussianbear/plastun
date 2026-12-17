@@ -17,16 +17,13 @@ internal class BridgeStats(
     fun prioritize(batches: List<List<Bridge>>, enabled: Boolean): List<List<Bridge>> {
         if (!enabled || batches.size < 2) return batches
         val stats = read()
-        return batches.withIndex().sortedWith(
-            compareBy<IndexedValue<List<Bridge>>> {
-                val item = stats.optJSONObject(key(it.value))
-                if (item?.optLong("successes", 0) ?: 0 > 0) 0 else 1
-            }.thenBy {
-                stats.optJSONObject(key(it.value))?.optLong("failures", 0) ?: 0
-            }.thenByDescending {
-                stats.optJSONObject(key(it.value))?.optLong("lastSuccess", 0) ?: 0
-            }.thenBy { it.index },
-        ).map { it.value }
+        if (stats.length() == 0) return batches
+        val entries = batches.map { stats.optJSONObject(key(it)) }
+        return batches.indices.sortedWith(
+            compareBy<Int> { (entries[it]?.optLong("successes", 0) ?: 0L) <= 0L }
+                .thenBy { entries[it]?.optLong("failures", 0) ?: 0L }
+                .thenByDescending { entries[it]?.optLong("lastSuccess", 0) ?: 0L },
+        ).map { batches[it] }
     }
 
     @Synchronized

@@ -26,7 +26,7 @@ func (o *poolTestOutbound) DialContext(context.Context, string, M.Socksaddr) (ne
 func TestBridgeTargetsUsesDistinctHTTPSOrigins(t *testing.T) {
 	got := bridgeTargets([]string{
 		"http://bridge.example", "https://user@bridge.example/private", "https://127.0.0.1/",
-		"https://BRIDGE.example/private", "https://bridge.example/other", "https://other.example:8443/p",
+		"https://127.0.0.1./", "https://hidden.onion./", "https://BRIDGE.example/private", "https://bridge.example./", "https://bridge.example/other", "https://other.example:8443/p",
 	})
 	want := []string{"https://BRIDGE.example/", "https://other.example:8443/"}
 	if !reflect.DeepEqual(got, want) {

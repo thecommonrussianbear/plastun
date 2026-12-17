@@ -65,12 +65,61 @@ class BridgeHealthTests(unittest.TestCase):
                                          None, lambda: clock[0])
         self.addCleanup(supervisor.close)
         with patch.object(health, "network_profile", return_value="wifi"), \
-                patch.object(health, "healthy", side_effect=lambda *_: next(outcomes)):
+                patch.object(health, "healthy", side_effect=lambda *_, **kwargs: next(outcomes)):
             for expected in (False, False, False, False, True):
                 self.assertFalse(supervisor.tick(True, 0))
                 supervisor.pending.result(timeout=2)
                 self.assertEqual(expected, supervisor.tick(True, 0))
                 clock[0] += health.BRIDGE_CHECKS["health_interval"]
+
+    def test_resume_rechecks_even_if_monotonic_clock_paused(self):
+        checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": False}, [], "main", None, lambda: 100)
+        self.addCleanup(checks.close)
+        with patch.object(health, "network_profile", return_value="wifi"), patch.object(
+                health, "healthy", return_value=True) as live:
+            checks.tick(True, 0)
+            checks.pending.result(timeout=2)
+            checks.tick(True, 0)
+            for hours in (8, 24, 48):
+                checks.last_tick -= hours * 3600
+                checks.tick(True, 0)
+                self.assertTrue(checks.resumed)
+                checks.pending.result(timeout=2)
+                live.assert_called_with("main", checks.cancel, fresh=True)
+            self.assertEqual(4, live.call_count)
+
+    def test_outage_survives_bridge_changes_until_success(self):
+        clock = [0]
+        checks = health.BridgeChecks(self.history_path, {"adaptive_bridges": False}, [], "main", None, lambda: clock[0])
+        self.addCleanup(checks.close)
+        with patch.object(health, "network_profile", return_value="wifi"), patch.object(
+                health, "healthy", return_value=False) as live:
+            for i in range(12):
+                checks.tick(True, i // 3)
+                checks.pending.result(timeout=2)
+                self.assertEqual(i % 3 == 2, checks.tick(True, i // 3))
+                self.assertEqual(i >= 11, checks.needs_reset())
+                clock[0] += 10 if i < 9 else 60
+            live.return_value = True
+            checks.tick(True, 4)
+            checks.pending.result(timeout=2)
+            checks.tick(True, 4)
+            self.assertFalse(checks.needs_reset())
+
+    def test_strict_network_reset_always_reenables_tor(self):
+        calls = []
+
+        @contextmanager
+        def control():
+            def request(line):
+                calls.append(line)
+                if len(calls) == 1:
+                    raise OSError("lost response")
+            yield request
+
+        with self.assertRaises(OSError):
+            run.reset_tor_network(control)
+        self.assertEqual(["SETCONF DisableNetwork=1", "SETCONF DisableNetwork=0"], calls)
 
     def test_offline_cancels_checks_and_discards_stale_candidate_result(self):
         profile = ["wifi"]
@@ -132,7 +181,7 @@ class BridgeHealthTests(unittest.TestCase):
         self.addCleanup(checks.close)
         outcomes = iter((True, True, False))
         with patch.object(health, "network_profile", return_value="wifi"), \
-                patch.object(health, "healthy", side_effect=lambda *_: next(outcomes)):
+                patch.object(health, "healthy", side_effect=lambda *_, **kwargs: next(outcomes)):
             checks.tick(True, 0)
             checks.pending.result(timeout=2)
             clock[0] += 60
@@ -228,6 +277,7 @@ class BridgeHealthTests(unittest.TestCase):
         self.assertEqual(1, run.check_bridge_progress(control, batches, 0, 100, 0, True)[0])
         self.assertEqual(0, run.check_bridge_progress(control, batches[:1], 0, 100, 0, True)[0])
         self.assertEqual(0, run.check_bridge_progress(control, batches, 0, 100, 0, True, online=False)[0])
+        self.assertEqual(2, requests.count("SIGNAL NEWNYM"))
         self.assertEqual(['SETCONF Bridge="192.0.2.2:443"'],
                          [request for request in requests if request.startswith("SETCONF")])
 

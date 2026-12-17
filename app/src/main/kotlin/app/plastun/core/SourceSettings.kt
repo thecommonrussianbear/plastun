@@ -29,11 +29,15 @@ class SourceSettings(paths: Paths) {
     /** Saves edited text; returns an error message for invalid input. Blank text resets to defaults. */
     fun save(name: String, text: String): String? {
         val urls = parse(text)
-        val bad = urls.firstOrNull { !it.startsWith("https://") && !it.startsWith("http://") }
-        if (bad != null) return "не адрес: $bad"
+        for ((index, value) in urls.withIndex()) {
+            val uri = runCatching { java.net.URI(value) }.getOrNull()
+            if (uri == null || uri.scheme !in listOf("https", "http") || uri.host.isNullOrBlank() ||
+                uri.rawUserInfo != null || (uri.port != -1 && uri.port !in 1..65535)
+            ) return "Адрес №${index + 1} должен быть HTTP(S) без логина и пароля, с допустимым портом"
+        }
         return try {
             val all = readStrict()
-            if (urls.isEmpty()) {
+            if (urls.isEmpty() || urls == defaults(name)) {
                 all.remove(name)
             } else {
                 all.put(name, JSONArray(urls))

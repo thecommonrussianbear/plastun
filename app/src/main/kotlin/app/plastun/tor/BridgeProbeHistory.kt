@@ -34,6 +34,16 @@ internal class BridgeProbeHistory(
     fun record(profile: String, bridge: Bridge, duration: Long?) {
         runCatching {
             val data = read()
+            // Drop expired and malformed entries, including abandoned network profiles.
+            for (name in data.keys().asSequence().toList()) {
+                val rows = data.optJSONObject(name)
+                if (rows != null) {
+                    for (id in rows.keys().asSequence().toList()) {
+                        if (sample(rows, id) == null) rows.remove(id)
+                    }
+                }
+                if (rows == null || rows.length() == 0) data.remove(name)
+            }
             val entries = data.optJSONObject(profile) ?: JSONObject().also { data.put(profile, it) }
             val id = key(bridge)
             val old = sample(entries, id)

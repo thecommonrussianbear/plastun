@@ -35,6 +35,14 @@ class BridgeTest {
     }
 
     @Test
+    fun `rejects impossible ports and malformed endpoints`() {
+        for (endpoint in listOf("999.0.0.1:443", "1.2.3.4:0", "[:::]:80", "1.2.3.4:65536", "missing")) {
+            assertNull(Bridge.parse(endpoint))
+            assertNull(Bridge.parse("webtunnel $endpoint url=https://bridge.example/path"))
+        }
+    }
+
+    @Test
     fun `rejects unknown transports`() {
         assertNull(Bridge.parse("scramblesuit 1.2.3.4:1 FP password=x"))
         assertNull(Bridge.parse("obfs4"))

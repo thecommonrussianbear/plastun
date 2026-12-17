@@ -93,10 +93,13 @@ def configure():
     return config
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+def local_ports():
+    # Reserve all three together so the OS cannot return the same port twice.
+    with socket.socket() as tor, socket.socket() as control, socket.socket() as transport:
+        listeners = tor, control, transport
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return tuple(listener.getsockname()[1] for listener in listeners)
 
 
 def prepare(mode, config):
@@ -106,9 +109,9 @@ def prepare(mode, config):
     state = DATA / "state"
     state.mkdir(exist_ok=True)
     updated = DATA / "resources"
-    tor_port, control_port = free_port(), free_port()
+    tor_port, control_port, transport_port = local_ports()
     # Keep Tor and its transports outside the TUN capture even when anti-DPI is off.
-    transport = (free_port(), secrets.token_hex(16), secrets.token_hex(16))
+    transport = (transport_port, secrets.token_hex(16), secrets.token_hex(16))
     servers = []
     if policy["whitelist"]:
         source = resources.cache_file(updated, "whitelist-vless.txt")
@@ -150,9 +153,7 @@ def prepare(mode, config):
     def render_probe(work, bridge, listeners):
         config = core.tor_config(work, work, [bridge], lyrebird, geoip, tor_updated, transport, listeners,
                                  exit_country=policy["exit_country"])
-        if WINDOWS:
-            config = config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
-        return config
+        return config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
 
     def probe(candidate, cancel, main_socks):
         return core.probe_bridge(candidate, cancel, tor_runtime, start_probe, render_probe,
@@ -299,6 +300,13 @@ class Application:
             raise
         self.message = "Скачивание запущено"
 
+    def background_update(self, *, recovery=False):
+        try:
+            self.update(scheduled=not recovery, recovery=recovery)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            # A missing updater or failed job allocation must not tear down a working TUN.
+            self.message = f"Не удалось запустить обновление: {error}"
+
     def schedule_restart(self):
         self.stop()
         if self.restart_count >= 3:
@@ -337,12 +345,25 @@ class Application:
         if any(child.poll() is not None for child in self.children):
             self.schedule_restart()
             return
-        if now >= self.next_update:
-            self.update(scheduled=True)
-            self.next_update = now + 15 * 60
         unhealthy = self.checks.tick(self.progress >= 100, self.generation, self.batches[self.index])
+        if self.checks.resumed:
+            self.next_update = now
+        if not unhealthy and now >= self.next_update and self.updater is None:
+            self.background_update()
+            self.next_update = now + 15 * 60
+        if unhealthy and self.checks.needs_reset():
+            if not self.checks.policy["strict_privacy"]:
+                self.schedule_restart()
+                return
+            try:
+                core.reset_tor_network(self.tor_control)
+                self.checks.rounds = 0
+                self.checks.outage = None
+            except OSError:
+                self.schedule_restart()
+                return
         if unhealthy and self.updater is None:
-            self.update(recovery=True)
+            self.background_update(recovery=True)
         if self.checks.confirmed:
             self.message = "Новый маршрут Tor проверен"
         if self.checks.promotion is not None:

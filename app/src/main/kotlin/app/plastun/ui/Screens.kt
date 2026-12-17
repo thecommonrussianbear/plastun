@@ -497,8 +497,8 @@ private fun SettingsScreen() {
         }
         SettingsSection("ИСТОЧНИКИ РЕСУРСОВ") {
             Text(
-                "Одна строка — один адрес, зеркал можно указать сколько угодно. Сначала напрямую, " +
-                    "если не вышло — через Tor.\nМосты и VLESS-серверы собираются со ВСЕХ адресов " +
+                "Один адрес на строку. Обычно загрузка идёт напрямую, затем через Tor. " +
+                    "В строгом режиме — через Tor, до его запуска напрямую только с разрешения.\nМосты и VLESS-серверы собираются со ВСЕХ адресов " +
                     "и объединяются без повторов (порядок строк = приоритет).\nОстальные файлы " +
                     "берутся целиком с первого ответившего адреса.",
                 style = MaterialTheme.typography.bodySmall,
@@ -562,6 +562,7 @@ private fun CustomBridgesPanel(paths: Paths) {
         }
         text = store.text()
         count = parsed.bridges.size
+        val wasOnly = only
         if (count == 0 && only) {
             if (!saveOption(context) { options.customBridgesOnly = false }) {
                 context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
@@ -569,7 +570,11 @@ private fun CustomBridgesPanel(paths: Paths) {
             }
             only = false
         }
-        context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+        if (wasOnly) {
+            Reconnector.settingsChanged(context, "custom bridge list")
+        } else {
+            context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+        }
         val message = buildString {
             append("Мостов: ${parsed.bridges.size}")
             if (parsed.rejected.isNotEmpty()) append("\nНе распознано: ${parsed.rejected.size} (${parsed.rejected.first().take(40)}…)")
@@ -583,7 +588,7 @@ private fun CustomBridgesPanel(paths: Paths) {
         )
         Text(
             "> по одному на строку, как выдают @GetBridgesBot или bridges.torproject.org: " +
-                "obfs4 …, webtunnel …, snowflake …, IP:порт отпечаток. Слово «Bridge» в начале можно оставить.",
+                "obfs4 …, webtunnel …, snowflake …, IP:порт отпечаток. Слово «Bridge» в начале можно оставить. Смена режима и правки в режиме «Только свои» переподключают VPN.",
             style = MaterialTheme.typography.bodySmall,
         )
         PixelTextField(text, { text = it })
@@ -613,7 +618,7 @@ private fun CustomBridgesPanel(paths: Paths) {
                         Toast.makeText(context, "Сначала добавьте свои мосты", Toast.LENGTH_SHORT).show()
                     } else if (saveOption(context) { options.customBridgesOnly = !only }) {
                         only = !only
-                        context.sendBroadcast(Intent(CoreService.ACTION_BRIDGES_CHANGED).setPackage(context.packageName))
+                        Reconnector.settingsChanged(context, "custom bridges only")
                     }
                 },
                 Modifier.weight(1f),
@@ -929,7 +934,7 @@ private fun WhitelistPanel(paths: Paths) {
         }
         Text(
             "> для мобильного интернета, где работают только российские сервисы: Tor ходит к мостам " +
-                "через VLESS-серверы из белых списков igareck (обновляются сами). Без vanilla-мостов: " +
+                "через VLESS-серверы из обновляемых подписок. Без vanilla-мостов: " +
                 "obfs4, webtunnel, snowflake и meek_lite.\n> если VPN включён, Plastun сам переподключится",
             style = MaterialTheme.typography.bodySmall,
         )

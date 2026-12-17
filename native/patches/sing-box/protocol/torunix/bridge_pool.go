@@ -250,7 +250,8 @@ func bridgeTargets(values []string) []string {
 			continue
 		}
 		host := strings.ToLower(parsed.Hostname())
-		if !strings.Contains(host, ".") || net.ParseIP(host) != nil || strings.HasSuffix(host, ".onion") || seen[host] {
+		host = strings.TrimSuffix(host, ".")
+		if !strings.Contains(host, ".") || strings.Contains(host, ":") || net.ParseIP(host) != nil || strings.HasSuffix(host, ".onion") || seen[host] {
 			continue
 		}
 		seen[host] = true

@@ -90,7 +90,7 @@
     {
       "name": "bridges.txt",
       "kind": "BRIDGES",
-      "hours": 2,
+      "hours": 1,
       "min_bytes": 200,
       "mirror_group": "igareck",
       "parts": [
@@ -115,7 +115,7 @@
     {
       "name": "whitelist-vless.txt",
       "kind": "VLESS",
-      "hours": 2,
+      "hours": 1,
       "min_bytes": 200,
       "mirror_group": "igareck",
       "parts": [

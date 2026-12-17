@@ -102,7 +102,7 @@ class CoreService : VpnService() {
     }
 
     private data class ConnectOptions(
-        val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean,
+        val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean, val customOnly: Boolean,
     )
 
     private val privateRouting get() = connectOptions?.strictPrivacy == true
@@ -111,7 +111,7 @@ class CoreService : VpnService() {
     @Volatile
     private var connectOptions: ConnectOptions? = null
 
-    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi || strictPrivacy, whitelistMode, exitCountry, strictPrivacy)
+    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi || strictPrivacy, whitelistMode, exitCountry, strictPrivacy, customBridgesOnly)
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -442,6 +442,8 @@ class CoreService : VpnService() {
         val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP), exitCountry)
         var network: Network? = null
         var failures = 0
+        val recovery = RouteRecovery()
+        var lastTick = SystemClock.elapsedRealtime()
         var nextHealth = 0L
         var nextProbe = 0L
         var nextPromotion = 0L
@@ -450,17 +452,24 @@ class CoreService : VpnService() {
         var measurement: Deferred<Pair<Bridge, BridgeProbe.Sample?>>? = null
         while (!phase.finishing) {
             delay(2_000)
+            val tick = SystemClock.elapsedRealtime()
+            val resumed = tick - lastTick > 30_000L
+            lastTick = tick
             val profile = bridgeProfile()
             if (!adaptiveBridges) measurement?.cancel()
+            if (resumed || profile == null) recovery.clear()
             if (!tor.state.value.ready || profile == null) {
                 measurement?.cancel()
-                network = null
+                if (profile == null) network = null
+                nextHealth = 0L
                 continue
             }
             val currentNetwork = monitor.currentNetwork
             val activeBatch = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) }
             val now = SystemClock.elapsedRealtime()
-            if (currentNetwork != network || activeBatch != active) {
+            val changedNetwork = currentNetwork != network
+            if (changedNetwork) recovery.clear()
+            if (resumed || changedNetwork || activeBatch != active) {
                 measurement?.cancel()
                 network = currentNetwork
                 active = activeBatch
@@ -476,12 +485,17 @@ class CoreService : VpnService() {
                 nextHealth = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
                 val trial = probation?.takeIf { it.first == activeBatch }
                 val validating = trial != null
-                val healthy = BridgeProbe.healthy(paths.torSocks, fresh = validating, stillCurrent = stillCurrent)
+                val healthy = BridgeProbe.healthy(
+                    paths.torSocks,
+                    fresh = validating || resumed || changedNetwork || failures > 0 || recovery.recovering,
+                    stillCurrent = stillCurrent,
+                )
                 if (!stillCurrent()) continue
                 if (probation != null) {
                     if (validating && healthy) tor.note("new Tor route passed verification")
                     probation = null
                 }
+                if (healthy) recovery.clear()
                 failures = if (healthy) 0 else failures + 1
                 if (!healthy) {
                     if (connectOptions?.whitelist == true) runCatching {
@@ -491,8 +505,17 @@ class CoreService : VpnService() {
                     measurement?.cancel()
                     nextHealth = minOf(nextHealth, SystemClock.elapsedRealtime() + 10_000)
                 }
-                if ((!healthy && validating) || failures >= SharedPolicy.BRIDGE_FAILURE_THRESHOLD) {
+                val exhausted = failures >= SharedPolicy.BRIDGE_FAILURE_THRESHOLD
+                val reset = !healthy && !validating && recovery.failed(now, exhausted)
+                if ((!healthy && validating) || exhausted) {
                     failures = 0
+                    if (reset && stillCurrent()) {
+                        tor.note("Tor unreachable after repeated recovery rounds; restarting VPN")
+                        restartAfterExit = true
+                        stopCore("persistent Tor outage")
+                        return
+                    }
+                    tor.note("Tor health recovery: requested new circuits: ${tor.newIdentity()}")
                     bridgeLock.withLock {
                         if (!stillCurrent() || bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
                         if (trial != null && trial.second !in bridgeBatches) bridgeBatches = bridgeBatches + listOf(trial.second)
@@ -520,7 +543,7 @@ class CoreService : VpnService() {
                         nextPromotion = SystemClock.elapsedRealtime() + SharedPolicy.BRIDGE_PROMOTION_COOLDOWN * 1000L
                     }
                 }
-            } else if (adaptiveBridges && measurement == null && now >= nextProbe && failures == 0) {
+            } else if (adaptiveBridges && measurement == null && now >= nextProbe && failures == 0 && !recovery.recovering) {
                 nextProbe = now + SharedPolicy.BRIDGE_PROBE_INTERVAL * 1000L
                 val (candidates, mayPromote) = bridgeLock.withLock {
                     val eligible = probeCandidates.filter {
@@ -652,6 +675,7 @@ class CoreService : VpnService() {
     private var whitelist: List<org.json.JSONObject> = emptyList()
     private val whitelistFeed get() = paths.settings.resolve("vless-bridge-pool.json")
 
+    @Synchronized
     private fun publishWhitelistFeed(servers: List<org.json.JSONObject>) {
         val downloaded = if (options.customBridgesOnly) emptyList()
             else paths.resource(BundledResources.BRIDGES).readLines()
@@ -705,12 +729,13 @@ class CoreService : VpnService() {
 
     /** Up to 20 usable VLESS servers from the white-list subscriptions, in list order. */
     private fun loadWhitelist(): List<org.json.JSONObject> =
-        paths.resource(BundledResources.WHITELIST_VLESS).readLines()
-            .asSequence()
-            .mapIndexedNotNull { i, line -> app.plastun.vpn.VlessLink.parse(line, "wl-$i") }
-            .filter { !privateRouting || it.optJSONObject("tls")?.optBoolean("enabled") == true }
-            .take(20)
-            .toList()
+        paths.resource(BundledResources.WHITELIST_VLESS).useLines { lines ->
+            lines
+                .mapIndexedNotNull { i, line -> app.plastun.vpn.VlessLink.parse(line, "wl-$i") }
+                .filter { !privateRouting || it.optJSONObject("tls")?.optBoolean("enabled") == true }
+                .take(20)
+                .toList()
+        }
 
     /**
      * Starts lyrebird with the anti-DPI proxy; lyrebird tests the proxy at start,
@@ -758,14 +783,15 @@ class CoreService : VpnService() {
     }
     private val updateLock = kotlinx.coroutines.sync.Mutex()
 
-    /** Checks resources right away and then every 30 minutes while the VPN runs. */
+    /** Checks resources right away and then every 15 minutes while the VPN runs. */
     private suspend fun resourceLoop() {
         if (privateRouting && !options.allowDirectResourceBootstrap) {
             while (!phase.finishing && !tor.state.value.ready) delay(2_000)
         }
         while (!phase.finishing) {
             runResourceUpdate(force = false)
-            delay(30 * 60_000L)
+            val due = SystemClock.elapsedRealtime() + 15 * 60_000L
+            while (!phase.finishing && SystemClock.elapsedRealtime() < due) delay(15_000L)
         }
     }
 

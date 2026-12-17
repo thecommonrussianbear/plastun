@@ -73,8 +73,12 @@ class ResourceUpdater(
             if (recovery && resource.kind !in setOf(Kind.BRIDGES, Kind.VLESS)) continue
             val entry = state.optJSONObject(resource.name) ?: JSONObject()
             // After a failure, retry soon instead of waiting a full interval.
-            val interval = if (recovery || entry.has("error")) RETRY_MS else resource.intervalMs
-            if (!force && now - entry.optLong("checkedAt", 0) < interval) continue
+            val interval = when {
+                recovery -> 10 * 60_000L
+                entry.has("error") -> RETRY_MS
+                else -> resource.intervalMs
+            }
+            if (!force && now - entry.optLong("checkedAt", 0) in 0L until interval) continue
             val result = try {
                 update(resource)
             } catch (e: Exception) {
@@ -146,7 +150,7 @@ class ResourceUpdater(
             for (url in urls) {
                 if (privateDownloads && !url.startsWith("https://")) continue
                 val data = runCatching { fetch(url, socks, timeoutSeconds, MAX_BYTES) }
-                    .onFailure { log("resources: ${resource.name} ${host(url)} $how: ${it.message}") }
+                    .onFailure { log("resources: ${resource.name} ${host(url)} $how: ${it.javaClass.simpleName}") }
                     .getOrNull() ?: continue
                 val accepted = accept(data)
                 if (accepted != null) return accepted to "${host(url)}, $how"
@@ -299,7 +303,7 @@ class ResourceUpdater(
 
         private fun isInteger(value: Any?): Boolean = value is Byte || value is Short || value is Int || value is Long
 
-        private fun host(url: String) = runCatching { java.net.URI(url).host }.getOrNull() ?: url
+        private fun host(url: String) = runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown host"
 
         private fun sha256(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data)
     }

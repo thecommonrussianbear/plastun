@@ -74,6 +74,8 @@ def outputs():
         python += "    " + ", ".join(map(repr, countries[index:index + 15])) + ",\n"
     python += ")\n"
     defaults = {**POLICY["defaults"], "direct_domains": [], "exit_country": "", "mirrors": {}}
+    # Keep accepting older settings files, but do not expose an Android-only switch.
+    defaults.pop("captive_portal", None)
     return {
         "app/src/main/kotlin/app/plastun/core/SharedPolicy.kt": kotlin(),
         "debian/shared_policy.py": python,

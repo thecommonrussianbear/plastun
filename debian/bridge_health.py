@@ -146,7 +146,7 @@ class BridgeHistory:
 
     def rank(self, profile, bridges):
         entries = self.fresh(self.read().get(profile))
-        measured = [(bridge, entries[digest(bridge)]) for bridge in bridges if digest(bridge) in entries]
+        measured = [(bridge, row) for bridge in bridges if (row := entries.get(digest(bridge)))]
         return [bridge for bridge, (_, _, streak) in sorted(measured, key=lambda item: (
             -min(item[1][2], 2), item[1][1])) if streak]
 
@@ -274,16 +274,30 @@ class BridgeChecks:
         self.generation = 0
         self.epoch = 0
         self.next_profile = 0
+        self.outage = None
+        self.last_tick = time.time()
+        self.rounds = 0
+        self.fresh = False
+        self.resumed = False
 
     def tick(self, ready, generation, active=()):
         self.promotion = None
         self.confirmed = False
         now = self.clock()
+        wall = time.time()
+        self.resumed = wall - self.last_tick > 30
+        self.last_tick = wall
+        if self.resumed:
+            self.next_profile = now
         profile = self.profile
         if now >= self.next_profile:
             profile = network_profile(self.policy)
             self.next_profile = now + 2
-        if self.profile != profile or self.generation != generation:
+        if self.resumed or self.profile != profile:
+            self.outage = None
+            self.rounds = 0
+            self.fresh = True
+        if self.resumed or self.profile != profile or self.generation != generation:
             self.cancel.set()
             self.cancel = Event()
             self.cancel_probe()
@@ -298,6 +312,12 @@ class BridgeChecks:
             self.pending = None
             if result is not None and ready and result[:2] == (profile, self.epoch):
                 passed = result[2]
+                self.fresh = not passed
+                if passed:
+                    self.rounds = 0
+                    self.outage = None
+                elif not self.activating and self.outage is None:
+                    self.outage = now
                 self.failures = 0 if passed else self.failures + 1
                 if not passed:
                     if self.reject_transport is not None:
@@ -305,10 +325,13 @@ class BridgeChecks:
                     self.cancel_probe()
                     self.next_health = min(self.next_health, now + 10)
                 if self.activating or self.failures >= BRIDGE_CHECKS["failure_threshold"]:
+                    fresh_trial = self.activating
                     self.confirmed = self.activating and passed
                     self.activating = False
                     self.failures = 0
                     if not passed:
+                        if not fresh_trial:
+                            self.rounds += 1
                         return True
         if self.probing is not None and self.probing.done():
             result = self.result(self.probing)
@@ -326,12 +349,12 @@ class BridgeChecks:
         epoch, cancel = self.epoch, self.cancel
         if self.pending is None and now >= self.next_health:
             self.next_health = now + BRIDGE_CHECKS["health_interval"]
-            fresh = self.activating
+            fresh = self.activating or self.fresh
             self.pending = self.executor.submit(
                 lambda: (profile, epoch, healthy(self.main_socks, cancel, fresh=True) if fresh
                         else healthy(self.main_socks, cancel)))
         elif (self.policy["adaptive_bridges"] and self.pending is None and self.probing is None
-              and not self.activating and self.failures == 0 and now >= self.next_probe):
+              and not self.activating and self.failures == 0 and self.outage is None and now >= self.next_probe):
             self.next_probe = now + BRIDGE_CHECKS["probe_interval"]
             if self.refresh is not None:
                 self.candidates = self.refresh()
@@ -346,6 +369,9 @@ class BridgeChecks:
                     return None if probe_cancel.is_set() else (profile, epoch, candidate, value)
                 self.probing = self.executor.submit(sample)
         return False
+
+    def needs_reset(self):
+        return self.rounds >= 3 and self.outage is not None and self.clock() - self.outage >= 180
 
     def cancel_probe(self):
         self.probe_cancel.set()

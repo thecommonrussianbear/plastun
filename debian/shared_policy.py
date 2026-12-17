@@ -23,7 +23,7 @@ BRIDGE_CHECKS = {'health_urls': ['https://check.torproject.org/api/ip', 'https:/
  'failure_threshold': 3}
 DEFAULT_EXCLUDED_EXIT_COUNTRIES = ('ru', 'by')
 RESOURCES = (('bridges.txt',
-  7200,
+  3600,
   200,
   (('https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt',
     'https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/TOR-BRIDGES/TOR_BRIDGES_TOP100.txt',
@@ -50,7 +50,7 @@ RESOURCES = (('bridges.txt',
     'https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt',
     'https://git.sr.ht/~igareck/vpn-configs-for-russia/blob/main/TOR-BRIDGES/TOR_BRIDGES_OBFS4.txt'))),
  ('whitelist-vless.txt',
-  7200,
+  3600,
   200,
   (('https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt',
     'https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt',

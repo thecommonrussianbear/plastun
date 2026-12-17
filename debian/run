@@ -337,6 +337,16 @@ def newnym_cli(mode):
         raise SystemExit(f"Не удалось запросить новую цепочку Tor: {error}") from None
 
 
+def reset_tor_network(control):
+    # Keep the strict TUN installed while replacing stale Tor connections.
+    try:
+        with control() as command:
+            command("SETCONF DisableNetwork=1")
+    finally:
+        with control() as command:
+            command("SETCONF DisableNetwork=0")
+
+
 def check_bridge_progress(control, batches, index, previous, since, unhealthy=False, online=True):
     with control() as command:
         progress = tor_progress(command)
@@ -345,6 +355,8 @@ def check_bridge_progress(control, batches, index, previous, since, unhealthy=Fa
         now = time.monotonic()
         if not online or not unhealthy and progress != previous:
             return index, progress, now
+        if unhealthy:
+            command("SIGNAL NEWNYM")
         if len(batches) > 1 and (unhealthy or progress < 100 and now - since >= 90):
             next_index = (index + 1) % len(batches)
             bridges = " ".join("Bridge=" + json.dumps(line) for line in batches[next_index])
@@ -604,10 +616,16 @@ def run():
         while not stopping and all(child.poll() is None for child in children):
             now = time.monotonic()
             unhealthy = checks.tick(progress >= 100, generation, batches[index])
-            if unhealthy and (recovery_updater is None or recovery_updater.poll() is not None):
+            if unhealthy and checks.needs_reset():
+                if not policy["strict_privacy"]:
+                    raise RuntimeError("Tor still unreachable after three recovery rounds")
+                reset_tor_network(control)
+                checks.rounds = 0
+                checks.outage = None
+            if (unhealthy or checks.resumed) and (recovery_updater is None or recovery_updater.poll() is not None):
                 try:
                     recovery_updater = subprocess.Popen(
-                        [sys.executable, str(LIB / "resources.py"), "proxy" if proxy else "vpn", "recover"],
+                        [sys.executable, str(LIB / "resources.py"), "proxy" if proxy else "vpn", "recover" if unhealthy else "scheduled"],
                         start_new_session=True,
                     )
                 except OSError as error:
