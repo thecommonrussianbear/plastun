@@ -268,6 +268,8 @@ class BridgeChecks:
         self.activating = False
         self.confirmed = False
         self.profile = None
+        self.active_batch = ()
+        self.testing_exits = False
         self.next_health = 0
         self.next_probe = 0
         self.failures = 0
@@ -281,6 +283,7 @@ class BridgeChecks:
         self.resumed = False
 
     def tick(self, ready, generation, active=()):
+        self.active_batch = tuple(active)
         self.promotion = None
         self.confirmed = False
         now = self.clock()
@@ -344,6 +347,8 @@ class BridgeChecks:
                         self.candidates = self.refresh()
                     if candidate in self.candidates:
                         self.promotion = candidate
+        if self.testing_exits:
+            self.promotion = None
         if not ready or profile is None:
             return False
         epoch, cancel = self.epoch, self.cancel
@@ -353,7 +358,7 @@ class BridgeChecks:
             self.pending = self.executor.submit(
                 lambda: (profile, epoch, healthy(self.main_socks, cancel, fresh=True) if fresh
                         else healthy(self.main_socks, cancel)))
-        elif (self.policy["adaptive_bridges"] and self.pending is None and self.probing is None
+        elif (not self.testing_exits and self.policy["adaptive_bridges"] and self.pending is None and self.probing is None
               and not self.activating and self.failures == 0 and self.outage is None and now >= self.next_probe):
             self.next_probe = now + BRIDGE_CHECKS["probe_interval"]
             if self.refresh is not None:

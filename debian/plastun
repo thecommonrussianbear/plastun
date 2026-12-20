@@ -11,17 +11,16 @@ import locale
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
-import tempfile
 import time
 
 library = Path(__file__).resolve().parent
 if not (library / "resources.py").is_file():
     library = Path("/usr/lib/plastun")
 sys.path.insert(0, str(library))
-from resources import proxy_config_dir, proxy_state_dir, read_state, save, settings
+import settings_ui
+from resources import PROBE_COUNT, proxy_config_dir, proxy_state_dir, read_state
 
 MODES = {
     "proxy": ("System Proxy", "plastun-proxy.service", ("--user",)),
@@ -29,7 +28,6 @@ MODES = {
 }
 RUNNING = {"active", "activating", "deactivating"}
 RESOURCES = Path("/usr/share/plastun")
-BRIDGES = proxy_config_dir() / "bridges.txt"
 TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ")
 STATE_TEXT = {
     "active": "Прокси включён",
@@ -63,6 +61,9 @@ class Status:
     detail: str = ""
     logs: tuple[str, ...] = ()
     updater: str = ""
+    exit_label: str = ""
+    probe_count: int | None = None
+    probe_minutes: int | None = None
 
 
 def command(*args, timeout=3):
@@ -75,7 +76,7 @@ def command(*args, timeout=3):
 def status(mode, with_logs=False, read_progress=True, with_updates=False):
     _, unit, scope = MODES[mode]
     try:
-        properties = command("systemctl", *scope, "show", unit, "-p", "ActiveState", "-p", "InvocationID", "-p", "Result")
+        properties = command("systemctl", *scope, "show", unit, "-p", "ActiveState", "-p", "InvocationID", "-p", "Result", "-p", "StatusText")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         return Status("unavailable", detail=str(error))
 
@@ -125,7 +126,14 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
             updater = next((state for state in (requested, scheduled) if state in ("activating", "active")), requested)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             pass
-    return Status(state, progress, detail, logs, updater)
+    label = values.get("StatusText", "")
+    count = minutes = None
+    match = re.search(r" \[probes=(3|5|10),([0-9]{1,4})\]$", label)
+    if state == "active" and match:
+        count, minutes = map(int, match.groups())
+        label = label[:match.start()]
+    return Status(state, progress, detail, logs, updater,
+                  label if state == "active" and label.startswith("Tor · ") else "", count, minutes)
 
 
 def change(action, mode, screen=None):
@@ -161,74 +169,38 @@ def terminal_command(screen, args):
             screen.refresh()
 
 
-def bridge_text():
+def set_probe_option(mode, screen, option, value, running):
+    command = ["/usr/bin/python3", str(library / "run"), "--probe-option", mode, option, str(value)]
+    if mode == "vpn":
+        command.insert(0, "/usr/bin/sudo")
+    curses.def_prog_mode()
+    curses.endwin()
     try:
-        return BRIDGES.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
-
-
-def bridge_count(contents):
-    return sum(bool(line.strip()) and not line.lstrip().startswith("#") for line in contents.splitlines())
-
-
-def edit_file(screen, file, initial, validate=None):
-    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    original = file.read_bytes() if file.exists() else None
-    contents = original if original else initial
-    editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "editor")
-    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as draft:
-        draft.write(contents)
-    path = Path(draft.name)
-    try:
-        terminal_command(screen, [*editor, str(path)])
-        edited = path.read_bytes()
-        if edited == contents:
-            return False
-        if (file.read_bytes() if file.exists() else None) != original:
-            raise RuntimeError("Файл изменился во время редактирования")
-        if validate is not None:
-            validate(path)
-        if file == BRIDGES and not bridge_count(edited.decode()):
-            edited = b""
-        save(file, edited)
-        return True
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True)
     finally:
-        path.unlink(missing_ok=True)
+        curses.reset_prog_mode()
+        screen.clearok(True)
+        screen.refresh()
+    label = f"Нод · {value}" if option == PROBE_COUNT else f"Авто · {value} мин."
+    if result.stdout.strip() == "applied":
+        return label + " · применено"
+    return label + (" · сохранено, служба не ответила" if running else " · сохранено")
 
 
-def edit_bridges(screen):
-    initial = "# Enter one bridge per line. Leave this file empty to use the built-in bridges.\n".encode()
-    changed = edit_file(screen, BRIDGES, initial)
-    return "Мосты сохранены. [R] Переподключить" if changed else "Мосты без изменений"
-
-
-def edit_mirrors(mode, screen):
-    path = SOURCE_CONFIG[mode]
-    if mode == "vpn":
-        terminal_command(screen, ["/usr/bin/sudo", "/usr/bin/python3",
-                                  "/usr/lib/plastun/resources.py", "vpn", "normalize", str(path)])
-        terminal_command(screen, ["sudoedit", str(path)])
-        terminal_command(screen, ["/usr/bin/sudo", "/usr/bin/python3",
-                                  "/usr/lib/plastun/resources.py", "vpn", "validate", str(path)])
-        return "Настройки проверены. [R] Переподключить"
-    value = settings(path)
-    value.setdefault("obfuscated_only", False)
-    value.setdefault("custom_only", False)
-    value.setdefault("mirrors", {})
-    save(path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode())
-    initial = path.read_bytes()
-    changed = edit_file(screen, path, initial, settings)
-    return "Настройки сохранены. [R] Переподключить" if changed else "Настройки без изменений"
-
-
-def change_exit(mode, screen):
+def change_exit(mode, screen, history):
     helper = ["/usr/bin/python3", str(library / "run"), "--newnym", mode]
-    if mode == "vpn":
-        terminal_command(screen, ["sudo", *helper])
-    else:
-        command(*helper)
-    return "Новая цепочка запрошена. IP может совпасть."
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        args = ["sudo", *helper] if mode == "vpn" else helper
+        result = subprocess.run(args, input=json.dumps(history), stdout=subprocess.PIPE,
+                                text=True, check=True, timeout=800)
+        message, history[:] = json.loads(result.stdout)
+        return message
+    finally:
+        curses.reset_prog_mode()
+        screen.clearok(True)
+        screen.refresh()
 
 
 def update_now(mode, screen):
@@ -269,7 +241,7 @@ def state_text(mode, state):
     return STATE_TEXT.get(state, state)
 
 
-def draw(screen, colors, mode, tab, current, offset, notice):
+def draw(screen, colors, mode, tab, current, offset, notice, page=None):
     height, width = screen.getmaxyx()
     teal, muted, green, red, selected = colors
     screen.erase()
@@ -309,6 +281,11 @@ def draw(screen, colors, mode, tab, current, offset, notice):
         state = state_text(mode, current.state)
         color = green if current.progress == 100 else red if current.state in ("failed", "unavailable") else teal
         put(body, 2, f"●  {state}", color)
+        if current.exit_label:
+            address, _, testing = current.exit_label.partition(" | ")
+            put(body + 1, 2, address, teal)
+            if testing:
+                put(body + 3, 2, testing, muted)
         if current.state in ("active", "activating"):
             if current.progress is None:
                 put(body + 2, 2, "Tor  ·  ожидание журнала", muted)
@@ -329,6 +306,8 @@ def draw(screen, colors, mode, tab, current, offset, notice):
         put(body + 4, 2, "HTTP / SOCKS5     127.0.0.1:12334" if mode == "proxy" else "TUN              plastun0")
         if width >= 84:
             for row in range(body, body + 6):
+                if row == body + 1:
+                    continue
                 put(row, 48, "│", muted)
             put(body, 52, "МАРШРУТИЗАЦИЯ", teal)
             put(body + 2, 52, "Россия  ─────►  Напрямую", green)
@@ -361,31 +340,17 @@ def draw(screen, colors, mode, tab, current, offset, notice):
             put(body + i, 2, line, color)
         actions = "[↑/↓] Листать   [End] В конец   [Q] Выход"
     else:
-        put(body, 2, f"[M] {mode_name}", teal)
-        description = "Настройки прокси GNOME / GSettings" if mode == "proxy" else "Захват трафика через TUN · sudo"
-        put(body + 1, 2, description, muted)
-        try:
-            count = bridge_count(bridge_text())
-            bridge_label = f"Пользовательские мосты  ·  {count}" if count else "Встроенные мосты"
-        except (OSError, UnicodeError):
-            bridge_label = "Не удалось прочитать файл мостов"
-        if mode == "vpn":
-            bridge_label = "Мосты VPN · /etc/plastun/bridges.txt"
-        put(body + 3, 2, f"[B] {bridge_label}", teal)
-        try:
-            masked = settings(SOURCE_CONFIG[mode]).get("obfuscated_only", False)
-            marker = "да" if masked else "нет"
-        except PermissionError:
-            marker = "системные настройки · [E]"
-        except (OSError, ValueError):
-            marker = "ошибка настроек"
-        put(body + 5, 2, f"[O] Только маскируемые мосты  ·  {marker}", teal)
-        put(body + 6, 2, "[E] Настройки · прямые домены и страна Tor", teal)
-        put(body + 7, 2, 'Страна выхода · поле exit_country в sources.json', muted)
-        actions = "[R] Переподключить  [Q] Выход"
+        page.draw(screen, body, height-3, teal, selected)
+        put(height-1, 2, "[R] Переподключить  [1–4] Разделы", muted)
+        screen.refresh()
+        return offset
 
-    put(height - 3, 2, notice, teal)
-    put(height - 2, 2, "─" * (width - 5), muted)
+    if tab == 0 and notice.startswith("IP ") and len(notice) > width - 3:
+        for index in range(3):
+            put(height - 4 + index, 2, notice[index * (width - 3):(index + 1) * (width - 3)], teal)
+    else:
+        put(height - 3, 2, notice, teal)
+        put(height - 2, 2, "─" * (width - 5), muted)
     put(height - 1, 2, actions, muted)
     screen.refresh()
     return offset
@@ -400,6 +365,9 @@ def interface(screen, mode):
     colors = palette()
     tab = offset = 0
     current = Status("unavailable")
+    page = None
+    settings_ui.enable_mouse()
+    exit_history = {"vpn": [], "proxy": []}
     notice = "Читаю состояние службы…"
     pending = None
     next_poll = 0.0
@@ -408,7 +376,8 @@ def interface(screen, mode):
             if pending is not None and pending.done():
                 update = pending.result()
                 logs = update.logs if polled_logs else current.logs
-                current = Status(update.state, update.progress, update.detail, logs, update.updater)
+                current = Status(update.state, update.progress, update.detail, logs, update.updater, update.exit_label,
+                                 update.probe_count, update.probe_minutes)
                 pending = None
                 if notice == "Читаю состояние службы…":
                     notice = ""
@@ -416,8 +385,28 @@ def interface(screen, mode):
                 polled_logs = tab == 2
                 pending = worker.submit(status, mode, polled_logs, True, tab == 1)
                 next_poll = time.monotonic() + 1.5
-            offset = draw(screen, colors, mode, tab, current, offset, notice)
-            key = screen.getch()
+            if tab == 3:
+                if page is None or page.mode != mode:
+                    page = settings_ui.SettingsPage(
+                        SOURCE_CONFIG[mode], mode,
+                        lambda option, value: set_probe_option(mode, screen, option, value, current.state in RUNNING),
+                        (lambda req: settings_ui.system_settings(screen, req)) if mode == "vpn" else None,
+                    )
+                    if page.locked and current.probe_minutes:
+                        page.values.update(exit_probe_count=current.probe_count,
+                                           exit_probe_interval_minutes=current.probe_minutes)
+                if notice:
+                    page.message, notice = notice, ""
+            else:
+                page = None
+            offset = draw(screen, colors, mode, tab, current, offset, notice, page)
+            key = settings_ui.keypress(screen)
+            if page is not None:
+                result = page.feed(key)
+                if result == "mode":
+                    key = ord("m")
+                elif result:
+                    continue
             if key in (ord("q"), ord("Q"), 27):
                 return
             old_tab = tab
@@ -452,12 +441,16 @@ def interface(screen, mode):
                     notice = "Запрошено отключение" if action == "stop" else "Запрошено подключение"
                     next_poll = 0.0
                 elif tab == 0 and key in (ord("n"), ord("N")):
-                    notice = change_exit(mode, screen)
+                    notice = change_exit(mode, screen, exit_history[mode])
                 elif tab == 1 and key in (ord("u"), ord("U")):
                     notice = update_now(mode, screen)
                     next_poll = 0.0
                 elif tab == 1 and key in (ord("e"), ord("E")):
-                    notice = edit_mirrors(mode, screen)
+                    tab, notice = 3, ""
+                    page = settings_ui.SettingsPage(SOURCE_CONFIG[mode], mode,
+                        lambda option, value: set_probe_option(mode, screen, option, value, current.state in RUNNING),
+                        (lambda req: settings_ui.system_settings(screen, req)) if mode == "vpn" else None)
+                    page.shortcut("mirrors")
                 elif tab == 2:
                     if key in (curses.KEY_UP, curses.KEY_PPAGE):
                         offset += 1 if key == curses.KEY_UP else max(1, screen.getmaxyx()[0] - 10)
@@ -466,24 +459,7 @@ def interface(screen, mode):
                     elif key == curses.KEY_END:
                         offset = 0
                 elif tab == 3 and key in (ord("e"), ord("E")):
-                    notice = edit_mirrors(mode, screen)
-                elif tab == 3 and key in (ord("b"), ord("B")):
-                    if mode == "vpn":
-                        terminal_command(screen, ["sudoedit", "/etc/plastun/bridges.txt"])
-                        notice = "[R] Переподключить и применить мосты"
-                    else:
-                        notice = edit_bridges(screen)
-                elif tab == 3 and key in (ord("o"), ord("O")):
-                    config = SOURCE_CONFIG[mode]
-                    if mode == "vpn":
-                        terminal_command(screen, ["sudoedit", str(config)])
-                        terminal_command(screen, ["/usr/bin/sudo", "/usr/bin/python3",
-                                                  "/usr/lib/plastun/resources.py", "vpn", "validate", str(config)])
-                    else:
-                        value = settings(config)
-                        value["obfuscated_only"] = not value.get("obfuscated_only", False)
-                        save(config, (json.dumps(value, indent=2) + "\n").encode())
-                    notice = "[R] Переподключить и применить настройки"
+                    page.shortcut("mirrors")
                 elif tab == 3 and key in (ord("r"), ord("R")):
                     change("restart", mode, screen)
                     next_poll, notice = 0.0, "Запрошено переподключение"

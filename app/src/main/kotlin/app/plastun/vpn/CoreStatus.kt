@@ -13,10 +13,18 @@ data class CoreStatus(
     val detail: String = "",
     /** Settings that apply only at connect time (anti-DPI, white lists) changed since this connection started. */
     val reconnectNeeded: Boolean = false,
+    val fixedExit: Boolean = true,
+    val exitLabel: String = "",
+    val exitMessage: String = "",
+    val changingExit: Boolean = false,
 ) {
     val connected: Boolean get() = phase == CorePhase.CONNECTED
 
     fun toIntent(intent: Intent): Intent = intent
+        .putExtra("fixed_exit", fixedExit)
+        .putExtra("exit_label", exitLabel)
+        .putExtra("exit_message", exitMessage)
+        .putExtra("changing_exit", changingExit)
         .putExtra(EXTRA_PHASE, phase.name)
         .putExtra(EXTRA_TOR_BOOTSTRAP, torBootstrap)
         .putExtra(EXTRA_TOR_SUMMARY, torSummary)
@@ -36,6 +44,10 @@ data class CoreStatus(
         private const val EXTRA_RECONNECT = "reconnect_needed"
 
         fun fromIntent(intent: Intent) = CoreStatus(
+            fixedExit = intent.getBooleanExtra("fixed_exit", true),
+            exitLabel = intent.getStringExtra("exit_label").orEmpty(),
+            exitMessage = intent.getStringExtra("exit_message").orEmpty(),
+            changingExit = intent.getBooleanExtra("changing_exit", false),
             phase = runCatching { CorePhase.valueOf(intent.getStringExtra(EXTRA_PHASE)!!) }.getOrDefault(CorePhase.STOPPED),
             torBootstrap = intent.getIntExtra(EXTRA_TOR_BOOTSTRAP, 0),
             torSummary = intent.getStringExtra(EXTRA_TOR_SUMMARY).orEmpty(),

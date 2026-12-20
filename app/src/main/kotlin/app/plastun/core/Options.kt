@@ -54,7 +54,25 @@ class Options(settingsDir: File) {
         get() = read().let(::domainsFrom)
         set(value) = setOption(DIRECT_DOMAINS, JSONArray(DirectDomains.normalize(value)))
 
-    /** Empty lets Tor choose among its default exit countries. Applied on connect. */
+    /** Keep a single Tor exit per country preference. Applied on connect. */
+    var fixedExit: Boolean
+        get() = read().optBoolean(FIXED_EXIT, SharedPolicy.FIXED_EXIT)
+        set(value) = setOption(FIXED_EXIT, value)
+
+    var exitProbeIntervalMinutes: Int
+        get() = read().optInt(EXIT_INTERVAL, 15)
+        set(value) {
+            require(value in 1..1440)
+            setOption(EXIT_INTERVAL, value)
+        }
+
+    var exitProbeCount: Int
+        get() = read().optInt(EXIT_PROBE_COUNT, 5)
+        set(value) {
+            require(value in listOf(3, 5, 10))
+            setOption(EXIT_PROBE_COUNT, value)
+        }
+
     var exitCountry: String
         get() = read().let(::exitCountryFrom)
         set(value) = setOption(EXIT_COUNTRY, normalizeExitCountry(value))
@@ -127,6 +145,7 @@ class Options(settingsDir: File) {
         val strictPrivacy: Boolean,
         val allowDirectResourceBootstrap: Boolean,
         val directDomains: List<String>,
+        val fixedExit: Boolean,
         val exitCountry: String,
         val allowLan: Boolean,
         val captivePortalBypass: Boolean,
@@ -153,6 +172,7 @@ class Options(settingsDir: File) {
             strictPrivacy = json.optBoolean(STRICT_PRIVACY, SharedPolicy.STRICT_PRIVACY),
             allowDirectResourceBootstrap = json.optBoolean(DIRECT_BOOTSTRAP, SharedPolicy.ALLOW_DIRECT_RESOURCE_BOOTSTRAP),
             directDomains = domainsFrom(json),
+            fixedExit = json.optBoolean(FIXED_EXIT, SharedPolicy.FIXED_EXIT),
             exitCountry = exitCountryFrom(json),
             allowLan = json.optBoolean(ALLOW_LAN, SharedPolicy.ALLOW_LAN),
             captivePortalBypass = json.optBoolean(CAPTIVE_PORTAL, SharedPolicy.CAPTIVE_PORTAL),
@@ -215,6 +235,13 @@ class Options(settingsDir: File) {
     private fun validate(json: JSONObject) {
         domainsFrom(json)
         exitCountryFrom(json)
+        if (json.has(EXIT_INTERVAL)) {
+            val minutes = json.opt(EXIT_INTERVAL)
+            if (!isInteger(minutes) || (minutes as Number).toLong() !in 1L..1440L) invalid(EXIT_INTERVAL)
+        }
+        if (json.has(EXIT_PROBE_COUNT) && json.opt(EXIT_PROBE_COUNT) !in listOf<Any>(3, 5, 10)) {
+            invalid(EXIT_PROBE_COUNT)
+        }
         for (key in BOOLEAN_KEYS) {
             if (json.has(key) && json.opt(key) !is Boolean) invalid(key)
         }
@@ -267,6 +294,9 @@ class Options(settingsDir: File) {
         const val STRICT_PRIVACY = "strict_privacy"
         const val DIRECT_BOOTSTRAP = "allow_direct_resource_bootstrap"
         const val DIRECT_DOMAINS = "direct_domains"
+        const val EXIT_INTERVAL = "exit_probe_interval_minutes"
+        const val EXIT_PROBE_COUNT = "exit_probe_count"
+        const val FIXED_EXIT = "fixed_exit"
         const val EXIT_COUNTRY = "exit_country"
         const val ALLOW_LAN = "allow_lan"
         const val CAPTIVE_PORTAL = "captive_portal"
@@ -279,7 +309,7 @@ class Options(settingsDir: File) {
         const val SHARE_KEY = "share_key"
         val BOOLEAN_KEYS = listOf(
             ANTI_DPI, WHITELIST, SHARE, CUSTOM_ONLY, STRICT_UDP, STRICT_PRIVACY, DIRECT_BOOTSTRAP, ALLOW_LAN,
-            CAPTIVE_PORTAL, ADAPTIVE_BRIDGES, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED,
+            FIXED_EXIT, CAPTIVE_PORTAL, ADAPTIVE_BRIDGES, LAN_PROXY, LAN_PROXY_HOTSPOT_ONLY, BATTERY_ASKED,
         )
 
         fun isInteger(value: Any?): Boolean = value is Byte || value is Short || value is Int || value is Long

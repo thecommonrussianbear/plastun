@@ -90,13 +90,25 @@ The default profile splits routes. Russian routes and explicit direct domains ca
 
 ## Configuration
 
-- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **Сменить выходную ноду** sends `SIGNAL NEWNYM`; Tor does not guarantee a different exit IP. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
+- **Android.** Resources shows downloaded data and updates it on demand. Apps contains per-app routing rules. Settings contains custom bridges, anti-DPI and whitelist options, strict UDP, LAN access, captive-portal login bypass, adaptive bridge ordering, computer sharing, resource sources, and system information. Adaptive ordering uses recent bridge measurements and recorded Tor bootstrap outcomes. **Сменить выходную ноду** requests a new circuit and checks the observed Tor IP and country. For system-level fail-closed behavior, open Android's VPN settings from Settings and enable **Always-on VPN** together with **Block connections without VPN**.
 - **DEB.** In the Resources tab, press `U` to download updates or `E` to configure mirrors. System Proxy reads `${XDG_CONFIG_HOME:-~/.config}/plastun/sources.json`. TUN reads `/etc/plastun/sources.json`.
-- **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `E` to open settings or `U` to download updates.
+- **AppImage and EXE.** Settings and downloaded data are stored in `plastun-data` next to the executable. The AppImage uses a separate `plastun-system-data` directory when run as root. Press `4` for settings, `E` for mirrors or `U` to download updates.
 
 All builds combine the default VLESS subscriptions from igareck and zieng2 for whitelist mode. Bridge lists from igareck can also be fetched from Gitea, Bitbucket and SourceHut. Each part is fetched from its first working mirror. JaJaBiX is an additional fallback for the RunetFreedom rule-sets. The Tor Project bridge website and Telegram bot provide lines you can enter under custom bridges.
 
-Example desktop configuration:
+### Desktop settings controls
+
+On Windows, AppImage and Debian press **4 → Настройки**. Select a field with ↑/↓, Tab or Shift+Tab. Page Up and Page Down move through longer lists. A click activates a row in terminals with mouse support.
+
+- **Switches** — press Enter or Space to change a value. Change **Подключение** (TUN or System Proxy) while disconnected.
+- **Text and numbers** — press Enter and type directly in the highlighted field. Typing replaces the previous value. Move the cursor first to edit in place. Ctrl+U clears the field. Enter saves, Esc cancels.
+- **Прямые домены**, **Личные мосты** and **Приложения TUN** — open a list and select **Добавить** or an existing entry. Enter one value per row. Use an absolute executable path for an application. Space cycles its route through Tor, direct and blocked. In **Зеркала ресурсов**, choose the resource first. Removing the last URL restores its built-in sources.
+- **Delete** twice removes a selected list entry. Esc returns to the previous page. The shortcuts `I`, `C`, `B`, `O` and `E` select the interval, candidate count, bridges, obfuscated-only switch and mirrors.
+- **Debian system VPN** protects settings with sudo. Select a protected field and press Enter to unlock the page. The proxy profile has separate per-user settings.
+- **When changes take effect** — the two probe controls update the current session. Mirrors apply on the next resource download. For startup and routing policy changes, reconnect from the Network tab or press `R` in Debian settings.
+
+The application persists the settings automatically. The following desktop configuration is an optional reference for administrators.
+
 
 ```json
 {
@@ -111,6 +123,9 @@ Example desktop configuration:
   "allow_lan": true,
   "direct_domains": ["example.org", "пример.рф"],
   "exit_country": "",
+  "fixed_exit": true,
+  "exit_probe_count": 5,
+  "exit_probe_interval_minutes": 15,
   "applications": {
     "/usr/bin/example": "block"
   },
@@ -120,7 +135,7 @@ Example desktop configuration:
 }
 ```
 
-Leave `mirrors` empty to use the built-in sources. For custom `bridges.txt` and `whitelist-vless.txt`, **every listed URL is contacted** and valid results are combined in order, with duplicate lines removed. This changes desktop behavior for lists previously treated as fallback mirrors. Remove any backup URL you do not want queried routinely. For binary files, the first valid mirror wins. An invalid download leaves the existing file in place. Active sing-box instances watch validated local routing files and read atomic replacements without a TUN restart. Bridge and VLESS updates can be used while connected. Desktop policy settings apply on reconnect. Android applies ordinary routing edits while connected and applies a change to the privacy profile on reconnect. Switching “Только свои” or editing bridges in that mode requests an Android VPN reconnect. Check the connection status if Android blocks the restart. Desktop strict and ordinary connections use separate VLESS candidate files.
+Leave `mirrors` empty to use the built-in sources. For custom `bridges.txt` and `whitelist-vless.txt`, **every listed URL is contacted** and valid results are combined in order, with duplicate lines removed. This changes desktop behavior for lists previously treated as fallback mirrors. Remove any backup URL you do not want queried routinely. For binary files, the first valid mirror wins. An invalid download leaves the existing file in place. Active sing-box instances watch validated local routing files and read atomic replacements without a TUN restart. Bridge and VLESS updates can be used while connected. Desktop routing policies apply on reconnect. Android applies ordinary routing edits while connected and applies a change to the privacy profile on reconnect. Switching “Только свои” or editing bridges in that mode requests an Android VPN reconnect. Check the connection status if Android blocks the restart. Desktop strict and ordinary connections use separate VLESS candidate files.
 
 Existing settings and update history are read before writes and policy updates. A damaged file is left untouched. Generated Linux and Windows computer-sharing installers verify a pinned SHA-256 for the sing-box archive before unpacking or installing it.
 
@@ -138,15 +153,56 @@ The strict profile controls network routing. Bridge transports affect what the a
 Add a domain such as `example.org` to route it and its subdomains directly. Use bare hostnames. Internationalized domains are supported. The split profile gives explicitly assigned Tor and Block apps priority. In the strict profile, explicit direct domains are TCP exceptions for the tunnel as a whole, subject to attributed Block rules.
 
 - **Android.** Open **Settings → Защита и маршрутизация → Прямые домены**. Enter one domain per line and press **Сохранить домены**.
-- **Debian, AppImage and Windows.** Open Settings, press `E`, and fill the `direct_domains` array in `sources.json`. Reconnect to apply the new rules. On Debian the editor opens the configuration for the selected mode.
+- **Debian, AppImage and Windows.** Open **Настройки → Прямые домены → Добавить**, enter a domain and press Enter. Reconnect to apply the new rules.
 
 Remove all entries or use an empty array to clear your direct-domain rules.
 
-### Tor exit country
+### Tor exit mode and country
 
-On Android, open **Настройки → Страна выхода Tor**. On Debian, AppImage and Windows, press `E` in Settings and set `exit_country` in `sources.json` to a two-letter country code such as `"de"`. Use an empty string for automatic selection. The new country applies on reconnect. Automatic mode keeps the default RU and BY exclusions. Selecting one of those countries explicitly allows Tor to use exits there.
+On Android open **Настройки → Страна выхода Tor** and tap the mode button. On Debian, AppImage and Windows use **Настройки → Выход Tor** and **Страна выхода**. Enter a two-letter code or clear the field for automatic country selection. Reconnect after changing the mode or country.
 
-On Android, tap **Сменить выходную ноду** on the Network tab when connected. On desktop, press `N` on the Network tab. Debian TUN uses sudo to access the system Tor instance. Tor is asked for a fresh circuit for new connections and may pick the same exit IP. A country with few eligible exits can reduce speed or make some destinations unavailable. Direct traffic keeps its existing route.
+- **Fixed** (default, `"fixed_exit": true`). On first use Plastun tests candidates on this device and saves the winning relay fingerprint separately for each country preference, including the empty preference. Until a candidate passes, ordinary Tor exits are blocked. The first test retries after one minute if it finds no usable relay. Reconnects, restarts, bridge switches and health checks keep a saved fingerprint. If a saved exit is unavailable or blocks a destination, change it manually or switch modes.
+- **Automatic** (`"fixed_exit": false`). Tor can serve traffic within the country preference while the initial test runs. Plastun then selects one relay for the session and tests alternatives at the configured interval after each completed round or manual change (15 minutes by default). If the first selection fails it retries after one minute. Subsequent rounds test the current relay in addition to the requested candidates. A challenger needs at least **5 more points out of 100** to replace a working relay. If the current relay fails its test, the best successful challenger wins. With no successful alternative the current choice stays in place. Sleep or loss of connectivity can delay the next round. Automatic mode never overwrites a saved fixed choice.
+- **Country** applies in both modes. Use `"exit_country": "de"` for Germany or `""` for no country preference. RU and BY are excluded unless explicitly selected. Selecting automatic country leaves the mode unchanged.
+
+### Automatic exit check interval
+
+Set a whole number of minutes from **1 to 1440**. Existing installations default to **15 minutes**. Shorter intervals use more data and battery.
+
+- **Android** — open **Настройки → Страна выхода Tor**, select **Автоматический**, tap **Интервал проверки**, enter minutes and save. The running service recalculates the next check from the end of the last round. A check already in progress finishes normally.
+- **Debian, AppImage and Windows** — open **Настройки** with `4`. Press `I` for the automatic interval in minutes or `C` for the number of candidates. Type a number, press `Enter` to save or `Esc` to cancel. Both controls work without opening a file or reconnecting. In Debian system VPN mode saving requires sudo. Fields marked `sudo` are protected until unlocked.
+
+The desktop controls save the selected value for the next launch and update the running session. The new interval is measured from the end of the previous round. Shortening it can make a check due immediately. A running test finishes with its original candidates. If a Debian service does not acknowledge an update, the terminal reports that the setting was saved only.
+
+The interval only controls automatic exit comparisons. It leaves fixed exits, the initial one-minute retry, bridge checks, IP display and resource refresh timers unchanged. Rounds never overlap.
+
+### On-device exit tests
+
+Choose **Проверять нод** on Android or press `4` then `C` on desktop. Valid choices are **3, 5 (default) and 10**. A country with fewer eligible relays uses the available candidates. The new count takes effect on the next selection, including manual changes in fixed mode.
+
+1. Plastun filters running, valid exits by country using Tor’s local GeoIP database. It excludes the selected fingerprint from challengers and shortlists Stable relays first, then Fast, then higher estimated bandwidth. Ties are randomized.
+2. A separate Tor process uses the active bridge batch and its own control and SOCKS sockets. Candidates are tested sequentially with separate SOCKS credentials. The main Tor stays running. Exit tests and bridge probes share resources, so tests can temporarily slow other traffic. Progress shows the candidate number, leading speed and request time.
+3. Each relay must complete a small HTTPS request to Tor Check and three complete 57,609-byte downloads of the pinned GitHub test image listed in `shared/policy.json`. All requests go through the probe. A timeout, short download or request failure disqualifies that relay. Five successful candidates transfer about 864 kB of image data, or 1.04 MB with a sixth baseline, plus Tor startup, transport and HTTPS overhead. A round can take several minutes.
+4. The score gives up to 40 points for median transfer speed relative to the fastest candidate, 25 for consistency (shortest divided by longest download time), 20 for the small request (shortest time divided by this relay’s time) and 15 for completing every request. The small request includes circuit setup and HTTPS. These measurements estimate short-term performance through the test circuit. Real sites, the main circuit and long transfers can behave differently.
+
+Both modes use `ExitNodes` after selection. A relay can use multiple outgoing addresses. Reusing one relay makes activity easier to correlate across sites. Direct routes bypass Tor and onion services do not use an exit. The test endpoints can observe the requests from the tested relays.
+
+### Current Tor exit
+
+On Android, Debian, AppImage and Windows the Network screen shows the latest IP and country observed through Tor. The first check starts when Tor is ready. While connected, Plastun repeats the check about every five minutes and refreshes after changes of network or bridge, resume and manual exit rotation. The timer does not wake a sleeping device. A failed check clears the IP and retries after about a minute. Missing GeoIP data leaves the IP visible with an unknown country.
+
+The check contacts [Tor Check](https://check.torproject.org/api/ip) over Tor SOCKS only. It does not request a new circuit or change your selected country. The country comes from Tor’s local GeoIP data. The observed IP belongs to the check circuit. Before the first automatic selection, a browser can use another exit. Existing connections can keep an earlier exit in either mode. On Debian, the service shares the observation with the terminal through systemd StatusText. In system VPN mode other local accounts able to inspect that unit can see the exit IP and country.
+
+### Check a different exit IP
+
+On Android, tap **Сменить выходную ноду** on the Network tab when connected. On Debian, AppImage and Windows press `N` on the Network tab. Debian TUN uses sudo for access to the service and shows progress in the terminal while checking. The selected country and any direct routing exceptions stay unchanged.
+
+1. In both modes the button runs a fresh round of on-device tests, excluding the currently selected fingerprint. The fastest qualifying alternative by score is tried first, even when the old exit is faster. If none qualifies, the current choice stays in place. Allow an ongoing test to finish before requesting a manual change. Plastun checks the previous IP over HTTPS through the main Tor SOCKS endpoint using [Tor Check](https://check.torproject.org/api/ip). If the previous IP is unavailable, the request still proceeds and the result cannot confirm an IP change. There is no direct fallback.
+2. Each attempt uses a different tested relay in score order. In fixed mode the last applied fingerprint stays saved even if the IP check fails. In automatic mode the periodic schedule resumes after the request. In both modes Plastun asks Tor for new circuits with `SIGNAL NEWNYM`, waits 11 seconds and checks again. There are up to five attempts. Slow responses may take the total time beyond one minute. A control error stops the operation.
+3. **IP изменён** means the check saw a different IP. Plastun tries to avoid the last ten recorded addresses kept in memory. On the final attempt it accepts a previously seen address only if it differs from the initial one. An unchanged IP and a failed check have separate messages. Failed verification cannot undo a signal already sent.
+4. The result includes the previous and observed addresses and the country of the observed IP from Tor’s local GeoIP database (`GETINFO ip-to-country`). A missing entry is shown as unknown. No separate geolocation service receives the address. Only the manual button starts this verified rotation sequence.
+
+The result describes the test connection at that moment. Tor can use different circuits for different destinations or SOCKS identities. Existing TCP sessions may retain their old IP. Reopen a connection to test a particular site. Tor can reuse an exit, especially with a small set of exits in one country. The button cannot guarantee a new IP for every application.
 
 ### Adaptive bridges
 

@@ -7,6 +7,7 @@ Wants=plastun-resources.timer
 
 [Service]
 Type=exec
+NotifyAccess=main
 KillMode=mixed
 TimeoutStopSec=15s
 LoadCredential=bridges.txt:/etc/plastun/bridges.txt

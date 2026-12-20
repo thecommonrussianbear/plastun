@@ -69,11 +69,15 @@ def outputs():
                         "resources": desktop}.items():
         python += f"{name.upper()} = {pformat(value, width=100, sort_dicts=False)}\n"
     countries = POLICY["exit_country_codes"]
+    # Display names are generated from OpenJDK Russian locale data, no online lookup.
+    names = json.loads((ROOT / "shared/exit-country-names.json").read_text(encoding="utf-8"))
+    python += f"EXIT_COUNTRY_NAMES = {pformat(names, width=100)}\n"
     python += "EXIT_COUNTRY_CODES = (\n"
     for index in range(0, len(countries), 15):
         python += "    " + ", ".join(map(repr, countries[index:index + 15])) + ",\n"
     python += ")\n"
-    defaults = {**POLICY["defaults"], "direct_domains": [], "exit_country": "", "mirrors": {}}
+    defaults = {**POLICY["defaults"], "direct_domains": [], "exit_country": "", "exit_probe_count": 5,
+                "exit_probe_interval_minutes": 15, "mirrors": {}}
     # Keep accepting older settings files, but do not expose an Android-only switch.
     defaults.pop("captive_portal", None)
     return {

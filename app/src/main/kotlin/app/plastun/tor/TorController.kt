@@ -143,6 +143,17 @@ class TorController(private val context: Context, private val logFile: File) {
         true
     } ?: false
 
+    internal suspend fun exitConsensus(): String = call("GETINFO ns/all") { it.getInfo("ns/all") }.orEmpty()
+
+    internal suspend fun pinExit(id: String): Boolean = call("SETCONF ExitNodes") {
+        it.setConf(listOf("ExitNodes \$" + ExitPin.checked(id)))
+        it.signal("NEWNYM")
+        true
+    } ?: false
+
+    internal suspend fun exitCountry(ip: String): String? =
+        call("GETINFO exit country") { it.getInfo("ip-to-country/$ip") }
+
     /** Asks tor for its bootstrap phase directly, in case events were missed. */
     suspend fun pollBootstrap() {
         call("GETINFO status/bootstrap-phase") { it.getInfo("status/bootstrap-phase") }?.let { parseBootstrap(it) }

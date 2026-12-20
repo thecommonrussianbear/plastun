@@ -194,6 +194,10 @@ private fun HomeScreen(status: CoreStatus) {
                     Text("TOR", style = MaterialTheme.typography.titleSmall)
                     PixelProgress(status.torBootstrap)
                     Text("> ${status.torSummary.ifEmpty { "..." }}", style = MaterialTheme.typography.bodySmall)
+                    if (status.connected) {
+                        val label = status.exitLabel.ifEmpty { "проверяем…" }
+                        Text("Выход Tor (${if (status.fixedExit) "фикс." else "авто"}) · $label", style = MaterialTheme.typography.bodyMedium)
+                    }
                     if (status.phase == CorePhase.CONNECTING) {
                         Text("> российские сайты уже работают, зарубежные ждут Tor", style = MaterialTheme.typography.bodySmall)
                     }
@@ -238,15 +242,18 @@ private fun HomeScreen(status: CoreStatus) {
             )
         }
 
-        if (status.connected) {
+        if (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING) {
             PixelButton(
-                "Сменить выходную ноду",
+                if (status.changingExit) "Проверяем выход…" else "Сменить выходную ноду",
                 {
                     context.sendBroadcast(Intent(CoreService.ACTION_NEW_IDENTITY).setPackage(context.packageName))
-                    Toast.makeText(context, "Запрошена новая цепочка Tor. Выходной IP может совпасть.", Toast.LENGTH_SHORT).show()
                 },
                 Modifier.fillMaxWidth(),
+                enabled = !status.changingExit,
             )
+            if (status.exitMessage.isNotEmpty()) {
+                Text("Смена выхода · ${status.exitMessage}", style = MaterialTheme.typography.bodySmall)
+            }
         }
 
         PixelPanel("МАРШРУТЫ") {
@@ -766,6 +773,9 @@ private fun SourceEditor(settings: SourceSettings, name: String, label: String) 
 private fun ExitCountryPanel(paths: Paths) {
     val context = LocalContext.current
     val options = remember(paths) { Options(paths) }
+    var intervalMinutes by remember(paths) { mutableStateOf(options.exitProbeIntervalMinutes) }
+    var depth by remember(paths) { mutableStateOf(options.exitProbeCount) }
+    var fixed by remember(paths) { mutableStateOf(options.fixedExit) }
     var country by remember(paths) { mutableStateOf(options.exitCountry) }
     val countries = remember {
         val locale = Locale.forLanguageTag("ru")
@@ -778,6 +788,47 @@ private fun ExitCountryPanel(paths: Paths) {
     }
     val label = countries.first { it.first == country }.second
     PixelPanel("СТРАНА ВЫХОДА TOR") {
+        PixelButton(if (fixed) "Режим: фиксированный" else "Режим: автоматический", {
+            if (saveOption(context) { options.fixedExit = !fixed }) {
+                fixed = !fixed
+                Reconnector.settingsChanged(context, "Tor exit mode")
+            }
+        })
+        Text(if (fixed) "Нода сохраняется до ручной смены. Если она недоступна, смените её на главном экране."
+             else "Сравниваем выход с кандидатами через $intervalMinutes мин. после проверки. При улучшении IP может измениться.", style = MaterialTheme.typography.bodySmall)
+        if (!fixed) PixelButton("Интервал проверки · $intervalMinutes мин.", {
+            val field = android.widget.EditText(context).apply {
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                setText(intervalMinutes.toString())
+                selectAll()
+            }
+            val dialog = AlertDialog.Builder(context)
+                .setTitle("Интервал проверки выходных нод")
+                .setMessage("От 1 до 1440 минут. Частые проверки расходуют больше трафика и заряда.")
+                .setView(field)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .show()
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val minutes = field.text.toString().toIntOrNull()
+                if (minutes == null || minutes !in 1..1440) {
+                    field.error = "Введите число от 1 до 1440"
+                } else if (saveOption(context) { options.exitProbeIntervalMinutes = minutes }) {
+                    intervalMinutes = minutes
+                    context.sendBroadcast(Intent(CoreService.ACTION_EXIT_INTERVAL).setPackage(context.packageName))
+                    dialog.dismiss()
+                }
+            }
+        })
+        PixelButton("Проверять нод: $depth", {
+            val counts = listOf(3, 5, 10)
+            AlertDialog.Builder(context)
+                .setTitle("Число кандидатов для проверки")
+                .setSingleChoiceItems(counts.map { it.toString() }.toTypedArray(), counts.indexOf(depth)) { dialog, index ->
+                    dialog.dismiss()
+                    if (saveOption(context) { options.exitProbeCount = counts[index] }) depth = counts[index]
+                }.show()
+        })
         Text(label, style = MaterialTheme.typography.bodyMedium)
         PixelButton("Выбрать страну", {
             AlertDialog.Builder(context)

@@ -36,6 +36,7 @@ internal object SharedPolicy {
     val DEFAULT_EXCLUDED_EXIT_COUNTRIES = listOf("ru", "by")
     const val OBFUSCATED_ONLY = false
     const val CUSTOM_ONLY = false
+    const val FIXED_EXIT = true
     const val ANTI_DPI = true
     const val WHITELIST = false
     const val STRICT_UDP = false

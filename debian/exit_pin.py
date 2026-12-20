@@ -1,0 +1,175 @@
+"""Pin a single exit identity, independently of the bridge and SOCKS credentials."""
+import base64
+import ipaddress
+import re
+import secrets
+import subprocess
+import time
+from threading import Lock, Thread
+
+import resources
+from shared_policy import DEFAULT_EXCLUDED_EXIT_COUNTRIES
+
+# No usable exit before the first identity is selected from Tor's consensus.
+PENDING = "0" * 40
+
+
+def fingerprint(value):
+    if not re.fullmatch("[A-F0-9]{40}", value):
+        raise ValueError("Повреждён идентификатор выхода Tor")
+    return value
+
+
+def candidates(status, geoip, country, previous):
+    """Tor GETINFO ns/all has r,s records. Match its IPv4 addresses locally."""
+    exits = {}
+    ranks = {}
+    eligible = None
+    address = identity = None
+    for line in status.splitlines():
+        if line.startswith("r "):
+            eligible = None
+            address = identity = None
+            row = line.split()
+            try:
+                identity = base64.b64decode(row[2] + "=", validate=True).hex().upper()
+                address = int(ipaddress.IPv4Address(row[-3]))
+            except (IndexError, ValueError):
+                continue
+        elif line.startswith("s ") and address is not None:
+            flags = set(line.split())
+            if ({"Exit", "Running", "Valid"} <= flags and not {"BadExit", "MiddleOnly"} & flags
+                    and len(identity) == 40 and identity not in (previous, PENDING)):
+                exits.setdefault(address, []).append(identity)
+                eligible = identity
+                ranks[identity] = ("Stable" in flags, "Fast" in flags, 0)
+            address = None
+        elif line.startswith("w ") and eligible is not None:
+            fields = line.split()
+            value = next((v[10:] for v in fields if v.startswith("Bandwidth=")), "")
+            if "Unmeasured=1" not in fields and re.fullmatch("[0-9]{1,10}", value):
+                ranks[eligible] = (*ranks[eligible][:2], int(value))
+            eligible = None
+    if not exits:
+        return []
+    result = []
+    remaining = sorted(exits, reverse=True)
+    with geoip.open(encoding="ascii", errors="replace") as ranges:
+        for line in ranges:
+            if not remaining:
+                break
+            fields = line.strip().split(",")
+            if len(fields) != 3 or not all(item.isdecimal() for item in fields[:2]):
+                continue
+            start, end, code = int(fields[0]), int(fields[1]), fields[2].lower()
+            while remaining and remaining[-1] <= end:
+                ip = remaining.pop()
+                if ip >= start and re.fullmatch("[a-z]{2}", code) and (
+                        code == country if country else code not in DEFAULT_EXCLUDED_EXIT_COUNTRIES):
+                    result.extend(exits[ip])
+    secrets.SystemRandom().shuffle(result)
+    return sorted(result, key=ranks.__getitem__, reverse=True)
+
+
+class ExitPin:
+    def __init__(self, state, geoip, country, fixed=True):
+        self.fixed = fixed
+        self.lock = Lock()
+        self.stopped = False
+        self.country = resources.normalize_exit_country(country)
+        self.geoip = geoip
+        self.path = state / f"exit-{self.country or 'any'}.id"
+        try:
+            self.current = fingerprint(self.path.read_text(encoding="ascii").strip()) if fixed else PENDING
+        except FileNotFoundError:
+            self.current = PENDING
+        self.test = None
+        self.count = 5
+        self.interval_seconds = 15 * 60
+        self.worker = None
+        self.schedule_lock = Lock()
+        self.last_finished = None
+        self.next_try = 0
+        self.error = ""
+
+    def choices(self, control):
+        with control() as command:
+            status = command("GETINFO ns/all")
+        return candidates(status, self.geoip, self.country, self.current)
+
+    def tested(self, control, report, compare=False):
+        pool = self.choices(control)[:self.count]
+        if not pool:
+            return []
+        if self.test is None:
+            raise ValueError("Не настроена проверка нод")
+        baseline = self.current if compare and self.current != PENDING else None
+        if baseline:
+            pool.append(baseline)
+        return self.test(pool, report, baseline)
+
+    def install(self, control, selected):
+        if self.stopped:
+            raise OSError("Отключено")
+        fingerprint(selected)
+        previous = self.current
+        with control() as command:
+            command("SETCONF ExitNodes=$" + selected)
+            try:
+                if self.fixed:
+                    resources.save(self.path, selected.encode("ascii"))
+            except OSError:
+                command("SETCONF ExitNodes=$" + previous)
+                raise
+            self.current = selected
+            self.error = ""
+            self.schedule_next()
+            command("SIGNAL NEWNYM")
+
+    def schedule_next(self):
+        with self.schedule_lock:
+            self.last_finished = time.monotonic()
+            self.next_try = self.last_finished + (60 if self.current == PENDING else self.interval_seconds)
+
+    def update_option(self, key, value):
+        resources.validate_probe_option(key, value)
+        with self.schedule_lock:
+            if key == resources.PROBE_COUNT:
+                self.count = value
+            else:
+                self.interval_seconds = value * 60
+                if not self.fixed and self.current != PENDING and self.last_finished is not None:
+                    self.next_try = self.last_finished + self.interval_seconds
+
+    def bootstrap(self, control):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.stopped or self.fixed and self.current != PENDING:
+                return
+            pool = self.tested(control, lambda message: setattr(self, "error", message), compare=True)
+            if not pool:
+                self.error = "Нет проверенных выходов Tor. Повторим проверку." if self.current == PENDING else ""
+            elif pool[0] != self.current:
+                self.install(control, pool[0])
+            else:
+                self.error = ""
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            self.error = "Ожидание списка выходов Tor…" if self.current == PENDING else ""
+        finally:
+            self.schedule_next()
+            self.lock.release()
+
+    @property
+    def busy(self):
+        return self.lock.locked() or self.worker is not None and self.worker.is_alive()
+
+    def tick(self, control, now):
+        if self.stopped or self.fixed and self.current != PENDING:
+            return
+        with self.schedule_lock:
+            if now < self.next_try or self.busy:
+                return
+            self.next_try = now + 15
+        self.worker = Thread(target=self.bootstrap, args=(control,), daemon=True)
+        self.worker.start()

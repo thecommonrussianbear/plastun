@@ -1,6 +1,7 @@
 {
   "obfuscated_only": false,
   "custom_only": false,
+  "fixed_exit": true,
   "anti_dpi": true,
   "whitelist": false,
   "strict_udp": false,
@@ -10,5 +11,7 @@
   "adaptive_bridges": true,
   "direct_domains": [],
   "exit_country": "",
+  "exit_probe_count": 5,
+  "exit_probe_interval_minutes": 15,
   "mirrors": {}
 }

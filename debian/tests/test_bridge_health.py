@@ -417,6 +417,7 @@ class BridgeHealthTests(unittest.TestCase):
                 ]
                 config = run.tor_config(work, work, ["192.0.2.1:443"], "/bin/false", work,
                                         listeners=listeners).replace("ClientTransportPlugin ", "# ")
+                (work / "geoip").write_text("0,4294967295,DE\n")
                 config += "DisableNetwork 1\n"
                 path = work / "torrc"
                 path.write_text(config)
@@ -439,7 +440,34 @@ class BridgeHealthTests(unittest.TestCase):
                 with run.tor_control(work / "control.authcookie", port_address(actual)) as check:
                     self.assertIn("PID", check("GETINFO process/pid").upper())
                 if name == "probe":
+                    main = root / "main"
+                    def probe_control():
+                        return run.tor_control(work / "control.authcookie", port_address(actual))
+                    def main_control():
+                        return run.tor_control(main / "control.authcookie", port_address(main / "port"))
+                    with main_control() as command:
+                        command("SETCONF ExitNodes=$" + "AB"*20)
+                    ids = ["01"*20, "02"*20, "03"*20]
+                    def download(*args, **kwargs):
+                        with main_control() as main_check:
+                            self.assertIn("ExitNodes=$" + "AB"*20, main_check("GETCONF ExitNodes"))
+                        with probe_control() as probe_check:
+                            self.assertIn("ExitNodes=$" + ids[(mock.call_count-1)//4], probe_check("GETCONF ExitNodes"))
+                        return .1
+                    with patch.object(health, "measure", side_effect=download) as mock:
+                        result = run.test_exits(ids, "isolated", probe_control, Event(), lambda _: None, "")
+                    self.assertEqual(ids, result)
+                    self.assertEqual(12, mock.call_count)
                     stop()
             main = root / "main"
+            def control():
+                return run.tor_control(main / "control.authcookie", port_address(main / "port"))
+            self.assertEqual("Германия · DE", run.exit_country(control, "8.8.8.8"))
+            with control() as check:
+                for identifier in ("0" * 40, "AB" * 20, "12" * 20):
+                    self.assertEqual("OK", check("SETCONF ExitNodes=$" + identifier))
+                    self.assertIn("ExitNodes=$" + identifier, check("GETCONF ExitNodes"))
+                    self.assertEqual("OK", check("SIGNAL NEWNYM"))
+                    self.assertIn("ExitNodes=$" + identifier, check("GETCONF ExitNodes"))
             with run.tor_control(main / "control.authcookie", port_address(main / "port")) as check:
                 self.assertIn("PID", check("GETINFO process/pid").upper())

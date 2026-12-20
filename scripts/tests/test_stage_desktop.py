@@ -19,7 +19,7 @@ class StageDesktopTests(unittest.TestCase):
             root = Path(temporary)
             stage_core(root / "service", portable=False)
             stage_core(root / "portable", portable=True)
-            for name in ("resources.py", "bridge_health.py", "shared_policy.py", "vless.py"):
+            for name in ("settings_ui.py", "resources.py", "exit_pin.py", "bridge_health.py", "shared_policy.py", "vless.py"):
                 self.assertEqual((root / "service" / name).read_bytes(),
                                  (root / "portable" / name).read_bytes())
             self.assertEqual((root / "service/run").read_bytes(),
@@ -27,6 +27,38 @@ class StageDesktopTests(unittest.TestCase):
             subprocess.run([sys.executable, "-c", "import core, resources; assert resources.RESOURCES"],
                            cwd=root / "portable", check=True)
 
+
+    def test_portable_live_editor_keeps_connection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage_core(root, portable=True)
+            subprocess.run([sys.executable, "-c", r"""
+import curses, json, runpy
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+client = runpy.run_path("plastun.py")
+app = client["Application"].__new__(client["Application"])
+app.config = Path("sources.json")
+app.pin = client["core"].ExitPin(Path("."), Path("geoip"), "", False)
+app.pin.current = "AB"*20
+app.progress, app.mode = 100, "proxy"
+app.children = [object()]
+app.exit_status = app.message = ""
+app.exit_label = "192.0.2.2"
+app.tick = MagicMock()
+app.stop = MagicMock()
+app.start = MagicMock()
+screen = MagicMock()
+screen.getmaxyx.return_value = (18, 50)
+screen.get_wch.side_effect = map(ord, "4i7\nc10\ni2\x1bq")
+with patch.object(curses, "has_colors", return_value=False):
+    client["interface"](screen, app)
+assert app.pin.count == 10 and app.pin.interval_seconds == 420
+assert app.pin.current == "AB"*20 and app.tick.call_count > 10
+assert json.loads(app.config.read_text()) == {"exit_probe_count":10,"exit_probe_interval_minutes":7}
+app.stop.assert_not_called()
+app.start.assert_not_called()
+"""], cwd=root, check=True)
 
     def test_windows_sing_box_config_argument_is_relative(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,11 +126,15 @@ assert app.reconnect_at is None
             stage_core(root, portable=True)
             subprocess.run([sys.executable, "-c", """
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import runpy
 client = runpy.run_path("plastun.py")
 app = client["Application"].__new__(client["Application"])
+app.pin = None
 app.control_port = 45550
+app.tor_port = 45551
+app.exit_worker = None
+app.exit_history = []
 calls = []
 
 @contextmanager
@@ -110,10 +146,14 @@ def control(cookie, address):
         return "PROGRESS=100" if command.startswith("GETINFO") else "OK"
     yield exchange
 
-with patch.object(client["core"], "tor_control", control):
+with patch.object(client["core"], "tor_control", control), patch.object(
+        client["core"], "exit_ip", side_effect=["192.0.2.1", "192.0.2.2"]) as fetch, patch.dict(
+        app.change_exit.__globals__, Event=lambda: Mock(wait=lambda _: False, is_set=lambda: False)):
     app.change_exit()
-assert calls == ["GETINFO status/bootstrap-phase", "SIGNAL NEWNYM"]
-assert "IP может совпасть" in app.message
+    app.exit_worker.join(2)
+assert calls == ["GETINFO status/bootstrap-phase", "SIGNAL NEWNYM", "GETINFO ip-to-country/192.0.2.2"]
+assert "IP изменён" in app.exit_status
+assert fetch.call_args.args == ("socks5h://127.0.0.1:45551",)
 """], cwd=root, check=True)
 
     def test_windows_tor_runtime_escapes_only_non_ascii_paths(self):

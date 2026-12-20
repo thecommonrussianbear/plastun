@@ -3,6 +3,9 @@
 
 from contextlib import contextmanager
 import errno
+import ipaddress
+import resources
+from exit_pin import ExitPin, PENDING, fingerprint
 import json
 import os
 from pathlib import Path
@@ -13,12 +16,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread, Event
 import time
 
 from bridge_health import (
     BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, downloaded_bridge_reader, measure_candidate, network_profile,
 )
-from shared_policy import DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
+from shared_policy import EXIT_COUNTRY_NAMES, DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
 from vless import outbound
 from resources import (
     TRANSPORTS, bridge_lines, cache_file, normalize_exit_country, proxy_config_dir,
@@ -217,7 +221,7 @@ def bridge_plan(custom, bundled, options, history_path):
 
 
 def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None,
-               listeners=None, *, exit_country=""):
+               listeners=None, *, exit_country="", pin=None, initial=None):
     ipv4 = cache_file(updated, "tor/geoip") if updated is not None else geoip / "geoip"
     ipv6 = cache_file(updated, "tor/geoip6") if updated is not None else geoip / "geoip6"
     proxy_options = []
@@ -231,6 +235,10 @@ def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport
                      f"CookieAuthFile {runtime / 'control.authcookie'}"]
     country = normalize_exit_country(exit_country)
     exit_options = [f"ExitNodes {{{country}}}"] if country else []
+    if initial is not None:
+        exit_options = ["ExitNodes $" + fingerprint(initial)]
+    elif pin is not None and (pin.fixed or pin.current != PENDING):
+        exit_options = ["ExitNodes $" + fingerprint(pin.current)]
     excluded = [f"{{{code}}}" for code in DEFAULT_EXCLUDED_EXIT_COUNTRIES if code != country]
     if excluded:
         exit_options.append("ExcludeExitNodes " + ",".join(excluded))
@@ -291,6 +299,19 @@ def control_exchange(connection, reader, line):
         answer = reader.readline(8192).decode().rstrip("\r\n")
         if not answer.startswith("250") or len(answer) < 4:
             raise OSError("Tor control command failed")
+        if answer.startswith("250+ns/all=") and line == "GETINFO ns/all":
+            for _ in range(250000):
+                row = reader.readline(8192)
+                if row == b".\r\n":
+                    break
+                if not row.endswith(b"\r\n"):
+                    raise OSError("Incomplete Tor status")
+                reply.append(row[:-2].decode("ascii"))
+            else:
+                raise OSError("Tor status too large")
+            continue
+        if line == "GETINFO ns/all" and answer == "250 OK":
+            return "\n".join(reply)
         reply.append(answer[4:])
         if answer[3] == " ":
             return " ".join(reply)
@@ -322,19 +343,256 @@ def request_newnym(control):
         command("SIGNAL NEWNYM")
 
 
+def exit_ip(socks):
+    if not socks or not socks.startswith("socks5h://"):
+        raise ValueError("Tor SOCKS unavailable")
+    reply = subprocess.run([
+        resources.CURL, "--disable", "--silent", "--fail", "--proto", "=https",
+        "--proxy", socks, "--noproxy", "", "--proxy-user", "plastun-exit:update",
+        "--max-time", "12", "--max-filesize", "4096", "--header", "Cache-Control: no-cache",
+        "--url", "https://check.torproject.org/api/ip",
+    ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=14,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    value = json.loads(reply.stdout)
+    if not isinstance(value, dict) or value.get("IsTor") is not True:
+        raise ValueError("Tor exit not verified")
+    ip = value.get("IP")
+    if not isinstance(ip, str) or "%" in ip:
+        raise ValueError("Invalid IP")
+    address = ipaddress.ip_address(ip)
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def exit_country(control, ip):
+    try:
+        with control() as command:
+            key = "ip-to-country/" + ip
+            answer = command("GETINFO " + key)
+            code = answer.removeprefix(key + "=").split()[0]
+            if re.fullmatch("[a-zA-Z]{2}", code) and answer.startswith(key + "="):
+                code = code.upper()
+                if code in EXIT_COUNTRY_NAMES:
+                    return f"{EXIT_COUNTRY_NAMES[code]} · {code}"
+    except (OSError, IndexError, UnicodeError):
+        pass
+    return "страна неизвестна"
+
+
+class ExitMonitor:
+    """One read-only check at a time. Discard results after route changes."""
+    def __init__(self, control, socks):
+        self.control = control
+        self.socks = socks
+        self.route = None
+        self.next_check = 0
+        self.label = ""
+        self.worker = None
+        self.result = None
+
+    def check(self, ticket):
+        try:
+            ip = exit_ip(self.socks)
+            country = exit_country(self.control, ip)
+            interval = 60 if country == "страна неизвестна" else 300
+            self.result = ticket, f"{ip} · {country}", interval
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.result = ticket, "IP и страна неизвестны", 60
+
+    def tick(self, route, now):
+        if self.route != route:
+            self.route = route
+            self.next_check = 0
+            self.label = ""
+            self.ticket = object()
+        if route is None:
+            return ""
+        if self.worker is not None and not self.worker.is_alive():
+            if self.result and self.result[0] is self.ticket:
+                _, self.label, interval = self.result
+                self.next_check = now + interval
+            self.worker = self.result = None
+        if self.worker is None and now >= self.next_check:
+            self.worker = Thread(target=self.check, args=(self.ticket,), daemon=True)
+            try:
+                self.worker.start()
+            except RuntimeError:
+                self.worker = None
+                self.label = "IP и страна неизвестны"
+                self.next_check = now + 60
+        return self.label or "Проверяем IP и страну…"
+
+
+def rotate_exit(control, socks, history, report, wait, pin=None):
+    if pin is None:
+        return _rotate(control, socks, history, report, wait, None)
+    if not pin.lock.acquire(blocking=False):
+        return "Дождитесь завершения проверки нод"
+    try:
+        return _rotate(control, socks, history, report, wait, pin)
+    finally:
+        pin.schedule_next()
+        pin.lock.release()
+
+
+def _rotate(control, socks, history, report, wait, pin):
+    # Only a manual action performs these HTTPS checks. No direct fallback.
+    def read():
+        try:
+            return exit_ip(socks)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def remember(ip):
+        history[:] = [item for item in history if item != ip][-9:] + [ip]
+
+    report("Проверяем исходный IP Tor…")
+    before = read()
+    if before:
+        remember(before)
+    if pin is not None:
+        try:
+            choices = pin.tested(control, report)[:5]
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            return "Проверка нод недоступна. Выход сохранён."
+        if not choices:
+            return "Нет проверенных альтернатив. Выход сохранён."
+    else:
+        choices = [None] * 5
+    for attempt, selected in enumerate(choices, 1):
+        if wait(0):
+            return "Отменено"
+        report(f"{before or 'IP неизвестен'} · смена выхода {attempt}/{len(choices)}…")
+        try:
+            if pin is not None:
+                pin.install(control, selected)
+            else:
+                request_newnym(control)
+        except (OSError, RuntimeError, UnicodeError):
+            return "Tor не принял запрос. Смена IP не подтверждена."
+        if wait(11):
+            return "Отменено"
+        current = read()
+        if current and current != before and (current not in history or attempt == len(choices)):
+            if not before:
+                remember(current)
+                return f"Выход Tor · {current} ({exit_country(control, current)}) · старый IP неизвестен"
+            country = exit_country(control, current)
+            remember(current)
+            return f"IP изменён · {before} → {current} ({country}) · {attempt}/{len(choices)}"
+    if current and current == before:
+        return f"IP прежний · {before} ({exit_country(control, before)}) · {len(choices)}"
+    return "Не удалось проверить IP. Нода закреплена, нажмите N для смены." if pin else "Не удалось проверить новый IP Tor · 5/5"
+
+
 def newnym_cli(mode):
     if mode == "proxy":
         runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "plastun-proxy"
     else:
         runtime = Path("/run/plastun")
 
-    def control():
-        return tor_control(runtime / "control.authcookie", str(runtime / "control.sock"))
-
     try:
-        request_newnym(control)
-    except (KeyError, OSError, RuntimeError) as error:
-        raise SystemExit(f"Не удалось запросить новую цепочку Tor: {error}") from None
+        history = [] if sys.stdin.isatty() else json.loads(sys.stdin.readline(1024) or "[]")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(780)
+            client.connect(str(runtime / "rotate.sock"))
+            client.sendall(json.dumps(history).encode() + b"\n")
+            with client.makefile("rb") as reader:
+                for line in reader:
+                    message, recent = json.loads(line)
+                    if recent is None:
+                        print(message, file=sys.stderr, flush=True)
+                    else:
+                        print(message if sys.stdin.isatty() else json.dumps([message, recent]))
+                        return
+        raise OSError("Служба завершила запрос")
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Не удалось проверить выход Tor: {error}") from None
+
+
+def probe_option_cli(mode, key, number):
+    if mode == "vpn":
+        runtime = Path("/run/plastun")
+        path = Path("/etc/plastun/sources.json")
+    else:
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "plastun-proxy" if os.environ.get("XDG_RUNTIME_DIR") else None
+        path = proxy_config_dir() / "sources.json"
+    value = int(number)
+    resources.save_probe_option(path, key, value)
+    if runtime is None:
+        print("saved")
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3)
+            client.connect(str(runtime / "probe-options.sock"))
+            client.sendall(json.dumps([key, value]).encode() + b"\n")
+            if client.recv(1) != b"1":
+                raise OSError("Нет подтверждения")
+    except OSError:
+        print("saved")
+    else:
+        print("applied")
+
+
+def serve_probe_options(runtime, pin, stop):
+    # Separate from the rotation socket, which may be busy for several minutes.
+    path = runtime / "probe-options.sock"
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen(1)
+        listener.settimeout(1)
+        while not stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except socket.timeout:
+                continue
+            try:
+                with client, client.makefile("rb") as reader:
+                    client.settimeout(2)
+                    request = json.loads(reader.readline(128))
+                    if isinstance(request, list) and len(request) == 2:
+                        pin.update_option(*request)
+                        client.sendall(b"1")
+            except (OSError, ValueError):
+                continue
+
+
+def serve_rotation(runtime, control, socks, pin, stop):
+    # The service owns both Tor and its private state (including systemd DynamicUser).
+    # The terminal can request rotation, never supply a path, command or fingerprint.
+    path = runtime / "rotate.sock"
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen(1)
+        listener.settimeout(1)
+        while not stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except socket.timeout:
+                continue
+            try:
+                with client, client.makefile("rb") as reader:
+                    client.settimeout(3)
+                    history = json.loads(reader.readline(1024))
+                    if not isinstance(history, list) or len(history) > 10 or not all(
+                            isinstance(ip, str) and len(ip) <= 45 for ip in history):
+                        continue
+
+                    def send(message, recent=None):
+                        client.sendall(json.dumps([message, recent]).encode() + b"\n")
+
+                    if pin and (pin.fixed and pin.current == PENDING or pin.busy):
+                        send("Дождитесь выбора выхода Tor", history)
+                        continue
+                    result = rotate_exit(control, socks, history, send, stop.wait, pin)
+                    (runtime / "exit-refresh").touch()
+                    send(result, history)
+            except (ValueError, OSError):
+                continue
 
 
 def reset_tor_network(control):
@@ -385,7 +643,7 @@ def promote_bridge(control, batches, index, candidate):
     return len(before)
 
 
-def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False, main_socks=None):
+def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False, main_socks=None, benchmark=None):
     """Run only the candidate in a separate Tor instance, without touching sing-box."""
     with tempfile.TemporaryDirectory(prefix="b-", dir=runtime) as temporary:
         work = Path(temporary)
@@ -424,7 +682,90 @@ def probe_bridge(bridge, cancel, runtime, start, render, tcp_loopback=False, mai
                 cancel.wait(0.5)
             else:
                 return None
+            if benchmark:
+                return benchmark(socks, lambda: tor_control(cookie, address))
             return measure_candidate(socks, main_socks, cancel)
+
+
+def rank_samples(samples, baseline=None):
+    # Each survivor passed all requests. Durations in seconds, lower is better.
+    if not samples:
+        return []
+    best_time = min(times[1] for _, times, _ in samples)
+    best_latency = min(latency for _, _, latency in samples)
+
+    def score(row):
+        _, times, latency = row
+        return (40 * best_time / times[1] + 25 * times[0] / times[2]
+                + 20 * best_latency / latency + 15)
+    ordered = sorted(samples, key=score, reverse=True)
+    previous = next((row for row in ordered if row[0] == baseline), None)
+    if previous and score(ordered[0]) < score(previous) + 5:
+        ordered.remove(previous)
+        ordered.insert(0, previous)
+    return ordered
+
+
+def test_exits(ids, socks, control, cancel, report, country, baseline=None):
+    from bridge_health import measure, BRIDGE_CHECKS
+    size = BRIDGE_CHECKS["download_bytes"]
+    samples = []
+    leader = ""
+    for index, relay in enumerate(ids, 1):
+        if cancel.is_set():
+            return []
+        prefix = f"Проверка нод · {country.upper() or 'все страны'} · {index}/{len(ids)}"
+        report(prefix + leader)
+        try:
+            with control() as command:
+                command("SETCONF ExitNodes=$" + fingerprint(relay))
+                command("SIGNAL NEWNYM")
+        except OSError:
+            continue
+        # New SOCKS isolation group even if Tor rate-limits NEWNYM.
+        identity = secrets.token_hex(16)
+        latency = measure(socks, BRIDGE_CHECKS["health_urls"][0], 0, cancel, identity=identity)
+        if not latency or latency <= 0:
+            continue
+        times = []
+        for _ in range(3):
+            elapsed = measure(socks, BRIDGE_CHECKS["download_url"], size, cancel, identity=identity)
+            if not elapsed or elapsed <= 0:
+                break
+            times.append(elapsed)
+        if len(times) == 3:
+            samples.append((relay, sorted(times), latency))
+            _, best, delay = rank_samples(samples)[0]
+            leader = f" · лидер {size * 8 / best[1] / 1e6:.2f} Мбит/с · {delay * 1000:.0f} мс"
+            report(prefix + leader)
+    return [] if cancel.is_set() else [item[0] for item in rank_samples(samples, baseline)]
+
+
+def configure_exit_tests(pin, checks, runtime, start, render, tcp=False):
+    if pin is None:
+        return
+    pin.count = checks.policy["exit_probe_count"]
+    pin.interval_seconds = checks.policy["exit_probe_interval_minutes"] * 60
+
+    def test(ids, report, baseline):
+        cancel = checks.cancel
+        active = checks.active_batch
+        if not active or cancel.is_set():
+            return []
+        checks.testing_exits = True
+        checks.cancel_probe()
+        try:
+            report("Запуск отдельного Tor для проверки нод…")
+            def benchmark(socks, control):
+                return test_exits(ids, socks, control, cancel, report, pin.country, baseline)
+            def render_first(work, batch, listeners):
+                return render(work, batch, listeners, ids[0])
+            result = probe_bridge(active, cancel, runtime, start, render_first, tcp_loopback=tcp,
+                                  benchmark=benchmark)
+            return [] if cancel.is_set() or active != checks.active_batch else result or []
+        finally:
+            checks.testing_exits = False
+    pin.test = test
 
 
 def check_proxy_port():
@@ -466,14 +807,14 @@ def stop_children(children):
         child.wait(timeout=2)
 
 
-def notify_ready(address):
+def notify_systemd(address, payload):
     if not address:
         raise RuntimeError("Systemd notification socket is missing")
     if address.startswith("@"):
         address = "\0" + address[1:]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
         connection.settimeout(2)
-        connection.sendto(b"READY=1", address)
+        connection.sendto(payload, address)
 
 
 def run():
@@ -502,6 +843,7 @@ def run():
         sources = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
     updated = state / "resources"
     policy = settings(sources)
+    pin = ExitPin(state, cache_file(updated, "tor/geoip"), policy["exit_country"], policy["fixed_exit"])
     vless = []
     if policy.get("whitelist", False):
         subscription = cache_file(updated, "whitelist-vless.txt")
@@ -521,7 +863,7 @@ def run():
     batches, candidates = bridge_plan(custom, bundled, policy, history_path)
     torrc = runtime / "torrc"
     torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy,
-                                  exit_country=policy["exit_country"]),
+                                  exit_country=policy["exit_country"], pin=pin),
                      encoding="utf-8")
     config = runtime / "sing-box.json"
     ipv6 = has_ipv6()
@@ -546,9 +888,9 @@ def run():
         finally:
             stop_children([child])
 
-    def render_probe(work, bridge, listeners):
-        return tor_config(work, work, [bridge], LIB / "lyrebird", RESOURCES / "tor",
-                          updated, transport_proxy, listeners, exit_country=policy["exit_country"])
+    def render_probe(work, bridge, listeners, initial=None):
+        return tor_config(work, work, bridge if isinstance(bridge, tuple) else [bridge], LIB / "lyrebird", RESOURCES / "tor",
+                          updated, transport_proxy, listeners, exit_country=policy["exit_country"], pin=pin, initial=initial)
 
     def probe(candidate, cancel, main_socks):
         return probe_bridge(candidate, cancel, runtime, start_probe, render_probe, main_socks=main_socks)
@@ -559,6 +901,8 @@ def run():
                           custom=own, refresh=refresh,
                           reject_transport=(lambda: reject_vless_trial(vless_feed)) if vless_feed else None)
     recovery_updater = None
+    configure_exit_tests(pin, checks, runtime, start_probe, render_probe)
+    stop_rotation = Event()
     try:
         if stopping:
             return
@@ -605,7 +949,7 @@ def run():
             subprocess.run([LIB / "desktop-proxy", "enable", str(PROXY_PORT)], check=True, timeout=4)
             if stopping:
                 return
-            notify_ready(notify_socket)
+            notify_systemd(notify_socket, b"READY=1")
         index, progress, since = 0, -1, time.monotonic()
         next_sample = since
         generation = 0
@@ -613,9 +957,38 @@ def run():
         def control():
             return tor_control(runtime / "control.authcookie", str(runtime / "control.sock"))
 
+        monitor = ExitMonitor(control, checks.main_socks)
+        Thread(target=serve_probe_options, args=(runtime, pin, stop_rotation), daemon=True).start()
+        Thread(target=serve_rotation, args=(runtime, control, checks.main_socks, pin, stop_rotation),
+               daemon=True).start()
+        published = None
+        marker = runtime / "exit-refresh"
+        try:
+            marker.touch()
+        except OSError:
+            pass
         while not stopping and all(child.poll() is None for child in children):
             now = time.monotonic()
-            unhealthy = checks.tick(progress >= 100, generation, batches[index])
+            if checks.active_batch and (progress >= 100 or pin.fixed and progress >= 75):
+                pin.tick(control, now)
+            unhealthy = checks.tick(progress >= 100 and not (pin.fixed and pin.current == PENDING), generation, batches[index])
+            try:
+                revision = marker.stat().st_mtime_ns
+            except OSError:
+                revision = 0
+            ready = progress >= 100 and checks.profile and checks.outage is None and not checks.failures
+            ready = ready and (not pin.fixed or pin.current != PENDING)
+            label = monitor.tick((checks.epoch, revision, pin.current) if ready else None, now)
+            label = ("Фикс. · " if pin.fixed else "Авто · ") + (label or pin.error or "нет связи · N сменить")
+            if pin.error and pin.error not in label:
+                label += " | " + pin.error
+            label += f" [probes={pin.count},{pin.interval_seconds // 60}]"
+            if notify_socket and label != published:
+                try:
+                    notify_systemd(notify_socket, ("STATUS=Tor · " + (label or "ожидание")).encode())
+                    published = label
+                except OSError:
+                    pass
             if unhealthy and checks.needs_reset():
                 if not policy["strict_privacy"]:
                     raise RuntimeError("Tor still unreachable after three recovery rounds")
@@ -662,6 +1035,8 @@ def run():
         if not stopping:
             raise
     finally:
+        pin.stopped = True
+        stop_rotation.set()
         checks.close()
         stop_children([verifier] if verifier is not None else children)
         if recovery_updater is not None:
@@ -671,6 +1046,13 @@ def run():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-build"]:
         check_build()
+    elif sys.argv[1:2] == ["--probe-option"]:
+        if len(sys.argv) != 5 or sys.argv[2] not in ("vpn", "proxy"):
+            raise SystemExit(2)
+        try:
+            probe_option_cli(*sys.argv[2:])
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(str(error)) from None
     elif sys.argv[1:] in (["--newnym", "proxy"], ["--newnym", "vpn"]):
         newnym_cli(sys.argv[2])
     else:

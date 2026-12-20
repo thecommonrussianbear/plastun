@@ -1,5 +1,6 @@
 package app.plastun.vpn
 
+import java.io.IOException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.plastun.BuildConfig
+import app.plastun.tor.ExitRotation
+import app.plastun.tor.ExitPin
 import app.plastun.ComponentInfo
 import app.plastun.MainActivity
 import app.plastun.R
@@ -102,7 +105,7 @@ class CoreService : VpnService() {
     }
 
     private data class ConnectOptions(
-        val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean, val customOnly: Boolean,
+        val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean, val customOnly: Boolean, val fixedExit: Boolean,
     )
 
     private val privateRouting get() = connectOptions?.strictPrivacy == true
@@ -111,7 +114,155 @@ class CoreService : VpnService() {
     @Volatile
     private var connectOptions: ConnectOptions? = null
 
-    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi || strictPrivacy, whitelistMode, exitCountry, strictPrivacy, customBridgesOnly)
+    private fun Options.Snapshot.connectOptions() = ConnectOptions(antiDpi || strictPrivacy, whitelistMode, exitCountry, strictPrivacy, customBridgesOnly, fixedExit)
+
+    @Volatile private var pin: ExitPin? = null
+
+    private var exitTransports: Map<String, String> = emptyMap()
+    @Volatile private var lastExitTest: Long? = null
+    @Volatile private var exitIntervalMs = 15 * 60_000L
+
+    private fun refreshExitInterval() {
+        exitIntervalMs = options.exitProbeIntervalMinutes * 60_000L
+    }
+
+    private fun exitTestDue(selection: ExitPin): Boolean {
+        val last = lastExitTest ?: return true
+        val interval = if (selection.current == ExitPin.PENDING) 60_000L else exitIntervalMs
+        return SystemClock.elapsedRealtime() - last >= interval
+    }
+
+    private fun exitProgress(message: String) {
+        status.update { it.copy(exitMessage = message, changingExit = true) }
+    }
+
+    private suspend fun testedExits(selection: ExitPin, compare: Boolean): List<String> {
+        val network = monitor.currentNetwork ?: return emptyList()
+        val active = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) } ?: return emptyList()
+        val candidates = selection.choices(tor.exitConsensus()).take(options.exitProbeCount)
+        if (candidates.isEmpty()) return emptyList()
+        val baseline = selection.current.takeIf { compare && it != ExitPin.PENDING }
+        val ids = if (baseline == null) candidates else candidates + baseline
+        exitProgress("Запуск отдельного Tor для проверки нод…")
+        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP),
+            connectOptions?.exitCountry.orEmpty(), selection)
+        val current = { !phase.finishing && monitor.currentNetwork == network && tor.state.value.running }
+        val ranked = probe.exits(active, exitTransports, ids, baseline, current, ::exitProgress)
+        return if (current() && bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) == active }) ranked
+            else emptyList()
+    }
+
+    private suspend fun activateExit(selection: ExitPin, id: String): Boolean {
+        if (phase.finishing || !tor.pinExit(id)) return false
+        try {
+            selection.save(id)
+        } catch (e: IOException) {
+            tor.pinExit(selection.current)
+            throw e
+        }
+        clearExit()
+        return true
+    }
+
+    private suspend fun exitLoop(selection: ExitPin) {
+        while (!phase.finishing && (!selection.fixed || selection.current == ExitPin.PENDING)) {
+            if (tor.state.value.running && monitor.currentNetwork != null &&
+                (tor.state.value.ready || selection.fixed && tor.state.value.bootstrap >= 75) &&
+                exitTestDue(selection) && exitLock.tryLock()) {
+                try {
+                    val winner = testedExits(selection, true).firstOrNull()
+                    val message = when {
+                        winner == null -> if (selection.current == ExitPin.PENDING) "Нет проверенных нод. Повтор через минуту."
+                            else "Нет проверенных альтернатив. Выход сохранён."
+                        winner == selection.current -> "Текущий выход сохранён"
+                        activateExit(selection, winner) -> "Выбран выход по результатам замеров"
+                        else -> "Tor не принял выбор выхода"
+                    }
+                    status.update { it.copy(exitMessage = message) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    status.update { it.copy(exitMessage = "Проверка нод недоступна") }
+                } finally {
+                    lastExitTest = SystemClock.elapsedRealtime()
+                    status.update { it.copy(changingExit = false) }
+                    exitLock.unlock()
+                }
+            }
+            delay(2_000)
+        }
+    }
+
+    private val exitRotation = ExitRotation()
+    private val exitLock = kotlinx.coroutines.sync.Mutex()
+
+    private val exitDisplay = app.plastun.tor.ExitDisplay()
+
+    private suspend fun readExitIp(): String? {
+        if (phase.finishing || !tor.state.value.ready) return null
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                ExitRotation.parse(Libbox.plastunFetchWithIdentity(
+                    ExitRotation.URL, paths.torSocks.absolutePath, 12, 4096L, "plastun-exit",
+                ))
+            }.getOrNull()
+        }
+    }
+
+    private fun clearExit() {
+        synchronized(exitDisplay) {
+            exitDisplay.invalidate()
+            status.update { it.copy(exitLabel = "") }
+        }
+    }
+
+    private fun refreshExit(now: Long, network: Network?) {
+        if (exitLock.isLocked || network == null) return
+        val ticket = exitDisplay.begin(now) ?: return
+        scope.launch {
+            val ip = readExitIp()
+            val country = ip?.let { tor.exitCountry(it) }
+            synchronized(exitDisplay) {
+                val label = exitDisplay.complete(ticket, SystemClock.elapsedRealtime(), ip, country)
+                if (label != null && tor.state.value.ready && monitor.currentNetwork == network && !exitLock.isLocked) {
+                    status.update { it.copy(exitLabel = label) }
+                }
+            }
+        }
+    }
+
+    private suspend fun changeExit() {
+        val selection = pin ?: return
+        if (!tor.state.value.running || !exitLock.tryLock()) return
+        try {
+            val network = monitor.currentNetwork
+            val choices = testedExits(selection, false).take(5)
+            if (choices.isEmpty()) {
+                status.update { it.copy(exitMessage = "Нет проверенных альтернатив. Выход сохранён.") }
+                return
+            }
+            val ids = choices.iterator()
+            val result = exitRotation.rotate(
+                fixedAttempts = choices.size,
+                read = { readExitIp() },
+                signal = {
+                    monitor.currentNetwork == network && activateExit(selection, ids.next())
+                },
+                country = { tor.exitCountry(it) },
+                report = { message -> status.update { it.copy(exitMessage = message, changingExit = true) } },
+            )
+            status.update { it.copy(exitMessage = result, changingExit = false) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            status.update { it.copy(exitMessage = "Не удалось применить выход Tor", changingExit = false) }
+        } finally {
+            lastExitTest = SystemClock.elapsedRealtime()
+            status.update { it.copy(changingExit = false) }
+            clearExit()
+            exitLock.unlock()
+        }
+    }
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -145,10 +296,8 @@ class CoreService : VpnService() {
                         if (routingChanged) reloadSingBox("network policy changed")
                     }.onFailure { tor.logError("cannot apply network policy: $it") }
                 }
-                ACTION_NEW_IDENTITY -> scope.launch {
-                    val accepted = if (tor.state.value.ready) tor.newIdentity() else false
-                    tor.note("new Tor circuits requested: ${if (accepted) "accepted" else "unavailable"}")
-                }
+                ACTION_EXIT_INTERVAL -> refreshExitInterval()
+                ACTION_NEW_IDENTITY -> scope.launch { changeExit() }
                 ACTION_SHARE_CHANGED -> scope.launch {
                     try {
                         val snapshot = options.snapshot()
@@ -187,6 +336,7 @@ class CoreService : VpnService() {
                 addAction(ACTION_BRIDGES_CHANGED)
                 addAction(ACTION_SHARE_CHANGED)
                 addAction(ACTION_NETWORK_POLICY_CHANGED)
+                addAction(ACTION_EXIT_INTERVAL)
                 addAction(ACTION_NEW_IDENTITY)
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -277,6 +427,9 @@ class CoreService : VpnService() {
         scope.launch {
             try {
                 val snapshot = options.snapshot()
+                refreshExitInterval()
+                pin = ExitPin(paths.settings, snapshot.exitCountry,
+                    paths.resource(BundledResources.TOR_GEOIP), snapshot.fixedExit)
                 val (antiDpi, whitelistMode, exitCountry) = snapshot.connectOptions().also { connectOptions = it }
                 if (privateRouting) {
                     check(Build.VERSION.SDK_INT >= 29 && isLockdownEnabled) {
@@ -349,6 +502,7 @@ class CoreService : VpnService() {
                 }
                 lyrebird = pt
                 val transports = startLyrebird(pt)
+                exitTransports = transports
                 bridgeLock.withLock {
                     if (phase.finishing) return@launch
                     val first = bridgeBatches[0]
@@ -360,11 +514,15 @@ class CoreService : VpnService() {
                             bridges = first,
                             logFile = paths.torDaemonLog,
                             exitCountry = exitCountry,
+                            exitFingerprint = pin?.configured,
                         ),
                         first,
                     )
                     status.update { it.copy(detail = batchLabel(0, bridgeBatches.size)) }
                     batchIndex = 0
+                }
+                pin?.let { selection ->
+                    launch(Dispatchers.IO) { exitLoop(selection) }
                 }
                 launch { bridgeWatchdog() }
                 launch { bridgeHealthLoop(transports, exitCountry) }
@@ -439,7 +597,7 @@ class CoreService : VpnService() {
 
     /** The candidate process may take over a minute to start; it never owns the health loop. */
     private suspend fun bridgeHealthLoop(transports: Map<String, String>, exitCountry: String) {
-        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP), exitCountry)
+        val probe = BridgeProbe(this, paths.resource(BundledResources.TOR_GEOIP), exitCountry, pin)
         var network: Network? = null
         var failures = 0
         val recovery = RouteRecovery()
@@ -456,10 +614,12 @@ class CoreService : VpnService() {
             val resumed = tick - lastTick > 30_000L
             lastTick = tick
             val profile = bridgeProfile()
-            if (!adaptiveBridges) measurement?.cancel()
+            if (!adaptiveBridges || exitLock.isLocked) measurement?.cancel()
+            if (pin?.let { it.fixed && it.current == ExitPin.PENDING } == true) continue
             if (resumed || profile == null) recovery.clear()
             if (!tor.state.value.ready || profile == null) {
                 measurement?.cancel()
+                clearExit()
                 if (profile == null) network = null
                 nextHealth = 0L
                 continue
@@ -470,6 +630,7 @@ class CoreService : VpnService() {
             val changedNetwork = currentNetwork != network
             if (changedNetwork) recovery.clear()
             if (resumed || changedNetwork || activeBatch != active) {
+                clearExit()
                 measurement?.cancel()
                 network = currentNetwork
                 active = activeBatch
@@ -481,6 +642,7 @@ class CoreService : VpnService() {
                 !phase.finishing && monitor.currentNetwork == currentNetwork &&
                     bridgeProfile() == profile && tor.state.value.ready
             }
+            if (failures == 0 && !recovery.recovering) refreshExit(now, currentNetwork)
             if (now >= nextHealth) {
                 nextHealth = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
                 val trial = probation?.takeIf { it.first == activeBatch }
@@ -497,6 +659,10 @@ class CoreService : VpnService() {
                 }
                 if (healthy) recovery.clear()
                 failures = if (healthy) 0 else failures + 1
+                if (!healthy) {
+                    clearExit()
+                    if (pin != null) status.update { it.copy(exitLabel = "Нет связи. Можно сменить ноду вручную.") }
+                }
                 if (!healthy) {
                     if (connectOptions?.whitelist == true) runCatching {
                         whitelistFeed.resolveSibling("${whitelistFeed.name}.reject")
@@ -543,7 +709,7 @@ class CoreService : VpnService() {
                         nextPromotion = SystemClock.elapsedRealtime() + SharedPolicy.BRIDGE_PROMOTION_COOLDOWN * 1000L
                     }
                 }
-            } else if (adaptiveBridges && measurement == null && now >= nextProbe && failures == 0 && !recovery.recovering) {
+            } else if (!exitLock.isLocked && adaptiveBridges && measurement == null && now >= nextProbe && failures == 0 && !recovery.recovering) {
                 nextProbe = now + SharedPolicy.BRIDGE_PROBE_INTERVAL * 1000L
                 val (candidates, mayPromote) = bridgeLock.withLock {
                     val eligible = probeCandidates.filter {
@@ -902,6 +1068,7 @@ class CoreService : VpnService() {
         if (!s.phase.active) return s
         val t = tor.state.value
         return s.copy(
+            fixedExit = pin?.fixed ?: true,
             torBootstrap = t.bootstrap,
             torSummary = t.summary,
             reconnectNeeded = s.phase.vpnUp && runCatching { options.snapshot().connectOptions() != connectOptions }.getOrDefault(false),
@@ -1122,6 +1289,7 @@ class CoreService : VpnService() {
         const val ACTION_BRIDGES_CHANGED = "app.plastun.action.BRIDGES_CHANGED"
         const val ACTION_SHARE_CHANGED = "app.plastun.action.SHARE_CHANGED"
         const val ACTION_NETWORK_POLICY_CHANGED = "app.plastun.action.NETWORK_POLICY_CHANGED"
+        const val ACTION_EXIT_INTERVAL = "app.plastun.action.EXIT_INTERVAL"
         const val ACTION_NEW_IDENTITY = "app.plastun.action.NEW_IDENTITY"
         private val CAPTIVE_PORTAL_PACKAGES = listOf(
             "com.android.captiveportallogin",

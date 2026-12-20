@@ -80,15 +80,47 @@ def normalize_exit_country(value):
     return code
 
 
+PROBE_MINUTES = "exit_probe_interval_minutes"
+PROBE_COUNT = "exit_probe_count"
+
+
+def validate_probe_option(key, value):
+    if key == PROBE_MINUTES:
+        if type(value) is not int or not 1 <= value <= 1440:
+            raise ValueError("Введите целое число от 1 до 1440")
+    elif key == PROBE_COUNT:
+        if type(value) is not int or value not in (3, 5, 10):
+            raise ValueError("Введите 3, 5 или 10")
+    else:
+        raise ValueError("Неизвестная настройка проверки")
+
+
+def save_probe_option(path, key, value):
+    validate_probe_option(key, value)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    original = path.read_bytes() if path.exists() else None
+    settings(path)
+    # Keep optional fields and credentials exactly as supplied, without adding defaults.
+    data = json.loads(original.decode("utf-8")) if original is not None else {}
+    data[key] = value
+    if (path.read_bytes() if path.exists() else None) != original:
+        raise RuntimeError("Настройки изменились. Повторите ввод.")
+    save(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+
+
 def settings(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         value = {}
+    return validate_settings(value)
+
+
+def validate_settings(value):
     known_keys = {
         "mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi",
         "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges",
-        "direct_domains", "exit_country", "strict_privacy", "allow_direct_resource_bootstrap",
+        "exit_probe_interval_minutes", "direct_domains", "exit_probe_count", "fixed_exit", "exit_country", "strict_privacy", "allow_direct_resource_bootstrap",
     }
     if not isinstance(value, dict) or set(value) - known_keys:
         raise ValueError("Неизвестное поле настроек")
@@ -97,6 +129,8 @@ def settings(path):
             raise ValueError(f"{key} должен быть true или false")
         if key != "captive_portal":
             value.setdefault(key, default)
+    validate_probe_option(PROBE_MINUTES, value.setdefault(PROBE_MINUTES, 15))
+    validate_probe_option(PROBE_COUNT, value.setdefault(PROBE_COUNT, 5))
     value.pop("lan_proxy", None)
     value["direct_domains"] = normalize_direct_domains(value.get("direct_domains", []))
     value["exit_country"] = normalize_exit_country(value.get("exit_country", ""))

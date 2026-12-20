@@ -14,6 +14,8 @@ import app.plastun.core.libbox.Libbox
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -24,6 +26,7 @@ internal class BridgeProbe(
     private val context: Context,
     private val geoip: File,
     private val exitCountry: String,
+    private val pin: ExitPin?,
 ) {
     data class Sample(val elapsedMs: Long, val faster: Boolean)
 
@@ -32,46 +35,110 @@ internal class BridgeProbe(
         transports: Map<String, String>,
         mainSocks: File?,
         stillCurrent: () -> Boolean,
-    ): Sample? = withContext(Dispatchers.IO) {
-        val root = context.getDir(BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
-        val socks = File(root, Paths.TOR_SOCKS_NAME)
-        val control = root.resolve("data/ControlSocket")
-        socks.delete()
-        control.delete()
-        root.resolve("torrc").writeText(TorConfig.build(
-            socks, transports, geoip, listOf(candidate), root.resolve("probe.log"), exitCountry,
-        ))
-        val bound = CompletableDeferred<Boolean>()
-        val alive = AtomicBoolean(true)
-        val conn = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-                bound.complete(true)
+    ): Sample? = isolated(listOf(candidate), transports, stillCurrent) { socks, _ ->
+        compare(socks, mainSocks, stillCurrent)
+    }
+
+    suspend fun exits(
+        bridges: List<Bridge>, transports: Map<String, String>, ids: List<String>, baseline: String?,
+        stillCurrent: () -> Boolean, report: (String) -> Unit,
+    ): List<String> = isolated(bridges, transports, stillCurrent, ids.first()) { socks, control ->
+        val samples = mutableListOf<ExitSample>()
+        var leader = ""
+        for ((index, id) in ids.withIndex()) {
+            if (!stillCurrent()) return@isolated emptyList<String>()
+            val region = exitCountry.uppercase().ifEmpty { "все страны" }
+            val prefix = "Проверка нод · $region · ${index + 1}/${ids.size}"
+            report(prefix + leader)
+            if (!select(control, id)) continue
+            val identity = java.util.UUID.randomUUID().toString()
+            fun timed(url: String, size: Int): Long? {
+                if (!stillCurrent()) return null
+                val start = SystemClock.elapsedRealtime()
+                val bytes = runCatching {
+                    Libbox.plastunFetchWithIdentity(url, socks.absolutePath, 10,
+                        if (size == 0) 16384L else size.toLong(), identity)
+                }.getOrNull() ?: return null
+                if (size != 0 && bytes.size != size) return null
+                return (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
             }
-            override fun onServiceDisconnected(name: ComponentName) {
-                alive.set(false)
-                bound.complete(false)
+            val latency = timed(SharedPolicy.BRIDGE_HEALTH_URLS.first(), 0) ?: continue
+            val times = mutableListOf<Long>()
+            for (attempt in 1..3) {
+                val elapsed = timed(SharedPolicy.BRIDGE_DOWNLOAD_URL, SharedPolicy.BRIDGE_DOWNLOAD_BYTES) ?: break
+                times.add(elapsed)
             }
-            override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
-            override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
+            if (times.size == 3) {
+                samples.add(ExitSample(id, latency, times))
+                val best = ExitSample.rank(samples, null).first()
+                val speed = SharedPolicy.BRIDGE_DOWNLOAD_BYTES * 0.008 / best.median
+                leader = " · лидер ${"%.2f".format(speed)} Мбит/с · ${best.latency} мс"
+                report(prefix + leader)
+            }
         }
-        val intent = Intent(context, BridgeProbeService::class.java)
-        if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
-            runCatching { context.unbindService(conn) }
-            return@withContext null
+        if (stillCurrent()) ExitSample.rank(samples, baseline).map { it.id } else emptyList()
+    }.orEmpty()
+
+    private fun select(control: File, id: String): Boolean = try {
+        LocalSocket().use { socket ->
+            socket.connect(LocalSocketAddress(control.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            socket.soTimeout = 2000
+            val reader = socket.inputStream.bufferedReader(Charsets.US_ASCII)
+            val commands = listOf("AUTHENTICATE", "SETCONF ExitNodes=\$" + ExitPin.checked(id), "SIGNAL NEWNYM")
+            commands.all { command ->
+                socket.outputStream.write((command + "\r\n").toByteArray())
+                reader.readLine() == "250 OK"
+            }
         }
-        try {
-            val bootstrapped = withTimeoutOrNull(75_000) {
-                if (!bound.await()) return@withTimeoutOrNull false
-                while (alive.get() && stillCurrent()) {
-                    if (isBootstrapped(control)) return@withTimeoutOrNull true
-                    delay(500)
+    } catch (_: IOException) { false }
+
+    private suspend fun <T> isolated(
+        bridges: List<Bridge>, transports: Map<String, String>, stillCurrent: () -> Boolean,
+        initial: String? = pin?.configured,
+        action: (File, File) -> T,
+    ): T? = probeLock.withLock {
+        withContext(Dispatchers.IO) {
+            if (!stillCurrent()) return@withContext null
+            val root = context.getDir(BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
+            val socks = File(root, Paths.TOR_SOCKS_NAME)
+            val control = root.resolve("data/ControlSocket")
+            socks.delete()
+            control.delete()
+            root.resolve("torrc").writeText(TorConfig.build(
+                socks, transports, geoip, bridges, root.resolve("probe.log"), exitCountry, initial,
+            ))
+            val bound = CompletableDeferred<Boolean>()
+            val alive = AtomicBoolean(true)
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                    bound.complete(true)
                 }
-                false
+                override fun onServiceDisconnected(name: ComponentName) {
+                    alive.set(false)
+                    bound.complete(false)
+                }
+                override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
+                override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
             }
-            if (bootstrapped != true || !stillCurrent()) return@withContext null
-            compare(socks, mainSocks, stillCurrent)
-        } finally {
-            context.unbindService(conn)
+            val intent = Intent(context, BridgeProbeService::class.java)
+            if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
+                runCatching { context.unbindService(conn) }
+                return@withContext null
+            }
+            try {
+                val bootstrapped = withTimeoutOrNull(75_000) {
+                    if (!bound.await()) return@withTimeoutOrNull false
+                    while (alive.get() && stillCurrent()) {
+                        if (isBootstrapped(control)) return@withTimeoutOrNull true
+                        delay(500)
+                    }
+                    false
+                }
+                if (bootstrapped != true || !stillCurrent()) return@withContext null
+                action(socks, control)
+            } finally {
+                context.unbindService(conn)
+            }
         }
     }
 
@@ -119,6 +186,8 @@ internal class BridgeProbe(
     }
 
     companion object {
+        private val probeLock = Mutex()
+
         internal fun wins(medianRatio: Double): Boolean =
             medianRatio <= (100 - SharedPolicy.BRIDGE_PROMOTION_GAIN_PERCENT) / 100.0
 

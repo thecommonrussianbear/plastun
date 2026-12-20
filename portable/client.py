@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shlex
 import shutil
 import signal
 import socket
@@ -17,9 +16,11 @@ import subprocess
 import sys
 import time
 
+import settings_ui
 from bridge_health import BridgeChecks, downloaded_bridge_reader
 import core
 import resources
+from threading import Event, Thread
 if os.name == "nt":
     import msvcrt
     from platform_win import Job, Proxy, ascii_alias
@@ -109,6 +110,7 @@ def prepare(mode, config):
     state = DATA / "state"
     state.mkdir(exist_ok=True)
     updated = DATA / "resources"
+    pin = core.ExitPin(state, resources.cache_file(updated, "tor/geoip"), policy["exit_country"], policy["fixed_exit"])
     tor_port, control_port, transport_port = local_ports()
     # Keep Tor and its transports outside the TUN capture even when anti-DPI is off.
     transport = (transport_port, secrets.token_hex(16), secrets.token_hex(16))
@@ -140,7 +142,7 @@ def prepare(mode, config):
     config_file.write_text(json.dumps(sb), encoding="utf-8")
     tor_runtime, tor_state, lyrebird, geoip, tor_updated, cookie = tor_layout(runtime, state, updated)
     torrc = core.tor_config(tor_runtime, tor_state, batches[0], lyrebird, geoip, tor_updated, transport,
-                            exit_country=policy["exit_country"])
+                            exit_country=policy["exit_country"], pin=pin)
     torrc = "\n".join(line for line in torrc.splitlines()
                        if not line.startswith(("SocksPort ", "ControlSocket ", "CookieAuthFile ")))
     torrc += f'\nSocksPort 127.0.0.1:{tor_port} IsolateSOCKSAuth\nControlPort 127.0.0.1:{control_port}\n'
@@ -150,9 +152,9 @@ def prepare(mode, config):
     tor_file = tor_runtime / "torrc"
     tor_file.write_text(torrc, encoding="utf-8")
 
-    def render_probe(work, bridge, listeners):
-        config = core.tor_config(work, work, [bridge], lyrebird, geoip, tor_updated, transport, listeners,
-                                 exit_country=policy["exit_country"])
+    def render_probe(work, bridge, listeners, initial=None):
+        config = core.tor_config(work, work, bridge if isinstance(bridge, tuple) else [bridge], lyrebird, geoip, tor_updated, transport, listeners,
+                                 exit_country=policy["exit_country"], pin=pin, initial=initial)
         return config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
 
     def probe(candidate, cancel, main_socks):
@@ -164,7 +166,8 @@ def prepare(mode, config):
     checks = BridgeChecks(history, policy, candidates, f"socks5h://127.0.0.1:{tor_port}", probe,
                           custom=own, refresh=refresh,
                           reject_transport=(lambda: resources.reject_vless_trial(vless_feed)) if vless_feed else None)
-    return config_file, tor_file, tor_port, control_port, batches, transport, checks
+    core.configure_exit_tests(pin, checks, tor_runtime, start_probe, render_probe, tcp=True)
+    return config_file, tor_file, tor_port, control_port, batches, transport, checks, pin
 
 
 @contextmanager
@@ -192,6 +195,12 @@ class Application:
         self.job = None
         self.children = []
         self.log = None
+        self.exit_label = ""
+        self.exit_status = ""
+        self.pin = None
+        self.exit_history = []
+        self.exit_worker = None
+        self.exit_cancel = Event()
         self.message = ""
         self.progress = 0
         self.updater = None
@@ -230,8 +239,9 @@ class Application:
                     listener.bind(("127.0.0.1", PORT))
                 except OSError:
                     raise RuntimeError("Порт 12334 занят другим процессом") from None
-        config, torrc, tor_port, control_port, self.batches, transport, self.checks = prepare(self.mode, self.config)
+        config, torrc, tor_port, control_port, self.batches, transport, self.checks, self.pin = prepare(self.mode, self.config)
         self.tor_port, self.control_port = tor_port, control_port
+        self.exit_monitor = core.ExitMonitor(self.tor_control, self.checks.main_socks)
         try:
             self.job = Job()
             self.log = (DATA / "journal.log").open("w", encoding="utf-8")
@@ -263,6 +273,12 @@ class Application:
         raise RuntimeError("Локальный прокси не запустился. Откройте журнал.")
 
     def stop(self):
+        self.exit_cancel.set()
+        if self.pin:
+            self.pin.stopped = True
+        self.exit_label = ""
+        self.exit_status = ""
+        self.exit_worker = None
         self.reconnect_at = None
         try:
             if self.checks:
@@ -319,11 +335,42 @@ class Application:
     def tor_control(self):
         return core.tor_control(DATA / "runtime/control.authcookie", ("127.0.0.1", self.control_port))
 
+    def set_probe_option(self, option, value):
+        resources.save_probe_option(self.config, option, value)
+        if self.pin and not self.pin.stopped:
+            self.pin.update_option(option, value)
+            self.message = "Настройка применена"
+        else:
+            self.message = "Настройка сохранена"
+
     def change_exit(self):
         if self.control_port is None:
             raise RuntimeError("Сначала подключите Tor")
-        core.request_newnym(self.tor_control)
-        self.message = "Новая цепочка запрошена. IP может совпасть."
+        if self.exit_worker and self.exit_worker.is_alive():
+            return
+        pin = self.pin
+        if pin and (pin.fixed and pin.current == core.PENDING or pin.busy):
+            raise RuntimeError("Дождитесь выбора выхода Tor")
+        cancel = self.exit_cancel = Event()
+        history = self.exit_history.copy()
+        socks = f"socks5h://127.0.0.1:{self.tor_port}"
+        port = self.control_port
+
+        def control():
+            return core.tor_control(DATA / "runtime/control.authcookie", ("127.0.0.1", port))
+
+        def report(message):
+            if not cancel.is_set():
+                self.exit_status = message
+
+        def rotate():
+            result = core.rotate_exit(control, socks, history, report, cancel.wait, pin)
+            if not cancel.is_set():
+                self.exit_history = history
+                report(result)
+
+        self.exit_worker = Thread(target=rotate, daemon=True)
+        self.exit_worker.start()
 
     def tick(self):
         if self.updater and self.updater.poll() is not None:
@@ -345,7 +392,13 @@ class Application:
         if any(child.poll() is not None for child in self.children):
             self.schedule_restart()
             return
-        unhealthy = self.checks.tick(self.progress >= 100, self.generation, self.batches[self.index])
+        if self.checks.active_batch and (self.progress >= 100 or self.pin.fixed and self.progress >= 75):
+            self.pin.tick(self.tor_control, now)
+        unhealthy = self.checks.tick(self.progress >= 100 and not (self.pin.fixed and self.pin.current == core.PENDING), self.generation, self.batches[self.index])
+        rotating = self.exit_worker and self.exit_worker.is_alive()
+        ready = (self.progress >= 100 and self.checks.profile and not self.checks.failures
+                 and self.checks.outage is None and not rotating)
+        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current) if ready and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
         if self.checks.resumed:
             self.next_update = now
         if not unhealthy and now >= self.next_update and self.updater is None:
@@ -404,19 +457,6 @@ class Application:
             self.stop()
 
 
-def edit(screen, path, initial=""):
-    if not path.exists():
-        path.write_text(initial, encoding="utf-8")
-    curses.def_prog_mode()
-    curses.endwin()
-    try:
-        editor = ["notepad.exe"] if WINDOWS else shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "editor")
-        subprocess.run([*editor, str(path)], check=True)
-    finally:
-        curses.reset_prog_mode()
-        screen.clearok(True)
-
-
 def log_tail(path):
     if not path.is_file():
         return ["Журнал пока пуст"]
@@ -445,10 +485,15 @@ def interface(screen, app):
     selected = curses.A_REVERSE | curses.A_BOLD
     tab, offset = 0, 0
     state, lines = {}, ["Журнал пока пуст"]
-    options = {"anti_dpi": False, "whitelist": False}
     next_disk_read = 0.0
+    page = None
+    settings_ui.enable_mouse()
     while True:
         app.tick()
+        if tab != 3:
+            page = None
+        elif page is None or page.mode != app.mode:
+            page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
         height, width = screen.getmaxyx()
         screen.erase()
 
@@ -473,8 +518,17 @@ def interface(screen, app):
         elif tab == 0:
             put(6, ("● Подключено" if app.children else "○ Отключено") + f"   {'System Proxy' if app.mode == 'proxy' else 'VPN / TUN'}", colors[2])
             put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
-            put(10, "Россия → напрямую     Остальной TCP → Tor")
-            put(12, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
+            line = ("Фикс. · " if app.pin and app.pin.fixed else "Авто · ") + (app.exit_label or ("смена…" if app.exit_worker and app.exit_worker.is_alive() else "—"))
+            if app.pin and app.children and app.pin.error:
+                line = (line + " · " if app.exit_label else "") + app.pin.error
+            for row in range(2):
+                put(9 + row, line[row * (width - 4):(row + 1) * (width - 4)], colors[0])
+            if app.exit_status:
+                for i in range(2):
+                    put(11 + i, app.exit_status[i * (width - 4):(i + 1) * (width - 4)])
+            else:
+                put(11, "Россия → напрямую     Остальной TCP → Tor")
+            put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
         elif tab == 1:
             now = time.monotonic()
             if now >= next_disk_read:
@@ -495,28 +549,21 @@ def interface(screen, app):
             for index, line in enumerate(lines[max(0, end - count):end]):
                 put(6 + index, line)
         else:
-            now = time.monotonic()
-            if now >= next_disk_read:
-                try:
-                    options = resources.settings(app.config)
-                except (OSError, ValueError) as error:
-                    options = {"anti_dpi": False, "whitelist": False}
-                    app.message = str(error)
-                next_disk_read = now + 1
-            put(6, "[E] Настройки и зеркала  ·  sources.json", colors[0])
-            put(8, "[B] Личные мосты")
-            put(10, f"Анти-DPI  {'да' if options['anti_dpi'] else 'нет'}")
-            put(11, f"Белые списки / VLESS  {'да' if options['whitelist'] else 'нет'}")
-            put(12, f"Прямые домены (direct_domains) · {len(options.get('direct_domains', []))}")
-            put(14, f"Страна Tor (exit_country) · {options.get('exit_country', '').upper() or 'авто'}")
-            put(13, "Изменения применяются при переподключении")
-        put(height - 4, app.message, colors[0])
-        put(height - 2, "[Enter] Подключить/отключить  [N] Сменить ноду" if tab == 0
-            else "[M] Режим  [U] Скачать")
-        put(height - 1, "[1–4] Разделы  [E] Настройки  [Q] Отключить и выйти", colors[1])
+            page.draw(screen, 5, height-3, colors[0], selected)
+        if tab != 3:
+            put(height - 4, app.message, colors[0])
+            put(height - 2, "[Enter] Подключить/отключить  [N] Сменить ноду" if tab == 0
+                else "[M] Режим  [U] Скачать")
+        put(height - 1, "[1–4] Разделы  [E] Зеркала  [Q] Выход", colors[1])
         screen.refresh()
-        key = screen.getch()
+        key = settings_ui.keypress(screen)
         try:
+            if page is not None:
+                result = page.feed(key)
+                if result == "mode":
+                    key = ord("m")
+                elif result:
+                    continue
             if key in (ord("q"), ord("Q"), 27):
                 return
             if ord("1") <= key <= ord("4"):
@@ -538,16 +585,18 @@ def interface(screen, app):
             elif key in (ord("u"), ord("U")):
                 app.update()
             elif key in (ord("e"), ord("E")):
-                edit(screen, app.config)
-                resources.settings(app.config)
-            elif key in (ord("b"), ord("B")) and tab == 3:
-                edit(screen, DATA / "bridges.txt")
+                tab = 3
+                if page is None:
+                    page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
+                page.shortcut("mirrors")
             elif tab == 2 and key == curses.KEY_UP:
                 offset += 1
             elif tab == 2 and key == curses.KEY_DOWN:
                 offset = max(0, offset - 1)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             app.message = str(error)
+            if page:
+                page.message = app.message
 
 
 def main():
