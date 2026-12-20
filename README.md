@@ -161,9 +161,17 @@ Remove all entries or use an empty array to clear your direct-domain rules.
 
 On Android open **Настройки → Страна выхода Tor** and tap the mode button. On Debian, AppImage and Windows use **Настройки → Выход Tor** and **Страна выхода**. Enter a two-letter code or clear the field for automatic country selection. Reconnect after changing the mode or country.
 
-- **Fixed** (default, `"fixed_exit": true`). On first use Plastun tests candidates on this device and saves the winning relay fingerprint separately for each country preference, including the empty preference. Until a candidate passes, ordinary Tor exits are blocked. The first test retries after one minute if it finds no usable relay. Reconnects, restarts, bridge switches and health checks keep a saved fingerprint. If a saved exit is unavailable or blocks a destination, change it manually or switch modes.
+- **Fixed** (default, `"fixed_exit": true`). On first use Plastun tests candidates on this device and saves the winning relay fingerprint separately for each country preference, including the empty preference. Until a relay is selected, ordinary Tor exits are blocked. The first test retries after one minute if it finds no usable relay. Reconnects, restarts, bridge switches and health checks keep a saved fingerprint. If a saved exit is unavailable or blocks a destination, change it manually or switch modes.
 - **Automatic** (`"fixed_exit": false`). Tor can serve traffic within the country preference while the initial test runs. Plastun then selects one relay for the session and tests alternatives at the configured interval after each completed round or manual change (15 minutes by default). If the first selection fails it retries after one minute. Subsequent rounds test the current relay in addition to the requested candidates. A challenger needs at least **5 more points out of 100** to replace a working relay. If the current relay fails its test, the best successful challenger wins. With no successful alternative the current choice stays in place. Sleep or loss of connectivity can delay the next round. Automatic mode never overwrites a saved fixed choice.
 - **Country** applies in both modes. Use `"exit_country": "de"` for Germany or `""` for no country preference. RU and BY are excluded unless explicitly selected. Selecting automatic country leaves the mode unchanged.
+
+### If the test Tor instance cannot start
+
+For first selection or a manual change on Android, Debian, AppImage and Windows, Plastun uses the highest-ranked eligible relay from the main Tor directory when the separate test instance cannot bootstrap. This can take up to 75 seconds before fallback. The country filter, exclusions and manual exclusion of the previous fingerprint still apply. The UI identifies a directory-based selection. Its speed has not yet been measured.
+
+- **Fixed mode** saves the selected fingerprint and a pending verification marker. After the main connection becomes ready, Plastun retries the selected relay in the background one minute after each attempt. Verification resumes after restart, stops on success and never changes a fixed exit. If the relay itself is unusable, use the manual change button.
+- **Automatic mode** resumes comparisons at the configured interval. Failure to start a background probe leaves the existing session selection intact.
+- A cancelled check, changed network, empty shortlist or completed round in which all candidates failed does not trigger this fallback. No direct connection is used as a substitute for Tor.
 
 ### Automatic exit check interval
 
@@ -187,6 +195,12 @@ Choose **Проверять нод** on Android or press `4` then `C` on desktop
 
 Both modes use `ExitNodes` after selection. A relay can use multiple outgoing addresses. Reusing one relay makes activity easier to correlate across sites. Direct routes bypass Tor and onion services do not use an exit. The test endpoints can observe the requests from the tested relays.
 
+### Android GeoIP and startup diagnostics
+
+The APK includes both `tor-geoip` (IPv4) and `tor-geoip6` (IPv6). The main and probe Tor instances use these as `GeoIPFile` and `GeoIPv6File`. Both files have separate entries in Resources and can be updated independently. Rebuild the starter assets with `scripts/fetch-bundled-resources.sh` before building the APK.
+
+The emulator test verifies both assets before installation. On bootstrap timeout, look for `exit probe:` in the test output. A probe bootstrap value of -1 means no readable progress response. The control socket, SOCKS socket and service binding flags help distinguish a startup problem from a failed download. A missing database warning alone does not identify why a probe timed out.
+
 ### Current Tor exit
 
 On Android, Debian, AppImage and Windows the Network screen shows the latest IP and country observed through Tor. The first check starts when Tor is ready. While connected, Plastun repeats the check about every five minutes and refreshes after changes of network or bridge, resume and manual exit rotation. The timer does not wake a sleeping device. A failed check clears the IP and retries after about a minute. Missing GeoIP data leaves the IP visible with an unknown country.
@@ -197,7 +211,7 @@ The check contacts [Tor Check](https://check.torproject.org/api/ip) over Tor SOC
 
 On Android, tap **Сменить выходную ноду** on the Network tab when connected. On Debian, AppImage and Windows press `N` on the Network tab. Debian TUN uses sudo for access to the service and shows progress in the terminal while checking. The selected country and any direct routing exceptions stay unchanged.
 
-1. In both modes the button runs a fresh round of on-device tests, excluding the currently selected fingerprint. The fastest qualifying alternative by score is tried first, even when the old exit is faster. If none qualifies, the current choice stays in place. Allow an ongoing test to finish before requesting a manual change. Plastun checks the previous IP over HTTPS through the main Tor SOCKS endpoint using [Tor Check](https://check.torproject.org/api/ip). If the previous IP is unavailable, the request still proceeds and the result cannot confirm an IP change. There is no direct fallback.
+1. In both modes the button runs a fresh round of on-device tests, excluding the currently selected fingerprint. The fastest qualifying alternative by score is tried first, even when the old exit is faster. If all measured candidates fail, the current choice stays in place. If the test instance cannot start, the directory fallback applies. Allow an ongoing test to finish before requesting a manual change. Plastun checks the previous IP over HTTPS through the main Tor SOCKS endpoint using [Tor Check](https://check.torproject.org/api/ip). If the previous IP is unavailable, the request still proceeds and the result cannot confirm an IP change. There is no direct fallback.
 2. Each attempt uses a different tested relay in score order. In fixed mode the last applied fingerprint stays saved even if the IP check fails. In automatic mode the periodic schedule resumes after the request. In both modes Plastun asks Tor for new circuits with `SIGNAL NEWNYM`, waits 11 seconds and checks again. There are up to five attempts. Slow responses may take the total time beyond one minute. A control error stops the operation.
 3. **IP изменён** means the check saw a different IP. Plastun tries to avoid the last ten recorded addresses kept in memory. On the final attempt it accepts a previously seen address only if it differs from the initial one. An unchanged IP and a failed check have separate messages. Failed verification cannot undo a signal already sent.
 4. The result includes the previous and observed addresses and the country of the observed IP from Tor’s local GeoIP database (`GETINFO ip-to-country`). A missing entry is shown as unknown. No separate geolocation service receives the address. Only the manual button starts this verified rotation sequence.

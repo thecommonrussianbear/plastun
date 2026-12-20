@@ -221,7 +221,7 @@
           "bootstrap_min_bytes": 1000000
         }
       ],
-      "android": false,
+      "android": "tor-geoip6",
       "desktop": true,
       "android_timeout_seconds": 300,
       "id": "TOR_GEOIP6"

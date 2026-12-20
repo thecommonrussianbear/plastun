@@ -51,6 +51,7 @@ internal object SharedPolicy {
     const val GEOSITE_RU = "geosite-category-ru.srs"
     const val GEOSITE_RU_INSIDE = "geosite-ru-available-only-inside.srs"
     const val TOR_GEOIP = "tor-geoip"
+    const val TOR_GEOIP6 = "tor-geoip6"
 
     fun resources() = listOf(
         ResourceUpdater.Resource(BRIDGES, ResourceUpdater.Kind.BRIDGES,
@@ -91,6 +92,12 @@ internal object SharedPolicy {
             604800000L,
             listOf(
                 listOf("https://tpo.pages.torproject.net/network-health/metrics/geoip-data/geoip", "https://gitlab.torproject.org/tpo/core/tor/-/raw/main/src/config/geoip"),
+            ),
+            1000000, 300),
+        ResourceUpdater.Resource(TOR_GEOIP6, ResourceUpdater.Kind.TOR_GEOIP,
+            604800000L,
+            listOf(
+                listOf("https://tpo.pages.torproject.net/network-health/metrics/geoip-data/geoip6", "https://gitlab.torproject.org/tpo/core/tor/-/raw/main/src/config/geoip6"),
             ),
             1000000, 300),
     )

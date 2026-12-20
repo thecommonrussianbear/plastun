@@ -22,6 +22,10 @@ collect() {
   adb logcat -d > "$OUT/logcat.txt" 2>&1 || true
 }
 
+for db in tor-geoip tor-geoip6; do
+  bytes=$(unzip -p "$APP_APK" "assets/bundled/$db" | wc -c)
+  [ "$bytes" -ge 1000000 ] || fail "missing or incomplete $db in APK"
+done
 adb install -r -g "$APP_APK" || fail "install app"
 adb install -r "$PROBE_APK" || fail "install probe"
 adb shell appops set $PKG ACTIVATE_VPN allow || fail "appops"
@@ -57,7 +61,9 @@ if [ -z "$ok" ]; then
   echo "Last Tor bootstrap milestones and exit probe diagnostics:"
   echo "$daemon" | grep "Bootstrapped" | tail -8
   echo "$ctl" | grep "exit probe:" | tail -20
-  adb shell run-as "$PKG" ls -l files/resources/tor-geoip || true
+  adb shell run-as "$PKG" ls -l files/resources/tor-geoip files/resources/tor-geoip6 || true
+  echo "$daemon" | grep -Ei 'Parsing GEOIP|Failed to open GEOIP' | tail -6
+  adb shell run-as "$PKG" cat app_BridgeProbe/probe.log 2>/dev/null | grep -E 'Bootstrapped|Parsing GEOIP|Failed to open GEOIP' | tail -10
   fail "tor did not bootstrap"
 fi
 
@@ -76,7 +82,7 @@ adb shell run-as $PKG cat files/logs/tor.log | grep "state: " || true
 adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: STARTING → CONNECTING" || fail "no STARTING → CONNECTING"
 adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: CONNECTING → CONNECTED" || fail "no CONNECTING → CONNECTED"
 
-# GeoIP for tor comes only from gitlab.torproject.org (soft: an outside site).
+# Resource refresh depends on external mirrors. Both starter files must ship in the APK.
 for _ in $(seq 1 12); do
   adb shell run-as $PKG cat files/logs/tor.log | grep -qE "resources: tor-geoip (updated|up to date)|tor-geoip: no source" && break
   sleep 5

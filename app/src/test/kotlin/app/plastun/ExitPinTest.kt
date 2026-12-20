@@ -32,6 +32,31 @@ class ExitPinTest {
         assertTrue(auto.canProbe(100))
     }
 
+    @Test fun directoryFallbackIsVerifiedWithoutReplacingFixedRelay() {
+        val geo = directory.newFile()
+        val pin = ExitPin(directory.root, "de", geo)
+        val a = "01".repeat(20)
+        val b = "02".repeat(20)
+        val ids = listOf(a, b)
+        assertTrue(pin.resolve(ids, emptyList(), true).ids.isEmpty())
+        val initial = pin.resolve(ids, null, true)
+        assertTrue(initial.fallback)
+        assertEquals(listOf(a), initial.ids)
+        pin.save(a, initial.fallback)
+        val restored = ExitPin(directory.root, "de", geo)
+        assertTrue(restored.canProbe(100))
+        assertTrue(restored.resolve(ids, null, true).ids.isEmpty())
+        assertTrue(restored.resolve(ids, listOf(b), true).ids.isEmpty())
+        assertTrue(restored.needsCheck)
+        assertEquals(listOf(a), restored.resolve(ids, listOf(b, a), true).ids)
+        assertFalse(ExitPin(directory.root, "de", geo).canProbe(100))
+        assertEquals(listOf(b), restored.resolve(ids, null, false).ids)
+        val auto = ExitPin(directory.root, "de", geo, false)
+        auto.save(a, true)
+        assertTrue(auto.resolve(ids, null, true).ids.isEmpty())
+        assertEquals(listOf(b), auto.resolve(ids, listOf(b), true).ids)
+    }
+
     @Test fun deviceRankingAndSwitchThreshold() {
         val active = ExitSample("active", 100, listOf(100, 100, 100))
         val close = ExitSample("close", 100, listOf(95, 95, 95))

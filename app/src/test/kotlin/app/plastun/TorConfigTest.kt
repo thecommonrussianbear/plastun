@@ -8,6 +8,18 @@ import org.junit.Test
 import java.io.File
 
 class TorConfigTest {
+    @org.junit.Test fun separateGeoIpFamilies() {
+        val updater = app.plastun.core.ResourceUpdater
+        val ipv4 = "# test\n0,4294967295,DE"
+        val ipv6 = "# test\n2001:db8::,2001:db8::ffff,DE"
+        assertTrue(updater.validGeoIpSample("tor-geoip6", ipv6))
+        assertTrue(updater.validGeoIpSample("tor-geoip", ipv4))
+        assertFalse(updater.validGeoIpSample("tor-geoip6", ipv4))
+        assertFalse(updater.validGeoIpSample("tor-geoip", ipv6))
+        assertFalse(updater.validGeoIpSample("tor-geoip6", ":::,:::,DE"))
+        assertTrue(config().lines().contains("GeoIPv6File /data/user/0/app.plastun/files/resources/tor-geoip6"))
+    }
+
     private fun config(country: String = "") = TorConfig.build(
         socksSocket = File("/data/user/0/app.plastun/files/tor/socks"),
         transports = mapOf("obfs4" to "127.0.0.1:40529", "webtunnel" to "127.0.0.1:43933"),

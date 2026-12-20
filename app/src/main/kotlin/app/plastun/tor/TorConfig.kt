@@ -31,6 +31,7 @@ object TorConfig {
         }
         for (bridge in bridges) appendLine("Bridge ${bridge.line}")
         appendLine("GeoIPFile ${geoip.absolutePath}")
+        appendLine("GeoIPv6File ${geoip.resolveSibling(SharedPolicy.TOR_GEOIP6).absolutePath}")
         val country = normalizeExitCountry(exitCountry)
         if (exitFingerprint != null) appendLine("ExitNodes \$" + ExitPin.checked(exitFingerprint))
         else if (country.isNotEmpty()) appendLine("ExitNodes {$country}")

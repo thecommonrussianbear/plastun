@@ -281,3 +281,56 @@ class ExitPinTests(unittest.TestCase):
         self.assertFalse(checks.testing_exits)
         self.assertEqual(5, probe_calls.count("SIGNAL NEWNYM"))
         self.assertEqual(["SETCONF ExitNodes=$" + "01"*20, "SIGNAL NEWNYM"], self.calls)
+
+    def test_directory_fallback_survives_restart_and_verifies_without_rotation(self):
+        self.pin.choices = Mock(return_value=["05"*20, "01"*20])
+        self.pin.test = Mock(return_value=None)
+        with patch("exit_pin.time.monotonic", return_value=1):
+            self.pin.bootstrap(self.control)
+        self.assertEqual(61, self.pin.next_try)
+        self.assertEqual("05"*20, self.pin.current)
+        restored = ExitPin(self.root, self.geo, "")
+        self.assertTrue(restored.can_probe(100))
+        self.calls.clear()
+        restored.test = Mock(side_effect=[None, [], ["05"*20]])
+        for expected in (True, True, False):
+            restored.bootstrap(self.control)
+            self.assertEqual(expected, restored.needs_check)
+            self.assertEqual(["05"*20], restored.test.call_args.args[0])
+            self.assertEqual("05"*20, restored.current)
+        self.assertFalse(self.calls)
+        self.assertFalse(ExitPin(self.root, self.geo, "").can_probe(100))
+
+    def test_unavailable_probe_does_not_replace_automatic_baseline(self):
+        auto = ExitPin(self.root, self.geo, "", False)
+        auto.test = Mock(return_value=None)
+        auto.bootstrap(self.control)
+        self.assertNotEqual(PENDING, auto.current)
+        previous = auto.current
+        self.calls.clear()
+        auto.bootstrap(self.control)
+        self.assertEqual(previous, auto.current)
+        self.assertNotIn("SIGNAL NEWNYM", self.calls)
+        self.assertFalse(auto.path.exists())
+        with patch.object(run, "exit_ip", side_effect=["192.0.2.1", "192.0.2.2"]):
+            result = run.rotate_exit(self.control, "socks", [], lambda _: None, lambda _: False, auto)
+        self.assertIn("рейтингу Tor", result)
+        self.assertNotEqual(previous, auto.current)
+
+    def test_real_probe_wrapper_distinguishes_cancel_rejection_and_start_failure(self):
+        checks = Mock(active_batch=("bridge",), cancel=threading.Event(),
+                      policy={"exit_probe_count": 5, "exit_probe_interval_minutes": 15})
+        run.configure_exit_tests(self.pin, checks, self.root, Mock(), Mock())
+        with patch.object(run, "probe_bridge", return_value=[]):
+            self.pin.bootstrap(self.control)
+            self.assertEqual(PENDING, self.pin.current)
+        def cancel(*args, **kwargs):
+            checks.cancel.set()
+        with patch.object(run, "probe_bridge", side_effect=cancel):
+            self.pin.bootstrap(self.control)
+            self.assertEqual(PENDING, self.pin.current)
+        checks.cancel.clear()
+        with patch.object(run, "probe_bridge", side_effect=OSError()):
+            self.pin.bootstrap(self.control)
+            self.assertTrue(self.pin.needs_check)
+            self.assertNotEqual(PENDING, self.pin.current)

@@ -83,6 +83,10 @@ class ExitPin:
             self.current = fingerprint(self.path.read_text(encoding="ascii").strip()) if fixed else PENDING
         except FileNotFoundError:
             self.current = PENDING
+        self.retry_file = self.path.with_suffix(".id.retry")
+        self.needs_check = (fixed and self.current != PENDING and self.retry_file.is_file()
+                            and self.retry_file.read_bytes() == self.current.encode("ascii"))
+        self.fallback = False
         self.test = None
         self.count = 5
         self.interval_seconds = 15 * 60
@@ -98,17 +102,35 @@ class ExitPin:
         return candidates(status, self.geoip, self.country, self.current)
 
     def tested(self, control, report, compare=False):
-        pool = self.choices(control)[:self.count]
-        if not pool:
+        self.fallback = False
+        verify = compare and self.needs_check
+        pool = [] if verify else self.choices(control)[:self.count]
+        if not pool and not verify:
             return []
         if self.test is None:
             raise ValueError("Не настроена проверка нод")
         baseline = self.current if compare and self.current != PENDING else None
         if baseline:
             pool.append(baseline)
-        return self.test(pool, report, baseline)
+        measured = self.test(pool, report, baseline)
+        if self.stopped:
+            return []
+        # None means startup failed. An empty list means rejected or cancelled.
+        if measured is None:
+            if baseline:
+                return []
+            self.fallback = True
+            report("Тестовый Tor недоступен. Выбор по рейтингу Tor…")
+            return pool[:1]
+        if verify:
+            if self.current not in measured:
+                return []
+            self.retry_file.unlink(missing_ok=True)
+            self.needs_check = False
+            return [self.current]
+        return measured
 
-    def install(self, control, selected):
+    def install(self, control, selected, fallback=False):
         if self.stopped:
             raise OSError("Отключено")
         fingerprint(selected)
@@ -117,19 +139,27 @@ class ExitPin:
             command("SETCONF ExitNodes=$" + selected)
             try:
                 if self.fixed:
+                    if fallback:
+                        resources.save(self.retry_file, selected.encode("ascii"))
                     resources.save(self.path, selected.encode("ascii"))
             except OSError:
                 command("SETCONF ExitNodes=$" + previous)
                 raise
             self.current = selected
-            self.error = ""
+            self.needs_check = self.fixed and fallback
+            if self.fixed and not fallback:
+                try:
+                    self.retry_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.error = "Выход по рейтингу Tor · проверка в фоне" if fallback else ""
             self.schedule_next()
             command("SIGNAL NEWNYM")
 
     def schedule_next(self):
         with self.schedule_lock:
             self.last_finished = time.monotonic()
-            self.next_try = self.last_finished + (60 if self.current == PENDING else self.interval_seconds)
+            self.next_try = self.last_finished + (60 if self.current == PENDING or self.needs_check else self.interval_seconds)
 
     def update_option(self, key, value):
         resources.validate_probe_option(key, value)
@@ -145,13 +175,13 @@ class ExitPin:
         if not self.lock.acquire(blocking=False):
             return
         try:
-            if self.stopped or self.fixed and self.current != PENDING:
+            if self.stopped or self.fixed and self.current != PENDING and not self.needs_check:
                 return
             pool = self.tested(control, lambda message: setattr(self, "error", message), compare=True)
             if not pool:
                 self.error = "Нет проверенных выходов Tor. Повторим проверку." if self.current == PENDING else ""
             elif pool[0] != self.current:
-                self.install(control, pool[0])
+                self.install(control, pool[0], self.fallback)
             else:
                 self.error = ""
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
@@ -166,11 +196,11 @@ class ExitPin:
 
     def can_probe(self, progress):
         if self.fixed:
-            return self.current == PENDING and progress >= 50
+            return (self.current == PENDING and progress >= 50) or (self.needs_check and progress >= 100)
         return progress >= 100
 
     def tick(self, control, now):
-        if self.stopped or self.fixed and self.current != PENDING:
+        if self.stopped or self.fixed and self.current != PENDING and not self.needs_check:
             return
         with self.schedule_lock:
             if now < self.next_try or self.busy:

@@ -428,7 +428,9 @@ def rotate_exit(control, socks, history, report, wait, pin=None):
     if not pin.lock.acquire(blocking=False):
         return "Дождитесь завершения проверки нод"
     try:
-        return _rotate(control, socks, history, report, wait, pin)
+        pin.fallback = False
+        result = _rotate(control, socks, history, report, wait, pin)
+        return ("По рейтингу Tor · " if pin.fallback else "") + result
     finally:
         pin.schedule_next()
         pin.lock.release()
@@ -464,7 +466,7 @@ def _rotate(control, socks, history, report, wait, pin):
         report(f"{before or 'IP неизвестен'} · смена выхода {attempt}/{len(choices)}…")
         try:
             if pin is not None:
-                pin.install(control, selected)
+                pin.install(control, selected, pin.fallback)
             else:
                 request_newnym(control)
         except (OSError, RuntimeError, UnicodeError):
@@ -760,9 +762,12 @@ def configure_exit_tests(pin, checks, runtime, start, render, tcp=False):
                 return test_exits(ids, socks, control, cancel, report, pin.country, baseline)
             def render_first(work, batch, listeners):
                 return render(work, batch, listeners, ids[0])
-            result = probe_bridge(active, cancel, runtime, start, render_first, tcp_loopback=tcp,
-                                  benchmark=benchmark)
-            return [] if cancel.is_set() or active != checks.active_batch else result or []
+            try:
+                result = probe_bridge(active, cancel, runtime, start, render_first, tcp_loopback=tcp,
+                                      benchmark=benchmark)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                result = None
+            return [] if cancel.is_set() or active != checks.active_batch else result
         finally:
             checks.testing_exits = False
     pin.test = test

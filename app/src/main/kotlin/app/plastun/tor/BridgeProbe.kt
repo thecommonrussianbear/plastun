@@ -27,6 +27,7 @@ internal class BridgeProbe(
     private val geoip: File,
     private val exitCountry: String,
     private val pin: ExitPin?,
+    private val diagnostic: (String) -> Unit = {},
 ) {
     data class Sample(val elapsedMs: Long, val faster: Boolean)
 
@@ -39,10 +40,11 @@ internal class BridgeProbe(
         compare(socks, mainSocks, stillCurrent)
     }
 
+    // Only send test downloads after select() installs each candidate fingerprint.
     suspend fun exits(
         bridges: List<Bridge>, transports: Map<String, String>, ids: List<String>, baseline: String?,
         stillCurrent: () -> Boolean, report: (String) -> Unit,
-    ): List<String> = isolated(bridges, transports, stillCurrent, ids.first()) { socks, control ->
+    ): List<String>? = isolated(bridges, transports, stillCurrent, initial = null) { socks, control ->
         val samples = mutableListOf<ExitSample>()
         var leader = ""
         for ((index, id) in ids.withIndex()) {
@@ -77,7 +79,7 @@ internal class BridgeProbe(
             }
         }
         if (stillCurrent()) ExitSample.rank(samples, baseline).map { it.id } else emptyList()
-    }.orEmpty()
+    }
 
     private fun select(control: File, id: String): Boolean = try {
         LocalSocket().use { socket ->
@@ -126,14 +128,18 @@ internal class BridgeProbe(
                 return@withContext null
             }
             try {
+                var progress = -1
                 val bootstrapped = withTimeoutOrNull(75_000) {
                     if (!bound.await()) return@withTimeoutOrNull false
                     while (alive.get() && stillCurrent()) {
-                        if (isBootstrapped(control)) return@withTimeoutOrNull true
+                        val observed = bootstrapProgress(control)
+                        if (observed != null) progress = observed
+                        if (observed == 100) return@withTimeoutOrNull true
                         delay(500)
                     }
                     false
                 }
+                diagnostic("probe bootstrap=$progress control=${control.exists()} socks=${socks.exists()} bound=${bound.isCompleted}")
                 if (bootstrapped != true || !stillCurrent()) return@withContext null
                 action(socks, control)
             } finally {
@@ -169,19 +175,19 @@ internal class BridgeProbe(
             .takeIf { count == SharedPolicy.BRIDGE_DOWNLOAD_BYTES && stillCurrent() }
     }
 
-    private fun isBootstrapped(control: File): Boolean {
-        if (!control.exists()) return false
+    private fun bootstrapProgress(control: File): Int? {
+        if (!control.exists()) return null
         return try {
             LocalSocket().use { socket ->
                 socket.connect(LocalSocketAddress(control.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
                 socket.soTimeout = 1_000
                 val reader = socket.inputStream.bufferedReader(Charsets.US_ASCII)
                 socket.outputStream.write("AUTHENTICATE\r\nGETINFO status/bootstrap-phase\r\n".toByteArray())
-                if (reader.readLine() != "250 OK") return false
-                reader.readLine()?.contains("PROGRESS=100 ") == true
+                if (reader.readLine() != "250 OK") return null
+                reader.readLine()?.substringAfter("PROGRESS=", "")?.substringBefore(' ')?.toIntOrNull()
             }
         } catch (_: IOException) {
-            false
+            null
         }
     }
 

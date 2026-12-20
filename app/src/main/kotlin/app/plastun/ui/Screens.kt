@@ -281,7 +281,8 @@ private val RESOURCE_LABELS = listOf(
     "geoip-ru.srs" to "IP-адреса РФ",
     "geosite-category-ru.srs" to "Российские сайты",
     "geosite-ru-available-only-inside.srs" to "Сайты только для РФ",
-    "tor-geoip" to "GeoIP для Tor",
+    "tor-geoip" to "GeoIP для Tor · IPv4",
+    "tor-geoip6" to "GeoIP для Tor · IPv6",
     "whitelist-vless.txt" to "VLESS для белых списков",
 )
 

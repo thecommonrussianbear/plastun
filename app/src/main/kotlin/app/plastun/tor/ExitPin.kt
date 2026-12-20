@@ -14,12 +14,37 @@ internal class ExitPin(folder: File, country: String, private val geoip: File, v
     @Volatile var current = if (fixed && file.exists()) checked(file.readText().trim()) else PENDING
         private set
 
+    private val retryFile = file.resolveSibling(file.name + ".retry")
+    @Volatile var needsCheck = fixed && current != PENDING && retryFile.isFile &&
+        retryFile.readText().trim() == current
+        private set
+
+    // A failed probe startup (null) is distinct from a completed test with no winners.
+    data class Selection(val ids: List<String> = emptyList(), val fallback: Boolean = false)
+
+    fun resolve(candidates: List<String>, measured: List<String>?, compare: Boolean): Selection {
+        if (measured == null) {
+            if (compare && current != PENDING) return Selection()
+            val best = candidates.firstOrNull { it != current } ?: return Selection()
+            return Selection(listOf(best), true)
+        }
+        if (compare && fixed && current != PENDING) {
+            if (current in measured) {
+                retryFile.delete()
+                needsCheck = false
+                return Selection(listOf(current))
+            }
+            return Selection()
+        }
+        return Selection(measured)
+    }
+
     val configured: String? get() = current.takeIf { fixed || it != PENDING }
 
     // Waiting for circuit readiness can deadlock with the pending ExitNodes restriction.
-    fun canProbe(bootstrap: Int) = if (fixed) current == PENDING && bootstrap >= 50 else bootstrap >= 100
+    fun canProbe(bootstrap: Int) = if (fixed && current == PENDING) bootstrap >= 50 else (!fixed || needsCheck) && bootstrap >= 100
 
-    fun save(id: String) {
+    fun save(id: String, fallback: Boolean = false) {
         checked(id)
         if (!fixed) {
             current = id
@@ -28,9 +53,12 @@ internal class ExitPin(folder: File, country: String, private val geoip: File, v
         file.parentFile?.mkdirs()
         val tmp = file.resolveSibling(file.name + ".tmp")
         try {
+            if (fallback) retryFile.writeText(id)
             tmp.writeText(id)
             check(tmp.renameTo(file)) { "Не удалось сохранить выход Tor" }
             current = id
+            needsCheck = fallback
+            if (!fallback) retryFile.delete()
         } finally {
             tmp.delete()
         }

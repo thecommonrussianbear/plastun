@@ -218,7 +218,7 @@ class ResourceUpdater(
             Kind.RULE_SET -> runCatching { checkRuleSet(data) }.exceptionOrNull()?.let { "invalid sing-box rule-set" }
             Kind.TOR_GEOIP -> {
                 val sample = String(data, 0, minOf(data.size, 4096))
-                if (sample.lineSequence().none { GEOIP_LINE.matches(it) }) "not a tor geoip file" else null
+                if (validGeoIpSample(resource.name, sample)) null else "not a tor geoip file"
             }
         }
     }
@@ -296,6 +296,18 @@ class ResourceUpdater(
         private const val MAX_BYTES = 32L * 1024 * 1024
         private const val MIN_BRIDGES = 5
         private val GEOIP_LINE = Regex("""^\d+,\d+,[A-Z]{2}$""")
+        private val GEOIP6_LINE = Regex("""^[0-9a-fA-F:]+,[0-9a-fA-F:]+,[A-Z]{2}$""")
+
+        internal fun validGeoIpSample(name: String, sample: String): Boolean =
+            sample.lineSequence().any { line ->
+                if (name != SharedPolicy.TOR_GEOIP6) GEOIP_LINE.matches(line)
+                else GEOIP6_LINE.matches(line) && line.split(',').take(2).all { address ->
+                    ':' in address && runCatching {
+                        java.net.InetAddress.getByName(address) is java.net.Inet6Address
+                    }.getOrDefault(false)
+                }
+            }
+
         private val STATE_TIMESTAMPS = listOf("checkedAt", "okAt", "changedAt")
         private val STATE_TEXT = listOf("source", "error", "summary")
 
