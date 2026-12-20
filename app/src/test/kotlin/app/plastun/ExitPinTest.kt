@@ -19,6 +19,19 @@ class ExitPinTest {
         return "r Relay $id digest 2026-01-01 00:00:00 0.0.0.$index 443 0\ns $flags\n"
     }
 
+    @Test fun pendingExitStartsAtDescriptorLoadingWithoutWaitingForCircuits() {
+        val geo = directory.newFile()
+        val fixed = ExitPin(directory.root, "", geo)
+        assertFalse(fixed.canProbe(49))
+        assertTrue(fixed.canProbe(50))
+        assertEquals(ExitPin.PENDING, fixed.configured)
+        fixed.save("01".repeat(20))
+        assertFalse(fixed.canProbe(100))
+        val auto = ExitPin(directory.root, "", geo, false)
+        assertFalse(auto.canProbe(50))
+        assertTrue(auto.canProbe(100))
+    }
+
     @Test fun deviceRankingAndSwitchThreshold() {
         val active = ExitSample("active", 100, listOf(100, 100, 100))
         val close = ExitSample("close", 100, listOf(95, 95, 95))

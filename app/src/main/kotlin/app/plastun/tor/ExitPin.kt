@@ -16,6 +16,9 @@ internal class ExitPin(folder: File, country: String, private val geoip: File, v
 
     val configured: String? get() = current.takeIf { fixed || it != PENDING }
 
+    // Waiting for circuit readiness can deadlock with the pending ExitNodes restriction.
+    fun canProbe(bootstrap: Int) = if (fixed) current == PENDING && bootstrap >= 50 else bootstrap >= 100
+
     fun save(id: String) {
         checked(id)
         if (!fixed) {

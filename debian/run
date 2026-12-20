@@ -969,7 +969,7 @@ def run():
             pass
         while not stopping and all(child.poll() is None for child in children):
             now = time.monotonic()
-            if checks.active_batch and (progress >= 100 or pin.fixed and progress >= 75):
+            if checks.active_batch and pin.can_probe(progress):
                 pin.tick(control, now)
             unhealthy = checks.tick(progress >= 100 and not (pin.fixed and pin.current == PENDING), generation, batches[index])
             try:
@@ -1019,7 +1019,7 @@ def run():
                     checks.refresh_fallback(batches)
                     next_index, progress, since = check_bridge_progress(
                         control, batches, index, progress, since, unhealthy,
-                        online=bool(checks.profile))
+                        online=bool(checks.profile) and not (pin.busy and pin.current == PENDING))
                     if index != next_index:
                         generation += 1
                         index = next_index

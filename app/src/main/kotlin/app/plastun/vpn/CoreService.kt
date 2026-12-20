@@ -139,7 +139,11 @@ class CoreService : VpnService() {
     private suspend fun testedExits(selection: ExitPin, compare: Boolean): List<String> {
         val network = monitor.currentNetwork ?: return emptyList()
         val active = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) } ?: return emptyList()
-        val candidates = selection.choices(tor.exitConsensus()).take(options.exitProbeCount)
+        val consensus = tor.exitConsensus()
+        val geo = paths.resource(BundledResources.TOR_GEOIP)
+        tor.note("exit probe: bootstrap=${tor.state.value.bootstrap} geoipBytes=${geo.length()} consensusChars=${consensus.length}")
+        val candidates = selection.choices(consensus).take(options.exitProbeCount)
+        tor.note("exit probe: candidates=${candidates.size}")
         if (candidates.isEmpty()) return emptyList()
         val baseline = selection.current.takeIf { compare && it != ExitPin.PENDING }
         val ids = if (baseline == null) candidates else candidates + baseline
@@ -148,6 +152,7 @@ class CoreService : VpnService() {
             connectOptions?.exitCountry.orEmpty(), selection)
         val current = { !phase.finishing && monitor.currentNetwork == network && tor.state.value.running }
         val ranked = probe.exits(active, exitTransports, ids, baseline, current, ::exitProgress)
+        tor.note("exit probe: successful=${ranked.size}")
         return if (current() && bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) == active }) ranked
             else emptyList()
     }
@@ -167,7 +172,7 @@ class CoreService : VpnService() {
     private suspend fun exitLoop(selection: ExitPin) {
         while (!phase.finishing && (!selection.fixed || selection.current == ExitPin.PENDING)) {
             if (tor.state.value.running && monitor.currentNetwork != null &&
-                (tor.state.value.ready || selection.fixed && tor.state.value.bootstrap >= 75) &&
+                selection.canProbe(tor.state.value.bootstrap) &&
                 exitTestDue(selection) && exitLock.tryLock()) {
                 try {
                     val winner = testedExits(selection, true).firstOrNull()
@@ -178,10 +183,12 @@ class CoreService : VpnService() {
                         activateExit(selection, winner) -> "Выбран выход по результатам замеров"
                         else -> "Tor не принял выбор выхода"
                     }
+                    tor.note("exit probe: selected=${selection.current != ExitPin.PENDING}")
                     status.update { it.copy(exitMessage = message) }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    tor.note("exit probe: failed ${e.javaClass.simpleName}")
                     status.update { it.copy(exitMessage = "Проверка нод недоступна") }
                 } finally {
                     lastExitTest = SystemClock.elapsedRealtime()
@@ -573,6 +580,11 @@ class CoreService : VpnService() {
             bridgeLock.withLock {
                 val t = tor.state.value
                 if (phase.finishing || !t.running || t.ready) return@withLock
+                // A bridge change invalidates the measurements in testedExits().
+                if (exitLock.isLocked && pin?.current == ExitPin.PENDING) {
+                    networkSince = now
+                    return@withLock
+                }
                 if (now - maxOf(t.lastProgressAt, networkSince) < STALL_MS) return@withLock
                 bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = false) }
                 val next = (batchIndex + 1) % bridgeBatches.size

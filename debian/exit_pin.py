@@ -164,6 +164,11 @@ class ExitPin:
     def busy(self):
         return self.lock.locked() or self.worker is not None and self.worker.is_alive()
 
+    def can_probe(self, progress):
+        if self.fixed:
+            return self.current == PENDING and progress >= 50
+        return progress >= 100
+
     def tick(self, control, now):
         if self.stopped or self.fixed and self.current != PENDING:
             return

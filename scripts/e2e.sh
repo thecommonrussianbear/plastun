@@ -53,7 +53,13 @@ for _ in $(seq 1 96); do
   if ! adb shell pidof $PKG:core > /dev/null; then echo "core process is not running"; break; fi
   if echo "$daemon" | grep -q "Bootstrapped 100%"; then ok=1; break; fi
 done
-[ -n "$ok" ] || fail "tor did not bootstrap"
+if [ -z "$ok" ]; then
+  echo "Last Tor bootstrap milestones and exit probe diagnostics:"
+  echo "$daemon" | grep "Bootstrapped" | tail -8
+  echo "$ctl" | grep "exit probe:" | tail -20
+  adb shell run-as "$PKG" ls -l files/resources/tor-geoip || true
+  fail "tor did not bootstrap"
+fi
 
 for _ in $(seq 1 12); do
   adb shell run-as $PKG cat files/logs/tor.log | grep -q "VPN is up" && break

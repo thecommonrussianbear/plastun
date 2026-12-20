@@ -84,6 +84,16 @@ class ExitPinTests(unittest.TestCase):
             run.rotate_exit(self.control, "socks", [], lambda _: None, lambda _: False, self.pin)
         self.assertEqual(ids[1], self.pin.current)
 
+    def test_pending_pin_can_select_at_50_percent(self):
+        self.assertFalse(self.pin.can_probe(49))
+        self.assertTrue(self.pin.can_probe(50))
+        self.pin.bootstrap(self.control)
+        self.assertNotEqual(PENDING, self.pin.current)
+        self.assertFalse(self.pin.can_probe(100))
+        auto = ExitPin(self.root, self.geo, "", False)
+        self.assertFalse(auto.can_probe(50))
+        self.assertTrue(auto.can_probe(100))
+
     def test_default_and_explicit_auto(self):
         config = self.root / "settings"
         self.assertTrue(run.resources.settings(config)["fixed_exit"])

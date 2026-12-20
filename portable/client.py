@@ -392,7 +392,7 @@ class Application:
         if any(child.poll() is not None for child in self.children):
             self.schedule_restart()
             return
-        if self.checks.active_batch and (self.progress >= 100 or self.pin.fixed and self.progress >= 75):
+        if self.checks.active_batch and self.pin.can_probe(self.progress):
             self.pin.tick(self.tor_control, now)
         unhealthy = self.checks.tick(self.progress >= 100 and not (self.pin.fixed and self.pin.current == core.PENDING), self.generation, self.batches[self.index])
         rotating = self.exit_worker and self.exit_worker.is_alive()
@@ -438,7 +438,7 @@ class Application:
                 self.checks.refresh_fallback(self.batches)
             index, self.progress, self.since = core.check_bridge_progress(
                 self.tor_control, self.batches, self.index, self.progress, self.since, unhealthy,
-                online=bool(self.checks.profile))
+                online=bool(self.checks.profile) and not (self.pin.busy and self.pin.current == core.PENDING))
             if index != self.index:
                 self.generation += 1
                 self.index = index
