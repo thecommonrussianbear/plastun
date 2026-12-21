@@ -156,12 +156,12 @@ class BridgeHistory:
         return min(bridges, key=lambda bridge: entries.get(digest(bridge), (0,))[0], default=None)
 
 
-def measure(socks, url, size, cancel, *, identity="plastun-check"):
+def measure(socks, url, size, cancel, *, identity="plastun-check", password="check"):
     if cancel.is_set():
         return None
     try:
         args = [resources.CURL, "--disable", "--silent", "--fail", "--proto", "=https",
-                "--noproxy", "", "--proxy", socks, "--proxy-user", f"{identity}:check",
+                "--noproxy", "", "--proxy", socks, "--proxy-user", f"{identity}:{password}",
                 "--max-time", str(REQUEST_TIMEOUT), "--max-filesize", str(size or 16384),
                 "--output", os.devnull, "--write-out", "%{http_code} %{size_download} %{time_total}", "--url", url]
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
@@ -408,3 +408,120 @@ class BridgeChecks:
         self.cancel.set()
         self.cancel_probe()
         self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+class AdaptiveRoutes:
+    """Choose Tor isolation groups by listener on Linux or SOCKS credentials on Windows."""
+
+    def __init__(self, runtime, clock=time.monotonic, *, port=None):
+        self.port = port
+        self.clock = clock
+        self.link = runtime / ("route.id" if port else "tor.sock")
+        self.paths = [runtime / f"route{i}.sock" for i in range(3)]
+        self.select(0)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.cancel = Event()
+        self.pending = self.context = None
+        self.reset()
+
+    def listeners(self):
+        return [f"SocksPort unix:{p} IsolateSOCKSAuth" for p in self.paths]
+
+    def select(self, index):
+        tmp = self.link.with_suffix(".next")
+        tmp.unlink(missing_ok=True)
+        if self.port:
+            tmp.write_bytes(str(index).encode("ascii"))
+        else:
+            tmp.symlink_to(self.paths[index].name)
+        tmp.replace(self.link)
+        self.active = index
+
+    def reset(self):
+        self.cancel.set()
+        self.cancel = Event()
+        self.baseline = None
+        self.slow = 0
+        self.due = self.clock() + 30
+        self.compare_at = 0
+
+    def sample(self, index, cancel):
+        if self.port:
+            return measure(f"socks5h://127.0.0.1:{self.port}", BRIDGE_CHECKS["download_url"],
+                           BRIDGE_CHECKS["download_bytes"], cancel,
+                           identity=f"plastun-route-{index}", password="update")
+        return measure(f"socks5h://localhost{self.paths[index]}", BRIDGE_CHECKS["download_url"],
+                       BRIDGE_CHECKS["download_bytes"], cancel, identity="plastun", password="plastun")
+
+    def check(self, active, cancel, compare):
+        current = self.sample(active, cancel)
+        if not compare or cancel.is_set():
+            return current, None
+        # Warm each alternative before timing it to avoid measuring circuit setup.
+        candidates = [i for i in range(len(self.paths)) if i != active]
+        viable = [i for i in candidates if self.sample(i, cancel) is not None]
+        if not viable or cancel.is_set():
+            return current, None
+        times = {i: [] for i in [active] + viable}
+        for n in range(3):
+            for i in list(times)[n:] + list(times)[:n]:
+                if cancel.is_set():
+                    return None, None
+                value = self.sample(i, cancel)
+                times[i].append(value if value else float("inf"))
+        best = min(viable, key=lambda i: median(times[i]))
+        score = median(times[best])
+        old = median(times[active])
+        if score < float("inf") and score <= old * 0.75 and old - score >= 0.2:
+            return score, best
+        return current, None
+
+    def tick(self, ready, generation, profile, pin=None):
+        context = (ready, generation, profile)
+        if self.context != context:
+            self.context = context
+            self.reset()
+        now = self.clock()
+        if self.pending is not None:
+            if not self.pending.done():
+                return False
+            future, self.pending = self.pending, None
+            if self.token is not self.cancel:
+                return False
+            self.due = now + 120
+            try:
+                value, winner = future.result()
+                if self.comparing and winner is None and pin is not None and not pin.fixed:
+                    # A congested exit may slow down every circuit in this group.
+                    with pin.schedule_lock:
+                        if not pin.busy:
+                            pin.next_try = min(pin.next_try, now)
+                if winner is not None:
+                    self.select(winner)
+                    self.baseline, self.slow = value, 0
+                    self.compare_at = now + 900
+                    return True
+            except (OSError, ValueError):
+                return False
+            if value is None or value >= 3 or (self.baseline is not None and
+                    value >= max(self.baseline * 1.6, self.baseline + 0.5)):
+                self.slow += 1
+                if self.slow == 1:
+                    self.due = now + 30
+                elif now >= self.compare_at:
+                    self.due = now
+            else:
+                self.slow = 0
+                self.baseline = value if self.baseline is None else 0.8*self.baseline + 0.2*value
+        if ready and now >= self.due:
+            compare = self.slow >= 2 and now >= self.compare_at
+            if compare:
+                self.compare_at = now + 300
+            self.comparing = compare
+            self.token = self.cancel
+            self.pending = self.pool.submit(self.check, self.active, self.cancel, compare)
+        return False
+
+    def close(self):
+        self.cancel.set()
+        self.pool.shutdown(wait=True)

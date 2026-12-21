@@ -4,7 +4,7 @@ RU_DNS = '77.88.8.8'
 FAKEIP_RANGES = ['198.18.0.0/15', 'fc00::/18']
 DEFAULTS = {'obfuscated_only': False,
  'custom_only': False,
- 'fixed_exit': True,
+ 'fixed_exit': False,
  'anti_dpi': True,
  'whitelist': False,
  'strict_udp': False,

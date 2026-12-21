@@ -8,7 +8,7 @@ import java.util.Base64
 import java.util.Collections
 
 /** Keep the same relay identity across restarts, independently for each country preference. */
-internal class ExitPin(folder: File, country: String, private val geoip: File, val fixed: Boolean = true) {
+internal class ExitPin(folder: File, country: String, private val geoip: File, val fixed: Boolean = SharedPolicy.FIXED_EXIT) {
     private val region = normalizeExitCountry(country)
     private val file = File(folder, "exit-${region.ifEmpty { "any" }}.id")
     @Volatile var current = if (fixed && file.exists()) checked(file.readText().trim()) else PENDING

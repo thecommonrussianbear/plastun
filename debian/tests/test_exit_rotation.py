@@ -37,7 +37,7 @@ class ExitRotationTests(unittest.TestCase):
             read.assert_not_called()
             self.assertIn("Проверяем", monitor.tick(1, 0))
             monitor.worker.join(2)
-            self.assertIn("192.0.2.1 · Германия", monitor.tick(1, 1))
+            self.assertIn("192.0.2.1 · DE", monitor.tick(1, 1))
             monitor.tick(1, 300)
             self.assertEqual(1, read.call_count)
             monitor.tick(1, 301)

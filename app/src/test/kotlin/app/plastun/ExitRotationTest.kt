@@ -11,7 +11,7 @@ class ExitRotationTest {
         val display = ExitDisplay()
         val first = display.begin(0)!!
         assertNull(display.begin(1))
-        assertEquals("192.0.2.1 · Германия", display.complete(first, 100, "192.0.2.1", "de"))
+        assertEquals("192.0.2.1 · DE", display.complete(first, 100, "192.0.2.1", "de"))
         assertNull(display.begin(300099))
         val old = display.begin(300100)!!
         display.invalidate()

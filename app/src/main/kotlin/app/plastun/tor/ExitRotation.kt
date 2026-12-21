@@ -90,6 +90,8 @@ internal class ExitDisplay {
         active = false
         if (ticket != revision) return null
         next = now + if (ip == null || country == null) 60_000L else 300_000L
-        return if (ip == null) "IP и страна неизвестны" else "$ip · ${ExitRotation.countryName(country)}"
+        if (ip == null) return "IP и страна неизвестны"
+        val code = country?.trim()?.uppercase(Locale.ROOT)?.takeIf { it in Locale.getISOCountries() }
+        return "$ip · ${code ?: "—"}"
     }
 }

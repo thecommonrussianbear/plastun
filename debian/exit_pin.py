@@ -8,7 +8,7 @@ import time
 from threading import Lock, Thread
 
 import resources
-from shared_policy import DEFAULT_EXCLUDED_EXIT_COUNTRIES
+from shared_policy import DEFAULT_EXCLUDED_EXIT_COUNTRIES, DEFAULTS
 
 # No usable exit before the first identity is selected from Tor's consensus.
 PENDING = "0" * 40
@@ -72,7 +72,7 @@ def candidates(status, geoip, country, previous):
 
 
 class ExitPin:
-    def __init__(self, state, geoip, country, fixed=True):
+    def __init__(self, state, geoip, country, fixed=DEFAULTS["fixed_exit"]):
         self.fixed = fixed
         self.lock = Lock()
         self.stopped = False

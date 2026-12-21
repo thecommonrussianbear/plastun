@@ -1,7 +1,7 @@
 {
   "obfuscated_only": false,
   "custom_only": false,
-  "fixed_exit": true,
+  "fixed_exit": false,
   "anti_dpi": true,
   "whitelist": false,
   "strict_udp": false,

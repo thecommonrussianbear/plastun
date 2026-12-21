@@ -56,6 +56,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import app.plastun.tor.RouteSelector
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -238,6 +241,7 @@ class CoreService : VpnService() {
     }
 
     private fun clearExit() {
+        routeEpoch.incrementAndGet()
         synchronized(exitDisplay) {
             exitDisplay.invalidate()
             status.update { it.copy(exitLabel = "") }
@@ -524,6 +528,7 @@ class CoreService : VpnService() {
                 onNetworkChanged()
 
                 paths.torSocks.delete()
+                routeFile.delete()
                 paths.torDaemonLog.delete()
                 paths.lyrebirdState.resolve("lyrebird.log").delete()
                 val pt = Lyrebird(ComponentInfo.lyrebirdExecutable(this@CoreService), paths.lyrebirdState) {
@@ -555,6 +560,7 @@ class CoreService : VpnService() {
                 }
                 launch { bridgeWatchdog() }
                 launch { bridgeHealthLoop(transports, exitCountry) }
+                launch(Dispatchers.IO) { routeLoop() }
                 launch { resourceLoop() }
                 launch { speedLoop() }
                 launch { logTrimLoop() }
@@ -611,6 +617,74 @@ class CoreService : VpnService() {
                 bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = false) }
                 val next = (batchIndex + 1) % bridgeBatches.size
                 applyBridgeBatch(next)
+            }
+        }
+    }
+
+    private val routeEpoch = java.util.concurrent.atomic.AtomicLong()
+    private val routeFile get() = java.io.File(paths.torSocks.absolutePath + ".route")
+
+    private suspend fun routeLoop() {
+        val selector = RouteSelector()
+        var active = 0
+        var context: Triple<Network?, List<Bridge>?, Long>? = null
+        while (!phase.finishing) {
+            delay(2_000)
+            if (!adaptiveBridges || !tor.state.value.ready || bridgeProfile() == null ||
+                pin?.let { it.fixed && it.current == ExitPin.PENDING } == true) {
+                context = null
+                continue
+            }
+            val batch = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) }
+            val token = Triple(monitor.currentNetwork, batch, routeEpoch.get())
+            val now = SystemClock.elapsedRealtime()
+            if (context != token) {
+                context = token
+                selector.reset(now)
+            }
+            if (now < selector.due) continue
+            fun valid() = !phase.finishing && adaptiveBridges && tor.state.value.ready &&
+                token.first == monitor.currentNetwork && bridgeProfile() != null && token.third == routeEpoch.get()
+            suspend fun sample(id: Int): Long? {
+                currentCoroutineContext().ensureActive()
+                if (!valid() || bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) != batch }) return null
+                val start = SystemClock.elapsedRealtime()
+                val bytes = try {
+                    Libbox.plastunFetchWithIdentity(SharedPolicy.BRIDGE_DOWNLOAD_URL,
+                        paths.torSocks.absolutePath, 10, SharedPolicy.BRIDGE_DOWNLOAD_BYTES.toLong(),
+                        "plastun-route-$id").size
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return null
+                }
+                return (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
+                    .takeIf { valid() && bytes == SharedPolicy.BRIDGE_DOWNLOAD_BYTES }
+            }
+            val elapsed = sample(active)
+            if (!valid() || !selector.observe(SystemClock.elapsedRealtime(), elapsed)) continue
+            val winner = selector.compare(active) { sample(it) }
+            if (winner == null) {
+                if (valid() && pin?.fixed == false && !exitLock.isLocked &&
+                    bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) == batch }) {
+                    lastExitTest = null
+                }
+                continue
+            }
+            currentCoroutineContext().ensureActive()
+            bridgeLock.withLock {
+                if (!valid() || bridgeBatches.getOrNull(batchIndex) != batch) return@withLock
+                try {
+                    val tmp = java.io.File(paths.torSockets, "route.next")
+                    tmp.writeText(winner.first.toString())
+                    if (valid() && tmp.renameTo(routeFile)) {
+                        active = winner.first
+                        selector.promoted(SystemClock.elapsedRealtime(), winner.second)
+                        tor.note("Faster Tor route selected for new connections")
+                    }
+                } catch (_: java.io.IOException) {
+                    tor.logError("Could not save Tor route selection")
+                }
             }
         }
     }
@@ -1102,7 +1176,7 @@ class CoreService : VpnService() {
         if (!s.phase.active) return s
         val t = tor.state.value
         return s.copy(
-            fixedExit = pin?.fixed ?: true,
+            fixedExit = pin?.fixed ?: SharedPolicy.FIXED_EXIT,
             torBootstrap = t.bootstrap,
             torSummary = t.summary,
             reconnectNeeded = s.phase.vpnUp && runCatching { options.snapshot().connectOptions() != connectOptions }.getOrDefault(false),

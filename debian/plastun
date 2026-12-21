@@ -2,6 +2,8 @@
 """Interactive terminal control for Plastun on Debian."""
 
 import argparse
+from threading import Thread
+from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 import curses
 from datetime import datetime
@@ -187,20 +189,31 @@ def set_probe_option(mode, screen, option, value, running):
     return label + (" · сохранено, служба не ответила" if running else " · сохранено")
 
 
-def change_exit(mode, screen, history):
+def change_exit(mode, history):
     helper = ["/usr/bin/python3", str(library / "run"), "--newnym", mode]
-    curses.def_prog_mode()
-    curses.endwin()
-    try:
-        args = ["sudo", *helper] if mode == "vpn" else helper
-        result = subprocess.run(args, input=json.dumps(history), stdout=subprocess.PIPE,
-                                text=True, check=True, timeout=800)
-        message, history[:] = json.loads(result.stdout)
-        return message
-    finally:
-        curses.reset_prog_mode()
-        screen.clearok(True)
-        screen.refresh()
+    args = ["/usr/bin/sudo", "-n", *helper] if mode == "vpn" else helper
+    def execute(argv):
+        return subprocess.run(argv, input=json.dumps(history), capture_output=True, text=True, timeout=800)
+    result = execute(args)
+    if (mode == "vpn" and result.returncode and "sudo:" in result.stderr
+            and Path("/usr/bin/pkexec").exists()):
+        result = execute(["/usr/bin/pkexec", "--disable-internal-agent", *helper])
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip().splitlines()[-1] if result.stderr.strip()
+                           else "Не удалось сменить выход Tor")
+    message, history[:] = json.loads(result.stdout)
+    return message
+
+
+def rotate_background(mode, history):
+    result = Future()
+    def rotate():
+        try:
+            result.set_result(change_exit(mode, history))
+        except Exception as error:
+            result.set_exception(error)
+    Thread(target=rotate, daemon=True).start()
+    return result
 
 
 def update_now(mode, screen):
@@ -369,10 +382,19 @@ def interface(screen, mode):
     settings_ui.enable_mouse()
     exit_history = {"vpn": [], "proxy": []}
     notice = "Читаю состояние службы…"
+    rotation = None
     pending = None
     next_poll = 0.0
     with ThreadPoolExecutor(max_workers=1) as worker:
         while True:
+            if rotation is not None and rotation.done():
+                try:
+                    message = rotation.result()
+                    if mode == rotation_mode:
+                        notice = message
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    notice = str(error)
+                rotation = None
             if pending is not None and pending.done():
                 update = pending.result()
                 logs = update.logs if polled_logs else current.logs
@@ -441,7 +463,10 @@ def interface(screen, mode):
                     notice = "Запрошено отключение" if action == "stop" else "Запрошено подключение"
                     next_poll = 0.0
                 elif tab == 0 and key in (ord("n"), ord("N")):
-                    notice = change_exit(mode, screen, exit_history[mode])
+                    if rotation is None:
+                        rotation_mode = mode
+                        rotation = rotate_background(mode, exit_history[mode])
+                        notice = "Проверяем выходы Tor в фоне…"
                 elif tab == 1 and key in (ord("u"), ord("U")):
                     notice = update_now(mode, screen)
                     next_poll = 0.0

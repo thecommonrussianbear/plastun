@@ -25,7 +25,7 @@ class ExitPinTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.geo = self.root / "geoip"
         self.geo.write_text("# test\n0,1,DE\n2,2,RU\n3,6,FR\n")
-        self.pin = ExitPin(self.root, self.geo, "")
+        self.pin = ExitPin(self.root, self.geo, "", fixed=True)
         self.pin.test = lambda ids, report, baseline: ids
         self.lines = row(1) + row(2) + row(3, "Exit Running Valid BadExit") + row(4, "Running Valid") + row(5)
         self.calls = []
@@ -68,7 +68,7 @@ class ExitPinTests(unittest.TestCase):
     def test_rank_bootstrap_and_manual_change(self):
         flags = "Exit Running Valid Stable Fast"
         self.geo.write_text("0,1,DE\n2,6,FR\n")
-        self.pin = ExitPin(self.root, self.geo, "fr")
+        self.pin = ExitPin(self.root, self.geo, "fr", fixed=True)
         self.pin.test = lambda ids, report, baseline: ids
         self.lines = (row(1, flags) + "w Bandwidth=9000\n" +
                       row(2, flags) + "w Bandwidth=50\n" +
@@ -94,11 +94,11 @@ class ExitPinTests(unittest.TestCase):
         self.assertFalse(auto.can_probe(50))
         self.assertTrue(auto.can_probe(100))
 
-    def test_default_and_explicit_auto(self):
+    def test_automatic_default_and_explicit_fixed(self):
         config = self.root / "settings"
-        self.assertTrue(run.resources.settings(config)["fixed_exit"])
-        config.write_text('{"fixed_exit":false}')
         self.assertFalse(run.resources.settings(config)["fixed_exit"])
+        config.write_text('{"fixed_exit":true}')
+        self.assertTrue(run.resources.settings(config)["fixed_exit"])
         config.write_text('{"fixed_exit":"true"}')
         with self.assertRaises(ValueError):
             run.resources.settings(config)
@@ -115,18 +115,18 @@ class ExitPinTests(unittest.TestCase):
     def test_persistence_and_country(self):
         self.assertEqual(set(self.pin.choices(self.control)), {"01" * 20, "05" * 20})
         self.pin.install(self.control, "01" * 20)
-        restored = ExitPin(self.root, self.geo, "")
+        restored = ExitPin(self.root, self.geo, "", fixed=True)
         self.assertEqual("01" * 20, restored.current)
         self.assertEqual(["05" * 20], restored.choices(self.control))
-        self.assertEqual(["02" * 20], ExitPin(self.root, self.geo, "ru").choices(self.control))
-        self.assertEqual([], ExitPin(self.root, self.geo, "it").choices(self.control))
+        self.assertEqual(["02" * 20], ExitPin(self.root, self.geo, "ru", fixed=True).choices(self.control))
+        self.assertEqual([], ExitPin(self.root, self.geo, "it", fixed=True).choices(self.control))
         self.lines = row(5)
         restored.tick(self.control, 9999)
         self.assertFalse(restored.busy)
         self.assertEqual("01" * 20, restored.current)
         self.pin.path.write_text("arbitrary")
         with self.assertRaises(ValueError):
-            ExitPin(self.root, self.geo, "")
+            ExitPin(self.root, self.geo, "", fixed=True)
 
     def test_dead_exit_manual_replacement(self):
         self.pin.install(self.control, "01" * 20)
@@ -289,7 +289,7 @@ class ExitPinTests(unittest.TestCase):
             self.pin.bootstrap(self.control)
         self.assertEqual(61, self.pin.next_try)
         self.assertEqual("05"*20, self.pin.current)
-        restored = ExitPin(self.root, self.geo, "")
+        restored = ExitPin(self.root, self.geo, "", fixed=True)
         self.assertTrue(restored.can_probe(100))
         self.calls.clear()
         restored.test = Mock(side_effect=[None, [], ["05"*20]])
@@ -299,7 +299,7 @@ class ExitPinTests(unittest.TestCase):
             self.assertEqual(["05"*20], restored.test.call_args.args[0])
             self.assertEqual("05"*20, restored.current)
         self.assertFalse(self.calls)
-        self.assertFalse(ExitPin(self.root, self.geo, "").can_probe(100))
+        self.assertFalse(ExitPin(self.root, self.geo, "", fixed=True).can_probe(100))
 
     def test_unavailable_probe_does_not_replace_automatic_baseline(self):
         auto = ExitPin(self.root, self.geo, "", False)

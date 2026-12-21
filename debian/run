@@ -20,7 +20,7 @@ from threading import Thread, Event
 import time
 
 from bridge_health import (
-    BOOTSTRAP_TIMEOUT, BridgeChecks, BridgeHistory, downloaded_bridge_reader, measure_candidate, network_profile,
+    BOOTSTRAP_TIMEOUT, AdaptiveRoutes, BridgeChecks, BridgeHistory, downloaded_bridge_reader, measure_candidate, network_profile,
 )
 from shared_policy import EXIT_COUNTRY_NAMES, DEFAULT_EXCLUDED_EXIT_COUNTRIES, FAKEIP_RANGES, RU_DNS, RU_SUFFIXES
 from vless import outbound
@@ -363,7 +363,7 @@ def exit_ip(socks):
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
-def exit_country(control, ip):
+def exit_country(control, ip, *, compact=False):
     try:
         with control() as command:
             key = "ip-to-country/" + ip
@@ -372,7 +372,7 @@ def exit_country(control, ip):
             if re.fullmatch("[a-zA-Z]{2}", code) and answer.startswith(key + "="):
                 code = code.upper()
                 if code in EXIT_COUNTRY_NAMES:
-                    return f"{EXIT_COUNTRY_NAMES[code]} · {code}"
+                    return code if compact else f"{EXIT_COUNTRY_NAMES[code]} · {code}"
     except (OSError, IndexError, UnicodeError):
         pass
     return "страна неизвестна"
@@ -392,9 +392,10 @@ class ExitMonitor:
     def check(self, ticket):
         try:
             ip = exit_ip(self.socks)
-            country = exit_country(self.control, ip)
-            interval = 60 if country == "страна неизвестна" else 300
-            self.result = ticket, f"{ip} · {country}", interval
+            country = exit_country(self.control, ip, compact=True)
+            known = country in EXIT_COUNTRY_NAMES
+            interval = 300 if known else 60
+            self.result = ticket, f"{ip} · {country if known else '—'}", interval
         except (OSError, ValueError, subprocess.SubprocessError):
             self.result = ticket, "IP и страна неизвестны", 60
 
@@ -866,9 +867,12 @@ def run():
         bundled = cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
     history_path = state / ("bridge-history-proxy.json" if proxy else "bridge-history-tun.json")
     batches, candidates = bridge_plan(custom, bundled, policy, history_path)
+    routes = AdaptiveRoutes(runtime)
+    listeners = routes.listeners() + [f"ControlSocket {runtime / 'control.sock'}",
+                                      f"CookieAuthFile {runtime / 'control.authcookie'}"]
     torrc = runtime / "torrc"
     torrc.write_text(tor_config(runtime, state, batches[0], LIB / "lyrebird", RESOURCES / "tor", updated, transport_proxy,
-                                  exit_country=policy["exit_country"], pin=pin),
+                                  listeners, exit_country=policy["exit_country"], pin=pin),
                      encoding="utf-8")
     config = runtime / "sing-box.json"
     ipv6 = has_ipv6()
@@ -983,7 +987,7 @@ def run():
                 revision = 0
             ready = progress >= 100 and checks.profile and checks.outage is None and not checks.failures
             ready = ready and (not pin.fixed or pin.current != PENDING)
-            label = monitor.tick((checks.epoch, revision, pin.current) if ready else None, now)
+            label = monitor.tick((checks.epoch, revision, pin.current, routes.active) if ready else None, now)
             label = ("Фикс. · " if pin.fixed else "Авто · ") + (label or pin.error or "нет связи · N сменить")
             if pin.error and pin.error not in label:
                 label += " | " + pin.error
@@ -1032,6 +1036,9 @@ def run():
                     if unhealthy:
                         raise RuntimeError("Tor control socket unavailable after health checks failed") from error
                 next_sample = now + 5
+            if routes.tick(bool(policy["adaptive_bridges"] and ready and not unhealthy and not checks.activating),
+                           (generation, revision, pin.current), checks.profile, pin):
+                print("Selected faster Tor route for new connections", flush=True)
             time.sleep(0.25)
         if not stopping:
             failed = next(child for child in children if child.returncode is not None)
@@ -1042,6 +1049,7 @@ def run():
     finally:
         pin.stopped = True
         stop_rotation.set()
+        routes.close()
         checks.close()
         stop_children([verifier] if verifier is not None else children)
         if recovery_updater is not None:

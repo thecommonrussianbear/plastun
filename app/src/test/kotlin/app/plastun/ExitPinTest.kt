@@ -21,7 +21,7 @@ class ExitPinTest {
 
     @Test fun pendingExitStartsAtDescriptorLoadingWithoutWaitingForCircuits() {
         val geo = directory.newFile()
-        val fixed = ExitPin(directory.root, "", geo)
+        val fixed = ExitPin(directory.root, "", geo, fixed = true)
         assertFalse(fixed.canProbe(49))
         assertTrue(fixed.canProbe(50))
         assertEquals(ExitPin.PENDING, fixed.configured)
@@ -34,7 +34,7 @@ class ExitPinTest {
 
     @Test fun directoryFallbackIsVerifiedWithoutReplacingFixedRelay() {
         val geo = directory.newFile()
-        val pin = ExitPin(directory.root, "de", geo)
+        val pin = ExitPin(directory.root, "de", geo, fixed = true)
         val a = "01".repeat(20)
         val b = "02".repeat(20)
         val ids = listOf(a, b)
@@ -43,13 +43,13 @@ class ExitPinTest {
         assertTrue(initial.fallback)
         assertEquals(listOf(a), initial.ids)
         pin.save(a, initial.fallback)
-        val restored = ExitPin(directory.root, "de", geo)
+        val restored = ExitPin(directory.root, "de", geo, fixed = true)
         assertTrue(restored.canProbe(100))
         assertTrue(restored.resolve(ids, null, true).ids.isEmpty())
         assertTrue(restored.resolve(ids, listOf(b), true).ids.isEmpty())
         assertTrue(restored.needsCheck)
         assertEquals(listOf(a), restored.resolve(ids, listOf(b, a), true).ids)
-        assertFalse(ExitPin(directory.root, "de", geo).canProbe(100))
+        assertFalse(ExitPin(directory.root, "de", geo, fixed = true).canProbe(100))
         assertEquals(listOf(b), restored.resolve(ids, null, false).ids)
         val auto = ExitPin(directory.root, "de", geo, false)
         auto.save(a, true)
@@ -71,12 +71,12 @@ class ExitPinTest {
 
     @Test fun automaticSelectionNeverOverwritesFixedExit() {
         val geo = directory.newFile()
-        ExitPin(directory.root, "de", geo).save("01".repeat(20))
+        ExitPin(directory.root, "de", geo, fixed = true).save("01".repeat(20))
         val auto = ExitPin(directory.root, "de", geo, false)
         assertNull(auto.configured)
         auto.save("02".repeat(20))
         assertEquals("02".repeat(20), auto.configured)
-        assertEquals("01".repeat(20), ExitPin(directory.root, "de", geo).current)
+        assertEquals("01".repeat(20), ExitPin(directory.root, "de", geo, fixed = true).current)
     }
 
     @Test fun exitIntervalDefaultsAndLimits() {
@@ -108,7 +108,7 @@ class ExitPinTest {
 
     @Test fun ranksEligibleExitsAndSkipsCurrent() {
         val geo = directory.newFile().apply { writeText("0,1,DE\n2,6,FR\n") }
-        val pin = ExitPin(directory.root, "fr", geo)
+        val pin = ExitPin(directory.root, "fr", geo, fixed = true)
         val flags = "Exit Running Valid Fast Stable"
         val all = row(1, flags) + "w Bandwidth=9000\n" +
             row(2, flags) + "w Bandwidth=50\n" +
@@ -122,25 +122,25 @@ class ExitPinTest {
         assertEquals(ids.drop(1), pin.choices(all))
     }
 
-    @Test fun pinnedByDefaultAndAutomaticCanBeSaved() {
+    @Test fun automaticByDefaultAndFixedCanBeSaved() {
         val options = Options(directory.root)
-        assertTrue(options.snapshot().fixedExit)
-        options.fixedExit = false
-        assertFalse(Options(directory.root).snapshot().fixedExit)
+        assertFalse(options.snapshot().fixedExit)
+        options.fixedExit = true
+        assertTrue(Options(directory.root).snapshot().fixedExit)
     }
 
     @Test fun identityPersistsAndBadExitsAreSkipped() {
         val geo = directory.newFile().apply { writeText("0,1,DE\n2,2,RU\n3,5,FR\n") }
         val all = row(1) + row(2) + row(3, "Exit Running Valid BadExit") + row(4, "Running Valid") + row(5)
-        val pin = ExitPin(directory.root, "", geo)
+        val pin = ExitPin(directory.root, "", geo, fixed = true)
         assertEquals(ExitPin.PENDING, pin.current)
         assertEquals(setOf("01".repeat(20), "05".repeat(20)), pin.choices(all).toSet())
         pin.save("01".repeat(20))
-        val restart = ExitPin(directory.root, "", geo)
+        val restart = ExitPin(directory.root, "", geo, fixed = true)
         assertEquals("01".repeat(20), restart.current)
         assertEquals(listOf("05".repeat(20)), restart.choices(all))
-        assertEquals(listOf("02".repeat(20)), ExitPin(directory.root, "ru", geo).choices(all))
-        assertEquals(emptyList<String>(), ExitPin(directory.root, "it", geo).choices(all))
+        assertEquals(listOf("02".repeat(20)), ExitPin(directory.root, "ru", geo, fixed = true).choices(all))
+        assertEquals(emptyList<String>(), ExitPin(directory.root, "it", geo, fixed = true).choices(all))
         assertThrows(IllegalArgumentException::class.java) { pin.save("bad") }
         val config = TorConfig.build(geo, emptyMap(), geo, emptyList(), geo, "de", restart.current)
         assertEquals(listOf("ExitNodes \$" + restart.current), config.lines().filter { it.startsWith("ExitNodes ") })

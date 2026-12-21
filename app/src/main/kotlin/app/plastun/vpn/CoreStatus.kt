@@ -1,6 +1,7 @@
 package app.plastun.vpn
 
 import android.content.Intent
+import app.plastun.core.SharedPolicy
 
 /** State of the :core process, sent to the UI as a package-local broadcast. */
 data class CoreStatus(
@@ -13,7 +14,7 @@ data class CoreStatus(
     val detail: String = "",
     /** Settings that apply only at connect time (anti-DPI, white lists) changed since this connection started. */
     val reconnectNeeded: Boolean = false,
-    val fixedExit: Boolean = true,
+    val fixedExit: Boolean = SharedPolicy.FIXED_EXIT,
     val exitLabel: String = "",
     val exitMessage: String = "",
     val changingExit: Boolean = false,
@@ -44,7 +45,7 @@ data class CoreStatus(
         private const val EXTRA_RECONNECT = "reconnect_needed"
 
         fun fromIntent(intent: Intent) = CoreStatus(
-            fixedExit = intent.getBooleanExtra("fixed_exit", true),
+            fixedExit = intent.getBooleanExtra("fixed_exit", SharedPolicy.FIXED_EXIT),
             exitLabel = intent.getStringExtra("exit_label").orEmpty(),
             exitMessage = intent.getStringExtra("exit_message").orEmpty(),
             changingExit = intent.getBooleanExtra("changing_exit", false),

@@ -57,14 +57,14 @@ class DesktopSettingsTests(unittest.TestCase):
         self.page.draw(screen, 5, 15, 1, 2)
         with patch.object(curses, "getmouse", return_value=(0, 12, 7, 0, 0)):
             self.page.feed(curses.KEY_MOUSE)
-        self.assertFalse(self.page.values["fixed_exit"])
+        self.assertTrue(self.page.values["fixed_exit"])
         self.page.feed(9)
         self.page.feed(10)
         self.enter("DE")
         self.assertEqual("de", resources.settings(self.path)["exit_country"])
         self.page.feed(curses.KEY_UP)
         self.page.feed(32)
-        self.assertTrue(self.page.values["fixed_exit"])
+        self.assertFalse(self.page.values["fixed_exit"])
 
     def test_country_error_and_clear(self):
         self.page.shortcut("exit_country")

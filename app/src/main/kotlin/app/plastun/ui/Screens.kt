@@ -917,8 +917,8 @@ private fun NetworkPolicyPanel(paths: Paths) {
             { options.captivePortalBypass = it }, ::changed,
         )
         PolicySwitch(
-            "АДАПТИВНЫЕ МОСТЫ",
-            "Проверять скачанные мосты в фоне. Переключаться после двух заметно более быстрых замеров. Свои мосты сохраняют приоритет.",
+            "АДАПТИВНЫЕ МОСТЫ И МАРШРУТЫ",
+            "В фоне проверять мосты и скорость Tor. При замедлении выбирать более быстрый маршрут для новых соединений. Проверки маршрута расходуют около 41 МБ в сутки без повторов.",
             remember { runCatching { options.adaptiveBridges }.getOrDefault(true) },
             { options.adaptiveBridges = it }, ::changed,
         )

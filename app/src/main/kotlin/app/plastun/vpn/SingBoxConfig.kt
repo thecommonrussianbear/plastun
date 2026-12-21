@@ -217,7 +217,8 @@ object SingBoxConfig {
             ),
         ),
         "outbounds" to arr(
-            obj("type" to "tor-unix", "tag" to "tor", "path" to p.torSocksSocket),
+            obj("type" to "tor-unix", "tag" to "tor", "path" to p.torSocksSocket,
+                "route_file" to p.torSocksSocket + ".route"),
             obj("type" to "direct", "tag" to "direct"),
             *p.whitelist.toTypedArray(),
             *(

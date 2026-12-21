@@ -3,6 +3,7 @@ package torunix
 import (
 	"context"
 	"net"
+	"os"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -68,4 +69,17 @@ func TestBridgePoolRollsBackWithoutClosingOpenStreams(t *testing.T) {
 		t.Fatal("candidate did not retire exactly once after its stream closed")
 	}
 	pool.selectServer(nil)
+}
+
+func TestRouteIsolation(t *testing.T) {
+	path := t.TempDir() + "/route"
+	for _, test := range []struct{ raw, want string }{{"1", "1"}, {"2", "2"}, {"3", "0"}, {"1\n", "0"}, {"0", "0"}} {
+		if err := os.WriteFile(path, []byte(test.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		user, password := routeCredentials(path)
+		if user != "plastun-route-"+test.want || password != "update" {
+			t.Fatal("incorrect route credentials")
+		}
+	}
 }

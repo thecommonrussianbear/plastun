@@ -235,6 +235,7 @@ class SingBoxConfigTest {
         assertEquals("gvisor", tun.getString("stack"))
         val tor = config.getJSONArray("outbounds").getJSONObject(0)
         assertEquals("tor-unix", tor.getString("type"))
+        assertEquals(params.torSocksSocket + ".route", tor.getString("route_file"))
     }
 
     @Test

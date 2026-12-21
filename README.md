@@ -123,7 +123,7 @@ The application persists the settings automatically. The following desktop confi
   "allow_lan": true,
   "direct_domains": ["example.org", "пример.рф"],
   "exit_country": "",
-  "fixed_exit": true,
+  "fixed_exit": false,
   "exit_probe_count": 5,
   "exit_probe_interval_minutes": 15,
   "applications": {
@@ -161,8 +161,8 @@ Remove all entries or use an empty array to clear your direct-domain rules.
 
 On Android open **Настройки → Страна выхода Tor** and tap the mode button. On Debian, AppImage and Windows use **Настройки → Выход Tor** and **Страна выхода**. Enter a two-letter code or clear the field for automatic country selection. Reconnect after changing the mode or country.
 
-- **Fixed** (default, `"fixed_exit": true`). On first use Plastun tests candidates on this device and saves the winning relay fingerprint separately for each country preference, including the empty preference. Until a relay is selected, ordinary Tor exits are blocked. The first test retries after one minute if it finds no usable relay. Reconnects, restarts, bridge switches and health checks keep a saved fingerprint. If a saved exit is unavailable or blocks a destination, change it manually or switch modes.
-- **Automatic** (`"fixed_exit": false`). Tor can serve traffic within the country preference while the initial test runs. Plastun then selects one relay for the session and tests alternatives at the configured interval after each completed round or manual change (15 minutes by default). If the first selection fails it retries after one minute. Subsequent rounds test the current relay in addition to the requested candidates. A challenger needs at least **5 more points out of 100** to replace a working relay. If the current relay fails its test, the best successful challenger wins. With no successful alternative the current choice stays in place. Sleep or loss of connectivity can delay the next round. Automatic mode never overwrites a saved fixed choice.
+- **Fixed** (`"fixed_exit": true`). On first use Plastun tests candidates on this device and saves the winning relay fingerprint separately for each country preference, including the empty preference. Until a relay is selected, ordinary Tor exits are blocked. The first test retries after one minute if it finds no usable relay. Reconnects, restarts, bridge switches and health checks keep a saved fingerprint. If a saved exit is unavailable or blocks a destination, change it manually or switch modes.
+- **Automatic** (default, `"fixed_exit": false`). Tor can serve traffic within the country preference while the initial test runs. Plastun then selects one relay for the session and tests alternatives at the configured interval after each completed round or manual change (15 minutes by default). If the first selection fails it retries after one minute. Subsequent rounds test the current relay in addition to the requested candidates. A challenger needs at least **5 more points out of 100** to replace a working relay. If the current relay fails its test, the best successful challenger wins. With no successful alternative the current choice stays in place. Sleep or loss of connectivity can delay the next round. Automatic mode never overwrites a saved fixed choice.
 - **Country** applies in both modes. Use `"exit_country": "de"` for Germany or `""` for no country preference. RU and BY are excluded unless explicitly selected. Selecting automatic country leaves the mode unchanged.
 
 ### If the test Tor instance cannot start
@@ -209,7 +209,7 @@ The check contacts [Tor Check](https://check.torproject.org/api/ip) over Tor SOC
 
 ### Check a different exit IP
 
-On Android, tap **Сменить выходную ноду** on the Network tab when connected. On Debian, AppImage and Windows press `N` on the Network tab. Debian TUN uses sudo for access to the service and shows progress in the terminal while checking. The selected country and any direct routing exceptions stay unchanged.
+On Android, tap **Сменить выходную ноду** on the Network tab when connected. On Debian, AppImage and Windows press `N` on the Network tab. Debian TUN uses non-interactive sudo or a graphical authorization prompt. The terminal remains active. The selected country and any direct routing exceptions stay unchanged.
 
 1. In both modes the button runs a fresh round of on-device tests, excluding the currently selected fingerprint. The fastest qualifying alternative by score is tried first, even when the old exit is faster. If all measured candidates fail, the current choice stays in place. If the test instance cannot start, the directory fallback applies. Allow an ongoing test to finish before requesting a manual change. Plastun checks the previous IP over HTTPS through the main Tor SOCKS endpoint using [Tor Check](https://check.torproject.org/api/ip). If the previous IP is unavailable, the request still proceeds and the result cannot confirm an IP change. There is no direct fallback.
 2. Each attempt uses a different tested relay in score order. In fixed mode the last applied fingerprint stays saved even if the IP check fails. In automatic mode the periodic schedule resumes after the request. In both modes Plastun asks Tor for new circuits with `SIGNAL NEWNYM`, waits 11 seconds and checks again. There are up to five attempts. Slow responses may take the total time beyond one minute. A control error stops the operation.
@@ -394,3 +394,38 @@ build/windows-venv/Scripts/python.exe windows/build.py
 The executable is written to `dist/windows/Plastun.exe`.
 
 See [`native/versions.env`](native/versions.env) for the sing-box and lyrebird versions. Packages include license notices for bundled third-party components.
+
+### Фоновый выбор маршрута Tor на Android, Windows и Linux
+
+На всех платформах параметр `adaptive_bridges` включает также проверку маршрута.
+Через 30 секунд после подключения, затем примерно каждые 2 минуты Plastun
+скачивает через Tor контрольный файл с raw.githubusercontent.com (57 609 байт,
+около 41 МБ в сутки без повторов и накладных расходов). Измеряется полное время
+запроса. Это ориентир для HTTPS, скорость конкретного сайта может отличаться.
+
+При ошибке, времени от 3 секунд или росте времени минимум на 60% и 0,5 секунды
+Plastun повторяет проверку через 30 секунд. После двух плохих результатов
+он прогревает две другие группы соединений в том же Tor и сравнивает медианы
+трёх загрузок. Для смены нужен выигрыш от 25% и 0,2 секунды. Повторный поиск
+возможен через 5 минут, после переключения действует пауза 15 минут.
+При смене сети история замеров сбрасывается.
+
+Новые подключения sing-box используют выбранную группу Tor. Открытые потоки
+продолжают работать через прежний маршрут. Tor сам выбирает цепочки внутри
+группы, поэтому смена IP или страны не гарантирована. Настройки страны действуют
+для всех групп. Клавиша N отдельно запрашивает NEWNYM в фоне. В Debian VPN
+используется sudo без ввода в терминале, при необходимости — графический
+агент polkit. Без агента и действующей авторизации sudo запрос может завершиться
+ошибкой. Прокси и AppImage дополнительных прав для N не запрашивают.
+
+На Windows и Android группы различаются учётными данными SOCKS5, на Linux —
+локальными сокетами. Для Windows нужно пересобрать sing-box, для Android —
+libbox. Сборки с прежними нативными библиотеками несовместимы с новой
+конфигурацией. На Android настройка называется «Адаптивные мосты и маршруты».
+При выборе маршрута приложение не меняет правила прямого подключения.
+
+Если замедление подтвердилось и ни одна альтернативная цепочка не выиграла,
+автоматический режим (`"fixed_exit": false`) запускает досрочное сравнение
+выходных узлов. В фиксированном режиме сохраняется выбранный выходной узел,
+меняется только путь до него. На экране сети страна обозначается кодом из двух
+букв, при отсутствии данных — прочерком.

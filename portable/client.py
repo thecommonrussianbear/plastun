@@ -1,6 +1,7 @@
 """Portable entry point: the Windows EXE and the Linux AppImage."""
 
 import argparse
+import tempfile
 from contextlib import contextmanager
 import ctypes
 import locale
@@ -17,7 +18,7 @@ import sys
 import time
 
 import settings_ui
-from bridge_health import BridgeChecks, downloaded_bridge_reader
+from bridge_health import AdaptiveRoutes, BridgeChecks, downloaded_bridge_reader
 import core
 import resources
 from threading import Event, Thread
@@ -103,7 +104,7 @@ def local_ports():
         return tuple(listener.getsockname()[1] for listener in listeners)
 
 
-def prepare(mode, config):
+def prepare(mode, config, routes=None):
     policy = resources.settings(config)
     runtime = DATA / "runtime"
     runtime.mkdir(exist_ok=True)
@@ -131,8 +132,15 @@ def prepare(mode, config):
                               updated=updated, policy=policy, transport_proxy=transport, vless=servers, vless_feed=vless_feed)
     for inbound in sb["inbounds"]:
         inbound.pop("exclude_uid", None)
+    if WINDOWS:
+        routes = AdaptiveRoutes(runtime, port=tor_port)
     for entry in sb["outbounds"]:
-        if entry["tag"] == "tor":
+        if entry["tag"] == "tor" and WINDOWS:
+            entry.clear()
+            entry.update(type="tor-unix", tag="tor", loopback_port=tor_port, route_file=str(routes.link))
+        elif entry["tag"] == "tor" and routes is not None:
+            entry["path"] = str(routes.link)
+        elif entry["tag"] == "tor":
             entry.clear()
             entry.update(type="socks", tag="tor", server="127.0.0.1", server_port=tor_port, version="5")
     for rule in sb["route"]["rules"]:
@@ -147,6 +155,8 @@ def prepare(mode, config):
                        if not line.startswith(("SocksPort ", "ControlSocket ", "CookieAuthFile ")))
     torrc += f'\nSocksPort 127.0.0.1:{tor_port} IsolateSOCKSAuth\nControlPort 127.0.0.1:{control_port}\n'
     torrc += f'CookieAuthFile {json.dumps(str(cookie))}\n'
+    if routes is not None and not WINDOWS:
+        torrc += "\n".join(routes.listeners()) + "\n"
     # Tor paths are portable across Windows and POSIX when using forward slashes.
     torrc = torrc.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
     tor_file = tor_runtime / "torrc"
@@ -167,7 +177,7 @@ def prepare(mode, config):
                           custom=own, refresh=refresh,
                           reject_transport=(lambda: resources.reject_vless_trial(vless_feed)) if vless_feed else None)
     core.configure_exit_tests(pin, checks, tor_runtime, start_probe, render_probe, tcp=True)
-    return config_file, tor_file, tor_port, control_port, batches, transport, checks, pin
+    return config_file, tor_file, tor_port, control_port, batches, transport, checks, pin, routes
 
 
 @contextmanager
@@ -188,6 +198,7 @@ def start_probe(config):
 
 class Application:
     def __init__(self, config):
+        self.routes = self.route_dir = self.rotation = None
         self.config = config
         self.proxy = Proxy(DATA)
         self.proxy.restore()
@@ -239,7 +250,15 @@ class Application:
                     listener.bind(("127.0.0.1", PORT))
                 except OSError:
                     raise RuntimeError("Порт 12334 занят другим процессом") from None
-        config, torrc, tor_port, control_port, self.batches, transport, self.checks, self.pin = prepare(self.mode, self.config)
+        try:
+            if not WINDOWS:
+                self.route_dir = tempfile.TemporaryDirectory(prefix="plastun-", dir="/tmp")
+                self.routes = AdaptiveRoutes(Path(self.route_dir.name))
+            config, torrc, tor_port, control_port, self.batches, transport, self.checks, self.pin, self.routes = prepare(
+                self.mode, self.config, self.routes)
+        except Exception:
+            self.close_routes()
+            raise
         self.tor_port, self.control_port = tor_port, control_port
         self.exit_monitor = core.ExitMonitor(self.tor_control, self.checks.main_socks)
         try:
@@ -272,6 +291,14 @@ class Application:
                 time.sleep(0.1)
         raise RuntimeError("Локальный прокси не запустился. Откройте журнал.")
 
+    def close_routes(self):
+        if self.routes:
+            self.routes.close()
+            self.routes = None
+        if self.route_dir:
+            self.route_dir.cleanup()
+            self.route_dir = None
+
     def stop(self):
         self.exit_cancel.set()
         if self.pin:
@@ -292,6 +319,8 @@ class Application:
             for child in self.children:
                 child.wait(timeout=5)
             self.children.clear()
+            self.close_routes()
+            self.rotation = None
             if self.log:
                 self.log.close()
                 self.log = None
@@ -398,7 +427,11 @@ class Application:
         rotating = self.exit_worker and self.exit_worker.is_alive()
         ready = (self.progress >= 100 and self.checks.profile and not self.checks.failures
                  and self.checks.outage is None and not rotating)
-        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current) if ready and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
+        if self.routes.tick(bool(ready and self.checks.policy["adaptive_bridges"] and not unhealthy
+                                 and not self.checks.activating and (not self.pin.fixed or self.pin.current != core.PENDING)),
+                            (self.generation, self.exit_worker, self.pin.current), self.checks.profile, self.pin):
+            self.message = "Выбран более быстрый маршрут Tor для новых соединений"
+        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current, self.routes.active) if ready and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
         if self.checks.resumed:
             self.next_update = now
         if not unhealthy and now >= self.next_update and self.updater is None:
