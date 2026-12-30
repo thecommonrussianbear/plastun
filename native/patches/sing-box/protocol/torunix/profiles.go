@@ -29,6 +29,8 @@ import (
 )
 
 type ProfileOptions struct {
+	GeoIP    string   `json:"geoip,omitempty"`
+	GeoIP6   string   `json:"geoip6,omitempty"`
 	Dir      string   `json:"dir"`
 	Starter  string   `json:"starter,omitempty"`
 	Mode     string   `json:"mode"`
@@ -47,6 +49,7 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
+	problem    string
 	onVerified func(result)
 	previousMS int64
 	qualityAt  time.Time
@@ -282,60 +285,18 @@ func (c *candidate) close() {
 	}
 }
 
-const traceURL = "https://www.cloudflare.com/cdn-cgi/trace"
-const backupTraceURL = "https://api.myip.com/"
-
-func traceResult(body string) (string, string) {
-	var ip, loc string
-	if strings.HasPrefix(strings.TrimSpace(body), "{") {
-		var value struct{ IP, CC string }
-		if json.Unmarshal([]byte(body), &value) != nil {
-			return "", ""
-		}
-		ip, loc = value.IP, value.CC
-	} else {
-		for _, line := range strings.Split(body, "\n") {
-			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-			switch key {
-			case "ip":
-				ip = value
-			case "loc":
-				loc = value
-			}
-		}
-	}
-	a, err := netip.ParseAddr(ip)
-	loc = strings.ToUpper(loc)
-	if err != nil || !safeIP(a.Unmap()) || len(loc) != 2 || loc[0] < 'A' || loc[0] > 'Z' || loc[1] < 'A' || loc[1] > 'Z' || loc == "XX" || loc == "ZZ" {
-		return "", ""
-	}
-	return ip, loc
-}
-
-func routeTrace(ctx context.Context, fetch func(context.Context, string) string) (string, string, int64) {
-	for _, target := range []string{traceURL, backupTraceURL} {
-		if ctx.Err() != nil {
-			break
-		}
-		at := time.Now()
-		request, cancel := context.WithTimeout(ctx, 4*time.Second)
-		ip, loc := traceResult(fetch(request, target))
-		cancel()
-		if ip != "" {
-			return ip, loc, max(time.Since(at).Milliseconds(), int64(1))
-		}
-	}
-	return "", "", 0
-}
-
-// Also used for the first route: a TLS handshake alone cannot prove
-// the server forwards an HTTPS request and returns a valid response.
 func (g *profiles) trace(ctx context.Context, c *candidate) bool {
+	c.problem = ""
 	if !g.activate(ctx, c) {
+		c.problem = "не удалось запустить маршрут"
 		return false
 	}
-	ip, loc, ms := routeTrace(ctx, func(t context.Context, url string) string { return get(t, c.live, url, 8192) })
-	if ip == "" {
+	ip, loc, ms := g.cfg.verifyRoute(ctx, func(t context.Context, url string) string { return get(t, c.live, url, 8192) })
+	if ms == 0 || c.Protocol == "tor" && (ip == "" || loc == "") {
+		c.problem = "нет подтверждения HTTPS"
+		if ctx.Err() != nil {
+			c.problem = "таймаут проверки"
+		}
 		return false
 	}
 	// Record only the first validated HTTPS trace over the actual Tor outbound.
@@ -375,14 +336,13 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 		c.qualityAt = time.Now()
 		c.SpeedKbps, c.Stability = 0, 0
 		var times []int64
-		size := int64(16384)
-		target := "https://speed.cloudflare.com/__down?bytes=16384"
+		size := int64(57609)
+		target := sampleURL
 		for i := 0; i < 3 && ctx.Err() == nil; i++ {
 			t := time.Now()
 			sample := get(ctx, c.live, target, size)
 			if i == 0 && int64(len(sample)) != size && ctx.Err() == nil && g.cfg.Strategy != "eco" {
-				target = "https://raw.githubusercontent.com/thecommonrussianbear/plastun/150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png"
-				size = 57609
+				target = sampleMirror
 				t = time.Now()
 				sample = get(ctx, c.live, target, size)
 			}
@@ -708,6 +668,22 @@ func (g *profiles) export() {
 		return z.Close()
 	})
 }
+func (g *profiles) logVPN(line string) {
+	if g.logger != nil {
+		g.logger.Info(line)
+	}
+	if g.cfg.Dir != "" {
+		path := g.path("switches.log")
+		flags := os.O_APPEND | os.O_CREATE | os.O_WRONLY
+		if st, e := os.Stat(path); e == nil && st.Size() >= 65536 {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		}
+		if f, e := os.OpenFile(path, flags, 0600); e == nil {
+			fmt.Fprintln(f, line)
+			f.Close()
+		}
+	}
+}
 func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	g.mu.Lock()
 	old := g.active
@@ -736,20 +712,7 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 			return fmt.Sprintf("%s %s %d кбит/с %d мс", x.Protocol, x.Country, x.SpeedKbps, x.MS)
 		}
 		line := fmt.Sprintf("%s VPN %s: %s → %s", time.Now().Format(time.RFC3339), reason, describe(old), describe(c))
-		if g.logger != nil {
-			g.logger.Info(line)
-		}
-		if g.cfg.Dir != "" {
-			path := g.path("switches.log")
-			flags := os.O_APPEND | os.O_CREATE | os.O_WRONLY
-			if st, e := os.Stat(path); e == nil && st.Size() >= 65536 {
-				flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-			}
-			if f, e := os.OpenFile(path, flags, 0600); e == nil {
-				fmt.Fprintln(f, line)
-				f.Close()
-			}
-		}
+		g.logVPN(line)
 	}
 	var info result
 	if c != nil {
@@ -1094,9 +1057,9 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			if !ok && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
 				old.live != nil && g.failures.Load() < 3 && g.eligible(old) {
 				t, cancel := context.WithTimeout(ctx, 5*time.Second)
-				body := get(t, old.live, "https://speed.cloudflare.com/__down?bytes=1024", 1024)
+				body := get(t, old.live, sampleURL, 57609)
 				cancel()
-				if len(body) == 1024 {
+				if len(body) == 57609 {
 					g.failures.Store(0)
 					return
 				}
@@ -1223,8 +1186,20 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				pending[r.ID] = r
 			}
 		}
+		passed, unknown := 0, 0
+		found := map[string]bool{}
+		problems := map[string]int{}
+		lastLog := time.Time{}
+		counters := func(n int) fields {
+			return fields{"Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Failed": max(0, n-passed), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
+		}
 		progress := func(n int) {
-			saveData(g.path("progress.json"), fields{"Pass": pass, "Checked": n, "Total": len(pool), "Working": len(rows) + len(pending), "At": time.Now().Unix()})
+			saveData(g.path("progress.json"), counters(n))
+			if len(problems) > 0 && (n == len(pool) || time.Since(lastLog) >= 30*time.Second) {
+				g.logVPN(fmt.Sprintf("%s VPN обход %d, %d/%d: %v", time.Now().Format(time.RFC3339), pass, n, len(pool), problems))
+				lastLog = time.Now()
+				clear(problems)
+			}
 		}
 		progress(0)
 		counts := map[string]int{}
@@ -1297,7 +1272,10 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				recordCountry(countries, &candidate{result: r, manual: c != nil && c.manual})
 			}
 			showCountries()
-			saveData(g.path("routes.json"), fields{"Pass": pass, "Servers": view, "Sources": sources, "Checked": checked, "Total": len(pool), "Working": len(view), "At": time.Now().Unix()})
+			report := counters(checked)
+			report["Servers"] = view
+			report["Sources"] = sources
+			saveData(g.path("routes.json"), report)
 		}
 		if len(pending) > 0 || len(history) > 0 {
 			publish(0)
@@ -1433,6 +1411,10 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 						} else if c.Source == "personal" && !same {
 							personalFailed[idOf(c.raw)] = c.ID
 						}
+						if c.problem == "" {
+							c.problem = "ошибка проверки"
+						}
+						problems[c.problem]++
 						rejected[c.ID] = true
 						delete(g.previous, c.ID)
 						if cached && time.Since(published) >= reportInterval(len(rows)) {
@@ -1444,6 +1426,13 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 					}
 					c.close()
 					continue
+				}
+				passed++
+				if c.Country == "" {
+					unknown++
+					problems["HTTPS работает, страна не определена"]++
+				} else {
+					found[c.Country] = true
 				}
 				record(c)
 				if time.Since(published) >= reportInterval(len(rows)) {

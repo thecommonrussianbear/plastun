@@ -951,7 +951,7 @@ class Profiles:
                     choose(screen,"Источники",[f"{s} · {v}" for s,v in (stats.get("Sources") or {}).items()] or ["Нет результатов проверки"])
                 else:
                     rows=stats.get("Servers") or []
-                    i=choose(screen,"Рейтинг и источники",["Сбросить правила"]+[f"{r['Country']} {r['Protocol'].upper()} {r['MS']} мс {r['IP']}"+(f" · {r['SpeedKbps']} кбит/с · {r.get('Stability',0)}%" if r.get("SpeedKbps") else "") for r in rows])
+                    i=choose(screen,"Рейтинг и источники",["Сбросить правила"]+[f"{r['Country'] or 'Без страны'} {r['Protocol'].upper()} {r['MS']} мс {r['IP']}"+(f" · {r['SpeedKbps']} кбит/с · {r.get('Stability',0)}%" if r.get("SpeedKbps") else "") for r in rows])
                     if i==0:return save("route_rules",[])
                     if i:
                         ident=rows[i-1]["ID"]

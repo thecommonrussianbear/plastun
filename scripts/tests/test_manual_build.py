@@ -21,7 +21,7 @@ class ManualBuildTests(unittest.TestCase):
 
     def test_switch_checks_required_even_offline(self):
         for job in ("core-linux","core-windows","e2e","android35"):
-            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_gain","tor_bridge","tor_exit"):
+            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_gain","tor_bridge","tor_exit"):
                 outputs=self.jobs[job]["outputs"]
                 self.assertEqual("success",outputs.pop(key))
                 self.assertEqual([job+"/"+key],self.failures(False,False))
@@ -344,7 +344,7 @@ class ColdStartTests(unittest.TestCase):
         proc.poll.return_value=None
         with tempfile.TemporaryDirectory() as tmp,patch("subprocess.run") as request:
             route=Path(tmp)/"route.json"
-            request.return_value=Mock(returncode=0,stdout=b"test\nip=8.8.8.8\n")
+            request.return_value=Mock(returncode=0,stdout=b'{"ip":"8.8.8.8"}')
             for protocol in ("tor","direct","unknown"):
                 route.write_text(json.dumps({"Protocol":protocol}))
                 with self.assertRaises(RuntimeError):

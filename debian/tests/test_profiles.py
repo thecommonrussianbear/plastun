@@ -60,9 +60,22 @@ class ProfileTests(unittest.TestCase):
             def show(total,age=0):
                 (root/"progress.json").write_text(json.dumps(dict(At=time.time()-age,Checked=0,Total=total)))
                 return resources.profile_status(root)
-            self.assertIn("0 из 9",show(9))
+            self.assertEqual("Проверено 0/9 · Работают 0 · Стран 0 · Ошибок 0",show(9))
             self.assertIn("Нет серверов",show(0))
             self.assertEqual("Подключение…",show(0,200))
+
+    def test_sweep_unknown_country(self):
+        data=dict(Checked=8,Total=1612,Working=3,Countries=2,Failed=5,Unknown=1)
+        self.assertEqual("Проверено 8/1612 · Работают 3 · Стран 2 · Ошибок 5 · Без страны · 1",resources.progress_text(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            local=root/"resources/tor/geoip"
+            local.parent.mkdir(parents=True)
+            local.write_text("1,5,US")
+            for preview in [True,False]:
+                opts=resources.profile_options({"profile_mode":"auto"},root/"profiles",preview,packaged=root/"bundle")
+                self.assertEqual(Path(opts["geoip"]),local)
+                self.assertEqual(Path(opts["geoip6"]),root/"bundle/tor/geoip6")
 
     def test_connected_sweep_progress(self):
         import time
@@ -73,7 +86,7 @@ class ProfileTests(unittest.TestCase):
                 (root/"route.json").write_text(json.dumps(dict(Protocol="vless",Country=code,IP="192.0.2.1",MS=10)))
                 status=resources.profile_status(root)
                 self.assertIn(code,status)
-                self.assertIn("Обход №2 12/32 · работают 9",status)
+                self.assertIn("Обход №2 · Проверено 12/32 · Работают 9 · Стран 0 · Ошибок 0",status)
 
     def test_default_and_strict(self):
         policy=resources.validate_settings({})

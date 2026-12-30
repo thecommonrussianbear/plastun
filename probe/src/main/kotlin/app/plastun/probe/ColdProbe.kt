@@ -12,7 +12,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import kotlin.concurrent.thread
 
 private const val TAG = "PlastunProbe"
@@ -44,7 +44,7 @@ class ScreenProbeService : Service() {
 internal class ColdProbe(context: Context) {
     private val cm = requireNotNull(context.getSystemService(ConnectivityManager::class.java))
     private val power = requireNotNull(context.getSystemService(PowerManager::class.java))
-    private val url = URL("https://www.cloudflare.com/cdn-cgi/trace")
+    private val url = URI("https://api64.ipify.org?format=json").toURL()
 
     private fun vpn() = cm.activeNetwork?.takeIf {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
@@ -85,7 +85,12 @@ internal class ColdProbe(context: Context) {
                         val status = c.responseCode
                         if (status != 200) "http_$status"
                         else c.inputStream.bufferedReader().useLines { rows ->
-                            if (rows.take(64).any { it.startsWith("ip=") && it.length > 3 }) "ok"
+                            val ip = org.json.JSONObject(rows.take(64).joinToString("")).getString("ip")
+                            val literal = ip.matches(Regex("[0-9]{1,3}([.][0-9]{1,3}){3}")) ||
+                                (':' in ip && ip.matches(Regex("[a-fA-F0-9:]+")))
+                            val addr = if (literal) java.net.InetAddress.getByName(ip) else null
+                            if (addr != null && !addr.isLoopbackAddress && !addr.isAnyLocalAddress &&
+                                !addr.isLinkLocalAddress && !addr.isSiteLocalAddress && !addr.isMulticastAddress) "ok"
                             else "missing_ip"
                         }
                     } finally {

@@ -7,6 +7,10 @@ import java.nio.file.Files
 import java.io.File
 
 class TorPreviewTest {
+    @Test fun alternativeLocation(){
+        assertEquals("NL",TorPreview.location("""{"ip":"8.8.8.8","country_code":"NL"}""".toByteArray()))
+        assertNull(TorPreview.location("""{"ip":"127.0.0.1","country_code":"US"}""".toByteArray()))
+    }
     @Test fun activeVlessRemainsVisibleWhileDirectoryIsEmpty() {
         val stats = JSONObject()
         val route = JSONObject("""{"Protocol":"vless","Country":"DE","MS":2478}""")

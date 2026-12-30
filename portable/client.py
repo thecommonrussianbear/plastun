@@ -606,18 +606,29 @@ def terminal(screen, app,profiles):
             if using:
                 put(8,resources.type_label(using["mode"])+" · "+(using["country"].upper() or "Авто"))
                 line=route
+                if not app.children and effective.get("preview_enabled",True):
+                    line=resources.profile_progress(profiles.folder,True).removeprefix(" · ")
             else:
                 put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
                 line = ("Фикс. · " if app.pin and app.pin.fixed else "Авто · ") + (app.exit_label or ("смена…" if app.exit_worker and app.exit_worker.is_alive() else "—"))
                 if app.pin and app.children and app.pin.error:
                     line = (line + " · " if app.exit_label else "") + app.pin.error
-            for row in range(2):
-                put(9 + row, line[row * (width - 4):(row + 1) * (width - 4)], colors[0])
-            if app.exit_status:
-                for i in range(2):
-                    put(11 + i, app.exit_status[i * (width - 4):(i + 1) * (width - 4)])
+            if using and "Проверено " in line:
+                label,_,numbers=line.partition("Проверено ")
+                numbers,_,unknown=numbers.partition(" · Без страны · ")
+                put(9,label.rstrip(" ·"),colors[0])
+                counts="Проверено "+numbers
+                for row in range(2):
+                    put(10+row,counts[row*(width-4):(row+1)*(width-4)],colors[0])
+                put(12,"Без страны · "+unknown if unknown else settings_ui.route_summary(effective))
             else:
-                put(11, settings_ui.route_summary(effective))
+                for row in range(2):
+                    put(9 + row, line[row * (width - 4):(row + 1) * (width - 4)], colors[0])
+                if app.exit_status:
+                    for i in range(2):
+                        put(11+i,app.exit_status[i*(width-4):(i+1)*(width-4)])
+                else:
+                    put(11,settings_ui.route_summary(effective))
             put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
         elif tab == 1:
             now = time.monotonic()

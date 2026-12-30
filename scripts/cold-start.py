@@ -1,4 +1,5 @@
 """Measure first usable HTTPS, excluding installation, SDK setup and emulator boot."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ PKG = "app.plastun.debug"
 PROBE = "app.plastun.probe"
 # Only this documentation address is captured. No change to the runner default route.
 TARGET = "192.0.2.123"
-HOST = "www.cloudflare.com"
+HOST = "api64.ipify.org"
 PROXIES = {"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic"}
 
 
@@ -74,9 +75,13 @@ def first_https(start, route, proc, *, allow_tor=False):
         # Only the TUN rule can turn TEST-NET into the real destination.
         result = subprocess.run(["curl", "-q", "-fs", "--noproxy", "*", "--max-time", "5",
             "--max-filesize", "8192", "--resolve", f"{HOST}:443:{TARGET}",
-            f"https://{HOST}/cdn-cgi/trace"], capture_output=True, timeout=8)
+            f"https://{HOST}/?format=json"], capture_output=True, timeout=8)
         elapsed = time.monotonic() - start
-        if not result.returncode and b"\nip=" in result.stdout and elapsed <= LIMIT:
+        try:
+            valid=ipaddress.ip_address(json.loads(result.stdout)["ip"]).is_global
+        except (TypeError,ValueError,KeyError):
+            valid=False
+        if not result.returncode and valid and elapsed <= LIMIT:
             return round(elapsed * 1000)
         time.sleep(.2)
     raise TimeoutError("No HTTPS through cold TUN within 150 s")

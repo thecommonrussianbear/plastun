@@ -1209,3 +1209,124 @@ func checkVPNCountryTwoMisses(t *testing.T) {
 		}
 	}
 }
+
+func TestVPNGeoOutage(t *testing.T) {
+	t.Run("live_progress", checkGeoProgress)
+	dir := t.TempDir()
+	cfg := ProfileOptions{Dir: dir, Mode: "auto", GeoIP: dir + "/geoip", GeoIP6: dir + "/geoip6"}
+	for path, body := range map[string]string{
+		cfg.GeoIP:  "# fixture\n1,10,AA\n134744064,134744319,US\n150000000,155000000,PL\n200000000,200000100,DE",
+		cfg.GeoIP6: "# geoip6\n2001:4860::,2001:4860:ffff:ffff:ffff:ffff:ffff:ffff,US\n2a00::,2a00::ffff,NL\n",
+	} {
+		if e := os.WriteFile(path, []byte(body), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for ip, want := range map[string]string{"8.8.8.0": "US", "8.8.8.255": "US", "8.8.9.0": "", "2001:4860::8888": "US", "2a00::1": "NL", "0.0.0.1": "AA", "11.235.194.0": "DE"} {
+		if got := cfg.lookupCountry(ip); got != want {
+			t.Fatalf("%s: %q not %q", ip, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name, primary, second, canary, ip, code string
+		ok                                      bool
+	}{
+		{"local", `{"ip":"8.8.8.8"}`, "", "", "8.8.8.8", "US", true},
+		{"backup", "", `{"ip":"1.1.1.1","cc":"au"}`, "", "1.1.1.1", "AU", true},
+		{"unknown", `{"ip":"1.1.1.1"}`, "", "", "1.1.1.1", "", true},
+		{"offline services", "", "", "success\n", "", "", true},
+		{"portal", "", "", "<html>success</html>", "", "", false},
+		{"dead", "", "", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip, cc, ms := cfg.verifyRoute(context.Background(), func(_ context.Context, url string) string {
+				switch url {
+				case traceURL:
+					return tc.primary
+				case backupTraceURL:
+					return tc.second
+				case connectivityURL:
+					return tc.canary
+				}
+				t.Fatal(url)
+				return ""
+			})
+			if ip != tc.ip || cc != tc.code || (ms > 0) != tc.ok {
+				t.Fatal(ip, cc, ms)
+			}
+			if tc.ok {
+				c := &candidate{result: result{IP: ip, Country: cc, MS: ms, Protocol: "vless"}}
+				g := &profiles{cfg: cfg}
+				if !g.eligible(c) {
+					t.Fatal("automatic route lost")
+				}
+				g.cfg.Country = "US"
+				if g.eligible(c) != (cc == "US") {
+					t.Fatal("country restriction violated")
+				}
+			}
+		})
+	}
+}
+
+// Hold the rest of a real-sized list while the UI reads the first eight results.
+func checkGeoProgress(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Mode: "auto", Dir: dir, Strategy: "private"}}
+		for i := 1; i <= 1612; i++ {
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls atomic.Int32
+		go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+			n := calls.Add(1)
+			if n > 8 {
+				<-ctx.Done()
+				return false
+			}
+			if n > 4 {
+				time.Sleep(1100 * time.Millisecond)
+			}
+			c.IP, c.Country, c.MS = g.cfg.verifyRoute(ctx, func(_ context.Context, target string) string {
+				if n == 1 && target == connectivityURL {
+					return "success"
+				}
+				if target == backupTraceURL {
+					if n == 2 {
+						return `{"ip":"8.8.8.8","cc":"DE"}`
+					}
+					if n == 3 {
+						return `{"ip":"1.1.1.1","cc":"PL"}`
+					}
+				}
+				return ""
+			})
+			c.Score = c.MS
+			if n == 1 {
+				c.SpeedKbps = 1000
+			}
+			return c.MS > 0
+		})
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		var stats struct{ Checked, Total, Working, Countries, Failed, Unknown int }
+		readData(g.path("progress.json"), &stats)
+		if stats.Checked != 8 || stats.Total != 1612 || stats.Working != 3 || stats.Countries != 2 || stats.Failed != 5 || stats.Unknown != 1 {
+			t.Fatalf("%+v", stats)
+		}
+		var route result
+		readData(g.path("route.json"), &route)
+		if route.ID == "" || route.Country != "" || route.SpeedKbps != 1000 {
+			t.Fatalf("unknown route not selected in Auto: %+v", route)
+		}
+		var countries map[string]map[string]int64
+		readData(g.path("countries.json"), &countries)
+		if len(countries) != 2 || countries["DE"] == nil || countries["PL"] == nil {
+			t.Fatal(countries)
+		}
+		t.Logf("Проверено %d/%d · Работают %d · Стран %d · Ошибок %d", stats.Checked, stats.Total, stats.Working, stats.Countries, stats.Failed)
+	})
+}

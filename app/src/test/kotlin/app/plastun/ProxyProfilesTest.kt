@@ -8,6 +8,22 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.*
 
 class ProxyProfilesTest {
+    @Test fun counterIncludesUnlocatedRoutesOnce(){
+        val data=JSONObject("""{"Checked":8,"Total":1612,"Working":3,"Countries":2,"Failed":5,"Unknown":1}""")
+        val expected="Проверено 8/1612 · Работают 3 · Стран 2 · Ошибок 5"
+        assertEquals(expected+"\nБез страны · 1",ProxyProfiles.progressText(data))
+        assertEquals(expected,ProxyProfiles.progressText(data.put("Unknown",0)))
+    }
+    @Test fun localCountryFilesInBothModes(){
+        val root=Files.createTempDirectory("geo").toFile()
+        try {
+            for(preview in listOf(false,true)){
+                val cfg=requireNotNull(ProxyProfiles.outbound(root.resolve("settings"),root.resolve("state"),"",preview))
+                assertEquals(root.resolve("resources/tor-geoip").absolutePath,cfg.getString("geoip"))
+                assertEquals(root.resolve("resources/tor-geoip6").absolutePath,cfg.getString("geoip6"))
+            }
+        } finally {root.deleteRecursively()}
+    }
     @Test fun importPreservesLatestSettingsAndDeduplicates(){
         val dir=Files.createTempDirectory("merge").toFile()
         try{

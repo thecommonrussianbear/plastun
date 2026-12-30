@@ -1207,7 +1207,7 @@ class CoreService : VpnService() {
                     val r = org.json.JSONObject(file.readText())
                     if (r.getString("Protocol").isEmpty()) return@runCatching ""
                     if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
-                    else "${r.getString("Protocol").uppercase()} · ${r.getString("Country")} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
+                    else "${r.getString("Protocol").uppercase()} · ${r.optString("Country").ifBlank { "Страна не определена" }} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
                 }.getOrNull()
             }
             if (snapshot == null && phase == CorePhase.CONNECTED) {
@@ -1223,12 +1223,13 @@ class CoreService : VpnService() {
                     val data = org.json.JSONObject(java.io.File(file.parentFile, "progress.json").readText())
                     val total = data.optInt("Total")
                     val checked = data.optInt("Checked")
+                    val counts = app.plastun.core.ProxyProfiles.progressText(data)
                     when {
-                        label.isNotEmpty() && total > 0 -> "$label\nОбход №${data.optInt("Pass",1)} · $checked/$total · работают ${data.optInt("Working")}"
+                        label.isNotEmpty() && total > 0 -> "$label\nОбход №${data.optInt("Pass",1)} · $counts"
                         label.isNotEmpty() -> label
                         total == 0 -> "Нет серверов VPN. Обновите списки или добавьте сервер."
-                        checked >= total -> "Подходящий VPN не найден. Повторяем проверку…"
-                        else -> "Проверяем VPN: $checked из $total"
+                        checked >= total -> "Подходящий VPN не найден. Повторяем проверку…\n$counts"
+                        else -> counts
                     }
                 }.getOrDefault(label.ifEmpty { "Поиск серверов VPN…" })
             }

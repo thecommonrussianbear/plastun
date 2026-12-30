@@ -67,7 +67,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
         }]
     policy = policy or {}
     from resources import profile_options
-    profile = profile_options(policy,state / "profiles",packaged=resources)
+    profile = profile_options(policy,state / "profiles",packaged=resources,updated=updated)
     main_route = "profiles" if profile else "tor"
     private = policy.get("strict_privacy", False)
     if private and proxy:
@@ -746,7 +746,7 @@ def rank_samples(samples, baseline=None):
 def download_times(socks,cancel,identity):
     from bridge_health import measure, BRIDGE_CHECKS
     size=BRIDGE_CHECKS["download_bytes"]
-    for url in (BRIDGE_CHECKS["download_url"],f"https://speed.cloudflare.com/__down?bytes={size}"):
+    for url in (BRIDGE_CHECKS["download_url"],"https://cdn.jsdelivr.net/gh/thecommonrussianbear/plastun@150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png"):
         times=[]
         for _ in range(3):
             if cancel.is_set():return []
@@ -1150,7 +1150,7 @@ def run():
             stop_children([recovery_updater])
 
 
-TRACE_URLS=("https://www.cloudflare.com/cdn-cgi/trace","https://api.myip.com/")
+TRACE_URLS=("https://ident.me/json","https://ipwho.is/")
 
 
 def tor_trace(socks,cancel,identity=None):
@@ -1179,8 +1179,8 @@ def trace_request(socks,cancel,identity,url):
         proc.wait()
         proc.stdout.close()
     if proc.returncode or len(data)>8192:return None
-    info=json.loads(data) if url==TRACE_URLS[1] else dict(x.split("=",1) for x in data.decode().splitlines() if "=" in x)
-    actual=info.get("loc",info.get("cc","")).upper()
+    info=json.loads(data) if data.lstrip().startswith(b"{") else dict(x.split("=",1) for x in data.decode().splitlines() if "=" in x)
+    actual=info.get("loc",info.get("cc",info.get("country_code",""))).upper()
     ip=ipaddress.ip_address(str(info.get("ip","")))
     if actual not in EXIT_COUNTRY_NAMES or not ip.is_global or ip.is_multicast:return None
     return actual,max(1,round((time.monotonic()-began)*1000))

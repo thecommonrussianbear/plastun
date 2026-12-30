@@ -140,7 +140,7 @@ def tor_preview_allowed(policy):
             and not policy.get("strict_privacy") and not policy.get("whitelist"))
 
 
-def profile_options(policy,folder,preview=False,*,packaged=None):
+def profile_options(policy,folder,preview=False,*,packaged=None,updated=None):
     mode = policy.get("profile_mode","tor")
     if policy.get("strict_privacy") or mode=="tor" or preview and not policy.get("preview_enabled",True):
         return None
@@ -148,6 +148,14 @@ def profile_options(policy,folder,preview=False,*,packaged=None):
                 country=policy.get("exit_country","").upper(),strategy=policy.get("strategy","auto"),
                 links=policy.get("proxy_links",[]),imported=policy.get("imported_links",[]),
                 rules=[r for r in policy.get("route_rules",[]) if r!="pin:tor"],interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
+    if preview or packaged is not None:
+        root=Path(packaged if packaged is not None else PACKAGED)
+        cache=Path(updated) if updated is not None else folder.parent/"resources"
+        if updated is None and folder.parent.name=="state":
+            cache=folder.parent.parent/"resources"
+        for name in ("geoip","geoip6"):
+            local=cache/"tor"/name
+            item[name]=str((local if local.is_file() else root/"tor"/name).resolve())
     if (preview or packaged is not None) and mode in ("mixed","auto","vless") and item["strategy"]!="private":
         starter=Path(packaged if packaged is not None else PACKAGED)/"whitelist-vless.txt"
         if starter.is_file():
@@ -155,18 +163,27 @@ def profile_options(policy,folder,preview=False,*,packaged=None):
     return item
 
 
+def progress_text(data):
+    text=(f"Проверено {data.get('Checked',0)}/{data.get('Total',0)} · Работают {data.get('Working',0)}"
+          f" · Стран {data.get('Countries',0)} · Ошибок {data.get('Failed',0)}")
+    if data.get("Unknown"):
+        text+=f" · Без страны · {data['Unknown']}"
+    return text
+
+
 def profile_progress(folder, connected=False):
     try:
         data=json.loads((folder/"progress.json").read_text(encoding="utf-8"))
         checked,total=data["Checked"],data["Total"]
         if type(total) is int and type(checked) is int and 0<=checked<=total and 0<=time.time()-data["At"]<120:
+            counts=progress_text(data)
             if connected:
-                return f" · Обход №{data.get('Pass',1)} {checked}/{total} · работают {data.get('Working',0)}" if total else ""
+                return f" · Обход №{data.get('Pass',1)} · {counts}" if total else ""
             if not total:
                 return "Нет серверов VPN. Обновите списки или добавьте сервер."
             if checked==total:
-                return "Подходящий VPN не найден. Повторяем проверку…"
-            return f"Проверяем VPN: {checked} из {total}"
+                return counts+" · Подходящий VPN не найден. Повторяем проверку…"
+            return counts
     except (OSError,ValueError,KeyError,TypeError):
         pass
     return "" if connected else "Подключение…"
@@ -179,7 +196,7 @@ def profile_status(folder):
             return profile_progress(folder)
         if not row.get("IP"):
             return f"{row['Protocol'].upper()} | IP уточняется…" + profile_progress(folder,True)
-        return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}" + profile_progress(folder,True)
+        return f"{row['Protocol'].upper()} · {row['Country'] or 'Без страны'} · {row['MS']} мс | IP {row['IP']}" + profile_progress(folder,True)
     except (OSError,ValueError,KeyError,AttributeError):
         return profile_progress(folder)
 

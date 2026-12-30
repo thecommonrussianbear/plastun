@@ -263,13 +263,14 @@ private fun HomeScreen(status: CoreStatus) {
     var sweepText by remember { mutableStateOf("") }
     LaunchedEffect(activeMode,status.phase.off){
         sweepText=""
-        if(activeMode.lowercase() in setOf("mixed","tor") && !strict){
-            val live=File(folder,"tor-live.json")
+        val torScan=activeMode.lowercase() in setOf("mixed","tor")
+        if(!strict && (torScan || status.phase.off && withContext(Dispatchers.IO){runCatching{ProxyProfiles.load(paths.settings).optBoolean("preview_enabled",true)}.getOrDefault(false)})){
+            val live=File(folder,if(torScan)"tor-live.json" else "progress.json")
             while(true){
                 sweepText=withContext(Dispatchers.IO){
                     runCatching {
                         if(System.currentTimeMillis()-live.lastModified() in 0L..90000L)
-                            JSONObject(live.readText()).optString("text") else ""
+                            JSONObject(live.readText()).let { if(torScan) it.optString("text") else ProxyProfiles.progressText(it) } else ""
                     }.getOrDefault("")
                 }
                 delay(1500)
@@ -1483,7 +1484,7 @@ private fun ProfileSettings(paths: Paths) {
                                 if(r.optString("ID").isBlank())return@mapNotNull null
                                 val speed=r.optLong("SpeedKbps")
                                 val quality=if(speed>0)" · "+speed+" кбит/с · "+r.optLong("Stability")+"%" else ""
-                                r.getString("ID") to (r.optString("Country")+" "+r.optString("Protocol").uppercase()+
+                                r.getString("ID") to (r.optString("Country").ifBlank { "Без страны" }+" "+r.optString("Protocol").uppercase()+
                                     " · "+r.optLong("MS")+" мс"+quality+"\n"+r.optString("IP"))
                             }
                             Triple(at,data,values)
@@ -1502,8 +1503,7 @@ private fun ProfileSettings(paths: Paths) {
                         val file=File(folder,"progress.json")
                         if(file.lastModified()>=stamp)runCatching{JSONObject(file.readText())}.getOrNull() else null
                     }?:stats
-                    if(dialog.isShowing)dialog.setTitle("Проверено "+counters.optInt("Checked")+" / "+
-                        counters.optInt("Total")+" · работают "+counters.optInt("Working"))
+                    if(dialog.isShowing)dialog.setTitle(ProxyProfiles.progressText(counters))
                     delay(1000)
                 }
             }

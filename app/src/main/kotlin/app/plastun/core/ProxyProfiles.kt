@@ -6,6 +6,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal object ProxyProfiles {
+    fun progressText(data: JSONObject): String = buildString {
+        append("Проверено ${data.optInt("Checked")}/${data.optInt("Total")}")
+        append(" · Работают ${data.optInt("Working")} · Стран ${data.optInt("Countries")} · Ошибок ${data.optInt("Failed")}")
+        if (data.optInt("Unknown") > 0) append("\nБез страны · ${data.optInt("Unknown")}")
+    }
+
     val modes = SharedPolicy.MODE_LABELS.keys.toList()
     val strategies = SharedPolicy.STRATEGY_LABELS.keys.toList()
     fun typeLabel(mode:String)=if(mode=="tor")"Tor" else "VPN"
@@ -100,7 +106,10 @@ internal object ProxyProfiles {
         obj.remove("preview_enabled")
         val rules=obj.optJSONArray("rules")
         if(rules!=null)for(i in rules.length()-1 downTo 0)if(rules.optString(i)=="pin:tor")rules.remove(i)
-        return obj.put("type","plastun-profiles").put("tag","profiles").put("dir",dir.absolutePath)
+        val resources = File(settings.parentFile, "resources")
+        return obj.put("geoip",File(resources,SharedPolicy.TOR_GEOIP).absolutePath)
+            .put("geoip6",File(resources,SharedPolicy.TOR_GEOIP6).absolutePath)
+            .put("type","plastun-profiles").put("tag","profiles").put("dir",dir.absolutePath)
             .put("country",country.uppercase()).put("mode",mode).put("preview",preview).put("watch",preview)
     }
     fun apply(config: String, paths: Paths, country: String, strict: Boolean): String {

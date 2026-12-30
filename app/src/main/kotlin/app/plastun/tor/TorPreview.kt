@@ -15,7 +15,7 @@ internal object TorPreview {
 
     fun downloads(measure:(String,Int)->Long?):List<Long>{
         val size=SharedPolicy.BRIDGE_DOWNLOAD_BYTES
-        for(url in listOf(SharedPolicy.BRIDGE_DOWNLOAD_URL,"https://speed.cloudflare.com/__down?bytes=$size")){
+        for(url in listOf(SharedPolicy.BRIDGE_DOWNLOAD_URL,"https://cdn.jsdelivr.net/gh/thecommonrussianbear/plastun@150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png")){
             val first=measure(url,size)?:continue
             // Compare three complete samples from one origin only.
             return listOf(first,measure(url,size)?:return emptyList(),measure(url,size)?:return emptyList())
@@ -23,13 +23,13 @@ internal object TorPreview {
         return emptyList()
     }
 
-    val traceUrls=listOf("https://www.cloudflare.com/cdn-cgi/trace","https://api.myip.com/")
+    val traceUrls=listOf("https://ident.me/json","https://ipwho.is/")
 
     fun location(bytes:ByteArray):String? = runCatching {
         val text=bytes.decodeToString().trim()
         val (ip,code)=if(text.startsWith("{")){
             val value=JSONObject(text)
-            value.getString("ip") to value.getString("cc")
+            value.getString("ip") to value.optString("cc").ifBlank { value.getString("country_code") }
         } else {
             val lines=text.lineSequence()
             fun field(key:String)=lines.first { it.startsWith("$key=") }.substringAfter('=').trim()

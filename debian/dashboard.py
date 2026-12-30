@@ -252,7 +252,7 @@ def run(app,folder,binary,hidden=False):
                     ident=r["ID"]
                     if box.exists(ident):continue
                     flag=flags.get(ident,"")
-                    box.insert("","end",iid=ident,values=(r["Country"],flag+r["Protocol"].upper(),r["MS"],r.get("SpeedKbps") or "—",str(r.get("Stability",0))+"%" if r.get("SpeedKbps") else "—",r["IP"],r.get("Source","—")))
+                    box.insert("","end",iid=ident,values=(r["Country"] or "Без страны",flag+r["Protocol"].upper(),r["MS"],r.get("SpeedKbps") or "—",str(r.get("Stability",0))+"%" if r.get("SpeedKbps") else "—",r["IP"],r.get("Source","—")))
                 box.yview_moveto(position)
                 if selected and box.exists(selected[0]):box.selection_set(selected[0])
             progress=report
@@ -262,7 +262,7 @@ def run(app,folder,binary,hidden=False):
                     value=json.loads(path.read_text())
                     if isinstance(value,dict):progress=value
             except (OSError,ValueError):pass
-            summary.set(f"Проверено {progress.get('Checked',0)} / {progress.get('Total',0)} · работают {progress.get('Working',0)}    {sources}")
+            summary.set(resources.progress_text(progress).replace(" · Без страны","\nБез страны")+"    "+sources)
             win.after(1000,update)
         def rule(action):
             nonlocal last
@@ -330,11 +330,15 @@ def run(app,folder,binary,hidden=False):
                     if 0<=time.time()-live.stat().st_mtime<90:
                         progress=json.loads(live.read_text(encoding="utf-8"))["text"]
                 except (OSError,ValueError,KeyError,TypeError):pass
-            progress_text.set(progress)
+            if not active and resources.profile_options(cfg,folder,True):
+                progress=resources.profile_progress(folder,True).removeprefix(" · ")
+            progress_text.set(progress.replace(" · Без страны","\nБез страны"))
             rotate_button.configure(state="normal" if active else "disabled")
             connect.configure(text="Отключить" if active else "Подключить")
             using_vpn=active and resources.profile_options(current_policy(),folder)
             text=resources.profile_status(folder) if using_vpn else app.exit_label
+            if using_vpn:
+                text=text.replace(" · Проверено ","\nПроверено ").replace(" · Без страны · ","\nБез страны · ")
             ready=" | IP " in text if using_vpn else text and text!="Подключение…" and not text.startswith("Проверка")
             state.set((("Подключено · "+text) if ready else (text if using_vpn else "Подключение…")) if active else "Отключено")
             if preview.url:

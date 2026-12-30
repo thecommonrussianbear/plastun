@@ -37,16 +37,12 @@ def main(binary):
                         continue
                     if not ipaddress.ip_address(route["IP"]).is_global:
                         continue
-                    for url in ("https://www.cloudflare.com/cdn-cgi/trace","https://api.myip.com/"):
+                    for url in ("https://ident.me/json","https://ipwho.is/"):
                         reply=subprocess.run(["curl","-q","-fsS","--max-time","8","--max-filesize","8192","--noproxy","","--proxy",f"http://127.0.0.1:{port}",url],capture_output=True,timeout=12)
                         if reply.returncode!=0:continue
                         try:
-                            if url.endswith("/trace"):
-                                fields=dict(row.split("=",1) for row in reply.stdout.decode().splitlines() if "=" in row)
-                                country=fields["loc"]
-                            else:
-                                fields=json.loads(reply.stdout)
-                                country=fields["cc"]
+                            fields=json.loads(reply.stdout)
+                            country=fields.get("cc") or fields["country_code"]
                             if ipaddress.ip_address(fields["ip"]).is_global and len(country)==2:
                                 print("MIXED passed with unreachable Tor:",route["Protocol"])
                                 return
