@@ -8,7 +8,7 @@ import resources
 from exit_pin import ExitPin, PENDING, fingerprint, candidates as exit_candidates
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import signal
@@ -228,6 +228,10 @@ def bridge_plan(custom, bundled, options, history_path):
 
 def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None,
                listeners=None, *, exit_country="", pin=None, initial=None):
+    # Unix Tor splits PT arguments on whitespace and treats quotes as literal bytes.
+    # Only Windows needs a quoted executable for CreateProcess.
+    if os.name == "nt":
+        lyrebird = '"' + PureWindowsPath(lyrebird).as_posix() + '"'
     ipv4 = cache_file(updated, "tor/geoip") if updated is not None else geoip / "geoip"
     ipv6 = cache_file(updated, "tor/geoip6") if updated is not None else geoip / "geoip6"
     proxy_options = []
@@ -1316,8 +1320,7 @@ def tor_preview(policy, folder, bridges, cancel, *, start=None, layout=None):
         finally:stop_children([child])
     country=policy["exit_country"]
     def render(work,group,listeners):
-        text=tor_config(work,work,group,lyrebird,geoip,updated,listeners=listeners,exit_country=country)
-        return text.replace(str(lyrebird),'"'+lyrebird.as_posix()+'"')
+        return tor_config(work,work,group,lyrebird,geoip,updated,listeners=listeners,exit_country=country)
     def measure(socks,control):
         with control() as command:status=command("GETINFO ns/all")
         locations={}

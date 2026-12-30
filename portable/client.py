@@ -52,7 +52,8 @@ def tor_command(config):
 
 
 def tor_layout(runtime, state, updated):
-    lyrebird = native("lyrebird")
+    # tor_command runs with cwd=LIB on Linux, even for AppImage paths with spaces.
+    lyrebird = native("lyrebird") if WINDOWS else "./lyrebird"
     ipv4 = resources.cache_file(updated, "tor/geoip")
     ipv6 = resources.cache_file(updated, "tor/geoip6")
     paths = (runtime, state, lyrebird, ipv4, ipv6)
@@ -164,15 +165,12 @@ def prepare(mode, config, routes=None):
     torrc += f'CookieAuthFile {json.dumps(str(cookie))}\n'
     if routes is not None and not WINDOWS:
         torrc += "\n".join(routes.listeners()) + "\n"
-    # Tor paths are portable across Windows and POSIX when using forward slashes.
-    torrc = torrc.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
     tor_file = tor_runtime / "torrc"
     tor_file.write_text(torrc, encoding="utf-8")
 
     def render_probe(work, bridge, listeners, initial=None):
-        config = core.tor_config(work, work, bridge if isinstance(bridge, tuple) else [bridge], lyrebird, geoip, tor_updated, transport, listeners,
+        return core.tor_config(work, work, bridge if isinstance(bridge, tuple) else [bridge], lyrebird, geoip, tor_updated, transport, listeners,
                                  exit_country=policy["exit_country"], pin=pin, initial=initial)
-        return config.replace(str(lyrebird), '"' + lyrebird.as_posix() + '"')
 
     def probe(candidate, cancel, main_socks):
         return core.probe_bridge(candidate, cancel, tor_runtime, start_probe, render_probe,

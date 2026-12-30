@@ -34,5 +34,8 @@ open class BridgeProbeService : TorService() {
 }
 
 class CountryProbeService : BridgeProbeService() {
-    override val directory get() = "CountryProbe"
+    override val directory get() = COUNTRY_DIRECTORY
+    companion object {
+        const val COUNTRY_DIRECTORY = "CountryProbe"
+    }
 }

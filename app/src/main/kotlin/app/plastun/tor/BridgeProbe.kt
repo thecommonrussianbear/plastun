@@ -181,9 +181,12 @@ internal class BridgeProbe(
     ): T? = probeLock.withLock {
         withContext(Dispatchers.IO) {
             if (!stillCurrent()) return@withContext null
-            val root = context.getDir(if(preview) "CountryProbe" else BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
-            val socks = File(root, Paths.TOR_SOCKS_NAME)
-            val control = root.resolve("data/ControlSocket")
+            val directory = if (preview) CountryProbeService.COUNTRY_DIRECTORY else BridgeProbeService.DIRECTORY
+            val root = context.getDir(directory, Context.MODE_PRIVATE)
+            // Context.getDir can grant group access. Tor refuses Unix sockets there.
+            val sockets = privateDirectory(root.resolve("sockets"))
+            val socks = File(sockets, Paths.TOR_SOCKS_NAME)
+            val control = privateDirectory(root.resolve("data")).resolve("ControlSocket")
             socks.delete()
             control.delete()
             root.resolve("torrc").writeText(TorConfig.build(
@@ -220,7 +223,7 @@ internal class BridgeProbe(
                     false
                 }
                 diagnostic("probe bootstrap=$progress control=${control.exists()} socks=${socks.exists()} bound=${bound.isCompleted}")
-                if (bootstrapped != true || !stillCurrent()) return@withContext null
+                if (bootstrapped != true || !stillCurrent() || !socks.exists()) return@withContext null
                 action(socks, control)
             } finally {
                 context.unbindService(conn)
@@ -273,6 +276,15 @@ internal class BridgeProbe(
 
     companion object {
         private val probeLock = Mutex()
+
+        internal fun privateDirectory(dir: File): File {
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory)
+                throw IOException("Cannot create probe directory")
+            java.nio.file.Files.setPosixFilePermissions(
+                dir.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")
+            )
+            return dir
+        }
 
         internal fun wins(medianRatio: Double): Boolean =
             medianRatio <= (100 - SharedPolicy.BRIDGE_PROMOTION_GAIN_PERCENT) / 100.0

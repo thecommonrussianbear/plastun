@@ -7,6 +7,21 @@ import java.nio.file.Files
 import java.io.File
 
 class TorPreviewTest {
+    @Test fun probeDirectoriesArePrivateEvenAfterUpgrade() {
+        val root=Files.createTempDirectory("tor-permissions")
+        try {
+            for(name in listOf("data","sockets")){
+                val path=root.resolve(name)
+                val dir=app.plastun.tor.BridgeProbe.privateDirectory(path.toFile())
+                val privateMode=java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")
+                assertEquals(privateMode,Files.getPosixFilePermissions(path))
+                Files.setPosixFilePermissions(path,java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwx--x"))
+                app.plastun.tor.BridgeProbe.privateDirectory(dir)
+                assertEquals(privateMode,Files.getPosixFilePermissions(path))
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun keepsConsensusPriorityAndDoesNotPinMismatchedCountry(){
         val dir=Files.createTempDirectory("preview-order").toFile()
         try {

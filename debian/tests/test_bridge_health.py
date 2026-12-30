@@ -400,6 +400,61 @@ class BridgeHealthTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(["bridge-test.invalid"], hostname)
 
+    def test_transport_path_is_quoted_only_on_windows(self):
+        for platform, executable, expected in (
+            ("nt",r"C:\Program Files\Plastun\lyrebird.exe",'"C:/Program Files/Plastun/lyrebird.exe"'),
+            ("posix","./lyrebird","./lyrebird"),
+            ("posix","/usr/lib/plastun/lyrebird","/usr/lib/plastun/lyrebird"),
+        ):
+            with self.subTest(platform=platform, executable=executable), patch.object(run.os,"name",platform):
+                config=run.tor_config(self.root,self.root,[],executable,self.root)
+                plugin=next(line for line in config.splitlines() if line.startswith("ClientTransportPlugin "))
+                self.assertEqual(plugin.split(" exec ",1)[1],expected)
+
+    @unittest.skipUnless(os.environ.get("PLASTUN_TEST_TOR"), "Tor executable unavailable")
+    def test_real_tor_launches_portable_preview_transport(self):
+        # --verify-config alone accepts a path containing literal quote characters.
+        import runpy
+        import sys
+        project=Path(__file__).resolve().parents[2]
+        bundle=self.root/"portable with spaces"
+        runpy.run_path(str(project/"scripts/stage-desktop.py"))["stage_core"](bundle,portable=True)
+        binary=bundle/"bin"
+        binary.mkdir()
+        (binary/"tor").symlink_to(Path(os.environ["PLASTUN_TEST_TOR"]).resolve())
+        transport=binary/"lyrebird"
+        transport.write_text("#!/bin/sh\nset -eu\n"
+                             "test -n \"$TOR_PT_MANAGED_TRANSPORT_VER\"\n"
+                             "echo VERSION 1\necho CMETHODS DONE\n"
+                             "touch launched\nexec sleep 10\n")
+        transport.chmod(0o755)
+        subprocess.run([sys.executable,"-c","""
+from pathlib import Path
+from threading import Event,Thread
+import time
+import plastun
+import resources
+data=plastun.DATA
+data.mkdir()
+(data/"bridges.txt").write_text("obfs4 127.0.0.1:1\\n")
+resources.PACKAGED=plastun.PACKAGED
+policy=resources.validate_settings({"profile_mode":"tor","custom_only":True})
+marker=plastun.LIB/"launched"
+stop=Event()
+def watch():
+    for _ in range(100):
+        if marker.exists() or stop.wait(.05):break
+    stop.set()
+thread=Thread(target=watch,daemon=True)
+thread.start()
+try:
+    plastun.preview_tor(policy,data/"state"/"preview-test",stop)
+finally:
+    stop.set()
+    thread.join()
+assert marker.exists(), "Tor failed to execute the staged bridge transport"
+"""],cwd=bundle,check=True,timeout=15)
+
     @unittest.skipUnless(os.environ.get("PLASTUN_TEST_TOR"), "Tor executable unavailable")
     def test_real_tor_keeps_primary_control_live_when_probe_process_stops(self):
         tor = os.environ["PLASTUN_TEST_TOR"]

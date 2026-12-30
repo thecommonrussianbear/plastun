@@ -13,6 +13,7 @@ adb shell dumpsys batterystats --reset >/dev/null
 adb shell dumpsys battery unplug
 finish_sample(){
   adb logcat -d -s PlastunPreview | tail -40 | tee e2e-out/preview-status.txt || true
+  adb shell run-as "$pkg" stat -c '%a' app_CountryProbe/sockets app_CountryProbe/data || true
   adb shell dumpsys battery reset || true
   adb shell dumpsys batterystats "$pkg" > e2e-out/preview-power.txt || true
   adb shell dumpsys meminfo "$pkg" > e2e-out/preview-memory.txt || true
@@ -24,6 +25,10 @@ for i in $(seq 1 96); do
       python3 -c 'import json,sys; d=json.load(sys.stdin); assert d and all(len(k)==2 and k.isascii() and k.isalpha() and type(v)==int and v>0 for k,v in d.items())' 2>/dev/null &&
      adb exec-out run-as "$pkg" cat files/sing-box/profiles/tor-samples.json 2>/dev/null |
       python3 -c 'import json,sys; samples=json.load(sys.stdin); assert any(len(v["code"])==2 and type(v["ms"])==int and v["ms"]>0 for v in samples.values())' 2>/dev/null; then
+    for path in app_CountryProbe/sockets app_CountryProbe/data; do
+      mode=$(adb shell run-as "$pkg" stat -c '%a' "$path" | tr -d '\r')
+      [[ $mode == 700 ]] || { echo "Unsafe Tor directory mode: $mode" >&2; exit 1; }
+    done
     adb exec-out screencap -p > e2e-out/tor-preview.png
     echo "Android Tor preview passed"
     exit 0
