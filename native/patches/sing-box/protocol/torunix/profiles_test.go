@@ -485,7 +485,10 @@ func TestConnectBeforeSlowListAndQuality(t *testing.T) {
 		}()
 		time.Sleep(15 * time.Millisecond)
 		synctest.Wait()
-		if g.active != nil {
+		g.mu.RLock()
+		connected := g.active != nil
+		g.mu.RUnlock()
+		if connected {
 			t.Fatal("country filter ignored")
 		}
 		time.Sleep(15 * time.Millisecond)
