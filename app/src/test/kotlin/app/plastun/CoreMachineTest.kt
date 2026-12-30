@@ -22,7 +22,7 @@ class CoreMachineTest {
     private val stop = CoreEvent.Stop("test")
     private val fail = CoreEvent.Fail("boom")
     private val events = listOf(
-        CoreEvent.Start, CoreEvent.VpnUp, CoreEvent.TorReady, CoreEvent.TorLost, stop, fail, CoreEvent.Stopped,
+        CoreEvent.Start, CoreEvent.VpnUp, CoreEvent.TorReady, CoreEvent.TorLost, CoreEvent.VpnReady, CoreEvent.VpnLost, stop, fail, CoreEvent.Stopped,
     )
 
     /** Every allowed transition; everything else must be ignored. */
@@ -31,6 +31,8 @@ class CoreMachineTest {
         (STARTING to CoreEvent.VpnUp) to CONNECTING,
         (CONNECTING to CoreEvent.TorReady) to CONNECTED,
         (CONNECTED to CoreEvent.TorLost) to CONNECTING,
+        (CONNECTING to CoreEvent.VpnReady) to CONNECTED,
+        (CONNECTED to CoreEvent.VpnLost) to CONNECTING,
         (STARTING to stop) to STOPPING,
         (CONNECTING to stop) to STOPPING,
         (CONNECTED to stop) to STOPPING,

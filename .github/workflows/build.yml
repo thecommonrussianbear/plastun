@@ -226,6 +226,8 @@ jobs:
     outputs:
       vpn_failover: ${{ steps.switches.outputs.vpn_failover || 'skipped' }}
       vpn_reconnect: ${{ steps.switches.outputs.vpn_reconnect || 'skipped' }}
+      vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
+      vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -437,6 +439,8 @@ jobs:
     outputs:
       vpn_failover: ${{ steps.switches.outputs.vpn_failover || 'skipped' }}
       vpn_reconnect: ${{ steps.switches.outputs.vpn_reconnect || 'skipped' }}
+      vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
+      vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -923,6 +927,8 @@ jobs:
       mixed_ms: ${{ steps.device.outputs.mixed_ms }}
       vpn_failover: ${{ steps.device.outputs.vpn_failover || 'skipped' }}
       vpn_reconnect: ${{ steps.device.outputs.vpn_reconnect || 'skipped' }}
+      vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
+      vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
@@ -991,7 +997,7 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1011,6 +1017,8 @@ jobs:
       mixed_ms: ${{ steps.device.outputs.mixed_ms }}
       vpn_failover: ${{ steps.device.outputs.vpn_failover || 'skipped' }}
       vpn_reconnect: ${{ steps.device.outputs.vpn_reconnect || 'skipped' }}
+      vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
+      vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
@@ -1078,7 +1086,7 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4

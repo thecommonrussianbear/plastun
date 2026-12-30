@@ -155,11 +155,13 @@ def profile_options(policy,folder,preview=False,*,packaged=None):
     return item
 
 
-def profile_progress(folder):
+def profile_progress(folder, connected=False):
     try:
         data=json.loads((folder/"progress.json").read_text(encoding="utf-8"))
         checked,total=data["Checked"],data["Total"]
         if type(total) is int and type(checked) is int and 0<=checked<=total and 0<=time.time()-data["At"]<120:
+            if connected:
+                return f" · Обход №{data.get('Pass',1)} {checked}/{total} · работают {data.get('Working',0)}" if total else ""
             if not total:
                 return "Нет серверов VPN. Обновите списки или добавьте сервер."
             if checked==total:
@@ -167,7 +169,7 @@ def profile_progress(folder):
             return f"Проверяем VPN: {checked} из {total}"
     except (OSError,ValueError,KeyError,TypeError):
         pass
-    return "Подключение…"
+    return "" if connected else "Подключение…"
 
 
 def profile_status(folder):
@@ -176,8 +178,8 @@ def profile_status(folder):
         if not row.get("Protocol"):
             return profile_progress(folder)
         if not row.get("IP"):
-            return f"{row['Protocol'].upper()} | IP уточняется…"
-        return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}"
+            return f"{row['Protocol'].upper()} | IP уточняется…" + profile_progress(folder,True)
+        return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}" + profile_progress(folder,True)
     except (OSError,ValueError,KeyError,AttributeError):
         return profile_progress(folder)
 

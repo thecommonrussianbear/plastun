@@ -1218,22 +1218,24 @@ class CoreService : VpnService() {
                 tor.note("VPN: не удалось прочитать состояние маршрута")
             } else readErrors = 0
             val label = snapshot.orEmpty()
-            val progress = if (label.isEmpty()) withContext(Dispatchers.IO) {
+            val progress = withContext(Dispatchers.IO) {
                 runCatching {
                     val data = org.json.JSONObject(java.io.File(file.parentFile, "progress.json").readText())
                     val total = data.optInt("Total")
                     val checked = data.optInt("Checked")
                     when {
+                        label.isNotEmpty() && total > 0 -> "$label\nОбход №${data.optInt("Pass",1)} · $checked/$total · работают ${data.optInt("Working")}"
+                        label.isNotEmpty() -> label
                         total == 0 -> "Нет серверов VPN. Обновите списки или добавьте сервер."
                         checked >= total -> "Подходящий VPN не найден. Повторяем проверку…"
                         else -> "Проверяем VPN: $checked из $total"
                     }
-                }.getOrDefault("Поиск серверов VPN…")
-            } else label
-            if (label.isNotEmpty() && phase == CorePhase.CONNECTING) dispatch(CoreEvent.TorReady)
+                }.getOrDefault(label.ifEmpty { "Поиск серверов VPN…" })
+            }
+            if (label.isNotEmpty() && phase == CorePhase.CONNECTING) dispatch(CoreEvent.VpnReady)
             if (label.isEmpty() && phase == CorePhase.CONNECTED) {
                 if (snapshot != null) tor.note("VPN: потерян активный маршрут, поиск замены. Туннель остаётся включён.")
-                dispatch(CoreEvent.TorLost)
+                dispatch(CoreEvent.VpnLost)
             }
             status.update { it.copy(torSummary=progress,torBootstrap=if (label.isEmpty()) 0 else 100) }
             delay(if (phase == CorePhase.CONNECTING) 200L else if (power.isInteractive) 1000L else 5000L)

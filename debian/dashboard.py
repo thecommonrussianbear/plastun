@@ -115,7 +115,7 @@ def run(app,folder,binary,hidden=False):
         def refresh():
             if win.winfo_exists():
                 draw()
-                win.after(2000,refresh)
+                win.after(500,refresh)
         def select(event=None):
             selected=choices.curselection()
             if selected:
@@ -333,9 +333,10 @@ def run(app,folder,binary,hidden=False):
             progress_text.set(progress)
             rotate_button.configure(state="normal" if active else "disabled")
             connect.configure(text="Отключить" if active else "Подключить")
-            text=resources.profile_status(folder) if active and resources.profile_options(current_policy(),folder) else app.exit_label
-            ready=text and text!="Подключение…" and not text.startswith("Проверка")
-            state.set((("Подключено · "+text) if ready else "Подключение…") if active else "Отключено")
+            using_vpn=active and resources.profile_options(current_policy(),folder)
+            text=resources.profile_status(folder) if using_vpn else app.exit_label
+            ready=" | IP " in text if using_vpn else text and text!="Подключение…" and not text.startswith("Проверка")
+            state.set((("Подключено · "+text) if ready else (text if using_vpn else "Подключение…")) if active else "Отключено")
             if preview.url:
                 url=preview.url
                 preview.url=preview.message=""

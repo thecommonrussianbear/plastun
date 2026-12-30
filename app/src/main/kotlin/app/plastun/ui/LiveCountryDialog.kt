@@ -158,7 +158,7 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
                 draw()
             }
             if(strict)break
-            delay(2000)
+            delay(500)
         }
     }
     dialog.setOnDismissListener{refresh.cancel()}

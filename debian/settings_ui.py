@@ -623,7 +623,7 @@ def network_keys(active,width):
 def choose(screen,title,items,refresh=None,*,initial=0,search=False):
     if not items:
         return None
-    screen.timeout(2000 if refresh else -1)
+    screen.timeout(500 if refresh else -1)
     pos=initial if 0<=initial<len(items) else 0
     query=""
     selected=None

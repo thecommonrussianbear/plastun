@@ -64,6 +64,17 @@ class ProfileTests(unittest.TestCase):
             self.assertIn("Нет серверов",show(0))
             self.assertEqual("Подключение…",show(0,200))
 
+    def test_connected_sweep_progress(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"progress.json").write_text(json.dumps(dict(At=time.time()-1,Pass=2,Checked=12,Total=32,Working=9)))
+            for code in ("PL","AU"):
+                (root/"route.json").write_text(json.dumps(dict(Protocol="vless",Country=code,IP="192.0.2.1",MS=10)))
+                status=resources.profile_status(root)
+                self.assertIn(code,status)
+                self.assertIn("Обход №2 12/32 · работают 9",status)
+
     def test_default_and_strict(self):
         policy=resources.validate_settings({})
         self.assertEqual("auto",policy["profile_mode"])

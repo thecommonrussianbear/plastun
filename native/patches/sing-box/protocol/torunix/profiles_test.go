@@ -1065,3 +1065,147 @@ func TestVPNReconnectTraffic(t *testing.T) {
 		}
 	}
 }
+
+func TestVPNSweepContinuity(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private"}}
+		const total = 32
+		permits := make(chan struct{}, 4)
+		seen := make(chan string, total*2)
+		for i := 1; i <= total; i++ {
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var speed atomic.Int64
+		go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-permits:
+			}
+			c.Country = "PL"
+			c.MS = 25
+			c.Score = 25
+			c.SpeedKbps = speed.Load()
+			seen <- c.ID
+			return true
+		})
+		ids := map[string]bool{}
+		var last string
+		for batch := 1; batch <= total/4; batch++ {
+			synctest.Wait()
+			time.Sleep(1200 * time.Millisecond)
+			speed.Store(int64(1000 * batch))
+			for i := 0; i < 4; i++ {
+				permits <- struct{}{}
+			}
+			synctest.Wait()
+			var progress struct{ Pass, Checked, Total, Working int }
+			readData(g.path("progress.json"), &progress)
+			var r result
+			readData(g.path("route.json"), &r)
+			if progress.Pass != 1 || progress.Checked != batch*4 || progress.Working != batch*4 || progress.Total != total || r.ID == last || r.SpeedKbps != speed.Load() {
+				t.Fatalf("batch %d: %+v %+v", batch, progress, r)
+			}
+			last = r.ID
+			for len(seen) > 0 {
+				id := <-seen
+				if ids[id] {
+					t.Fatal("repeated probe", id)
+				}
+				ids[id] = true
+			}
+			t.Logf("pass 1: %d/%d, %d kbps", progress.Checked, total, r.SpeedKbps)
+		}
+		if len(ids) != total {
+			t.Fatal(len(ids))
+		}
+		logData, err := os.ReadFile(g.path("switches.log"))
+		if err != nil || strings.Count(string(logData), "лучше по рейтингу") < 7 {
+			t.Fatal(string(logData), err)
+		}
+	})
+}
+
+func TestVPNIncrementalCountries(t *testing.T) {
+	t.Run("two_misses", checkVPNCountryTwoMisses)
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private"}}
+		speedGate := make(chan struct{})
+		codes := []string{"PL", "AU", "DE", "PL"}
+		gates := make([]chan struct{}, len(codes))
+		for i := range codes {
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i+1))
+			gates[i] = make(chan struct{})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+			i := c.options["server_port"].(int) - 1
+			select {
+			case <-ctx.Done():
+				return false
+			case <-gates[i]:
+			}
+			c.Country = codes[i]
+			if i == 0 {
+				c.MS = 20
+				c.onVerified(c.result)
+				select {
+				case <-speedGate:
+				case <-ctx.Done():
+					return false
+				}
+			}
+			c.SpeedKbps = int64(1000 * (i + 1))
+			c.MS = 20
+			c.Score = 20
+			return true
+		})
+		for i, code := range codes {
+			close(gates[i])
+			if i == 0 {
+				synctest.Wait()
+				var early map[string]map[string]int64
+				readData(g.path("countries.json"), &early)
+				if len(early) != 1 || early["PL"]["trojan"] != 20 || early["PL"]["_speed:trojan"] != 0 {
+					t.Fatalf("before speed test: %v", early)
+				}
+				close(speedGate)
+			}
+			synctest.Wait()
+			var stats map[string]map[string]int64
+			readData(g.path("countries.json"), &stats)
+			if len(stats) != min(i+1, 3) || stats[code]["_speed:trojan"] != int64(1000*(i+1)) {
+				t.Fatalf("after %d: %v", i+1, stats)
+			}
+		}
+	})
+}
+
+func checkVPNCountryTwoMisses(t *testing.T) {
+	dir := t.TempDir()
+	for i, expected := range []bool{true, true, true, true, true, false} {
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Preview: true, Links: []string{"trojan://pw@host:1", "trojan://pw@host:2", "trojan://pw@host:3"}}}
+		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
+			port := c.options["server_port"].(int)
+			c.MS = 10
+			c.Score = 10
+			c.Country = "PL"
+			c.SpeedKbps = int64(1000 * port)
+			if port == 3 {
+				c.Country = "DE"
+				return i != 2
+			}
+			return i == 0 || i == 3 && port == 1
+		})
+		var stats map[string]map[string]int64
+		readData(g.path("countries.json"), &stats)
+		if (stats["PL"] != nil) != expected || i == 3 && stats["PL"]["_speed:trojan"] != 1000 {
+			t.Fatalf("pass %d: %v", i+1, stats)
+		}
+	}
+}

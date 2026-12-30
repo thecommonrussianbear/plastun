@@ -605,6 +605,7 @@ private fun copyLogs(context: Context, paths: Paths) {
         runCatching { LogTail.lines(file, 5_000).filter(filter).takeLast(n).joinToString("\n") }.getOrDefault("нет")
     val text = buildString {
         appendLine("Plastun ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
+        appendLine("--- VPN"); appendLine(tail(File(paths.singBox,"profiles/switches.log"), 60))
         appendLine("--- tor"); appendLine(tail(paths.torLog, 400))
         appendLine("--- tor daemon"); appendLine(tail(paths.torDaemonLog, 300))
         appendLine("--- lyrebird"); appendLine(tail(File(paths.lyrebirdState, "lyrebird.log"), 100))

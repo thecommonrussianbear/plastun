@@ -53,6 +53,8 @@ sealed interface CoreEvent {
 
     data object Start : CoreEvent { override val label = "start" }
     data object VpnUp : CoreEvent { override val label = "VPN is up" }
+    data object VpnReady : CoreEvent { override val label = "VPN route verified" }
+    data object VpnLost : CoreEvent { override val label = "VPN route lost" }
     data object TorReady : CoreEvent { override val label = "tor bootstrapped" }
     data object TorLost : CoreEvent { override val label = "tor lost its connection" }
     data class Stop(val source: String) : CoreEvent { override val label = "stop: $source" }
@@ -65,8 +67,8 @@ object CoreMachine {
     fun next(phase: CorePhase, event: CoreEvent): CorePhase? = when (event) {
         CoreEvent.Start -> if (phase == CorePhase.IDLE) CorePhase.STARTING else null
         CoreEvent.VpnUp -> if (phase == CorePhase.STARTING) CorePhase.CONNECTING else null
-        CoreEvent.TorReady -> if (phase == CorePhase.CONNECTING) CorePhase.CONNECTED else null
-        CoreEvent.TorLost -> if (phase == CorePhase.CONNECTED) CorePhase.CONNECTING else null
+        CoreEvent.VpnReady, CoreEvent.TorReady -> if (phase == CorePhase.CONNECTING) CorePhase.CONNECTED else null
+        CoreEvent.VpnLost, CoreEvent.TorLost -> if (phase == CorePhase.CONNECTED) CorePhase.CONNECTING else null
         is CoreEvent.Stop -> if (phase.active) CorePhase.STOPPING else null
         is CoreEvent.Fail -> if (phase.active) CorePhase.FAILED else null
         CoreEvent.Stopped -> if (phase == CorePhase.STOPPING) CorePhase.STOPPED else null

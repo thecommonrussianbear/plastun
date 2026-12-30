@@ -15,7 +15,7 @@ class AndroidSwitchOutput(unittest.TestCase):
             adb = root / "adb"
             adb.write_text(r"""#!/bin/bash
 case "$*" in
-  *-test.run=*) printf '%s\n' '--- PASS: TestFailureUsesFastestRemainingInCountry (0.01s)' '--- PASS: TestVPNReconnectTraffic (0.01s)' '--- PASS: TestAutomaticSpeedSwitch (0.01s)' ;;
+  *-test.run=*) printf '%s\n' '--- PASS: TestFailureUsesFastestRemainingInCountry (0.01s)' '--- PASS: TestVPNReconnectTraffic (0.01s)' '--- PASS: TestVPNSweepContinuity (0.01s)' '--- PASS: TestVPNIncrementalCountries (0.01s)' '--- PASS: TestAutomaticSpeedSwitch (0.01s)' ;;
   *SwitchChecks*)
     kind=${2##* }
     [[ $CASE == missing ]] && exit 0
@@ -36,5 +36,5 @@ esac
                     self.assertEqual(result.returncode, 0 if case == "ok" else 1, result)
                     status = "success" if case == "ok" else "failure"
                     self.assertEqual(out.read_text().splitlines(), [
-                        "vpn_failover=success", "vpn_reconnect=success", "vpn_gain=success",
+                        "vpn_failover=success", "vpn_reconnect=success", "vpn_sweep=success", "vpn_countries=success", "vpn_gain=success",
                         "tor_bridge=" + status, "tor_exit=" + status])

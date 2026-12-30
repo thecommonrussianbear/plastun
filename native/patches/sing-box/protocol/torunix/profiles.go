@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
@@ -46,6 +47,7 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
+	onVerified func(result)
 	previousMS int64
 	qualityAt  time.Time
 	users      atomic.Int64
@@ -360,6 +362,9 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	if !g.trace(ctx, c) {
 		return false
 	}
+	if c.onVerified != nil {
+		c.onVerified(c.result)
+	}
 	ms := c.MS
 	if g.cfg.Strategy == "auto" || g.cfg.Strategy == "" {
 		if past := c.previousMS; past > 0 {
@@ -493,6 +498,9 @@ func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan 
 		interleaveSources(queue)
 		sort.SliceStable(queue, func(i, j int) bool {
 			a, b := g.previous[queue[i].ID], g.previous[queue[j].ID]
+			if a == 0 && b == 0 {
+				return g.retained[queue[i].ID] != "" && g.retained[queue[j].ID] == ""
+			}
 			return a > 0 && (b == 0 || a < b)
 		})
 	}
@@ -700,7 +708,7 @@ func (g *profiles) export() {
 		return z.Close()
 	})
 }
-func (g *profiles) selectRoute(c *candidate) {
+func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	g.mu.Lock()
 	old := g.active
 	g.active = c
@@ -716,6 +724,33 @@ func (g *profiles) selectRoute(c *candidate) {
 		g.failures.Store(0)
 	}
 	g.mu.Unlock()
+	if old != c && (c != nil || len(cause) > 0) {
+		reason := "первое подключение"
+		if len(cause) > 0 {
+			reason = cause[0]
+		}
+		describe := func(x *candidate) string {
+			if x == nil {
+				return "нет маршрута"
+			}
+			return fmt.Sprintf("%s %s %d кбит/с %d мс", x.Protocol, x.Country, x.SpeedKbps, x.MS)
+		}
+		line := fmt.Sprintf("%s VPN %s: %s → %s", time.Now().Format(time.RFC3339), reason, describe(old), describe(c))
+		if g.logger != nil {
+			g.logger.Info(line)
+		}
+		if g.cfg.Dir != "" {
+			path := g.path("switches.log")
+			flags := os.O_APPEND | os.O_CREATE | os.O_WRONLY
+			if st, e := os.Stat(path); e == nil && st.Size() >= 65536 {
+				flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+			}
+			if f, e := os.OpenFile(path, flags, 0600); e == nil {
+				fmt.Fprintln(f, line)
+				f.Close()
+			}
+		}
+	}
 	var info result
 	if c != nil {
 		info = c.result
@@ -766,9 +801,10 @@ func (g *profiles) publishCountries(rows map[string]map[string]int64) {
 	saveData(g.path("countries.json"), rows)
 }
 
-func recordCountry(countries map[string]map[string]int64, c *candidate) {
+func recordCountry(countries map[string]map[string]int64, c *candidate) bool {
+	changed := false
 	if c.Country == "" || c.MS <= 0 {
-		return
+		return false
 	}
 	m := countries[c.Country]
 	if m == nil {
@@ -778,6 +814,7 @@ func recordCountry(countries map[string]map[string]int64, c *candidate) {
 	put := func(key string) {
 		speed := "_speed:" + key
 		if m[key] == 0 || c.SpeedKbps > m[speed] || c.SpeedKbps == m[speed] && c.MS < m[key] {
+			changed = true
 			m[key] = c.MS
 			if c.SpeedKbps > 0 {
 				m[speed] = c.SpeedKbps
@@ -788,6 +825,7 @@ func recordCountry(countries map[string]map[string]int64, c *candidate) {
 	if c.manual {
 		put("_manual:" + c.Protocol)
 	}
+	return changed
 }
 
 func (g *profiles) eligible(c *candidate) bool {
@@ -987,6 +1025,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 		// Reuse downloaded lists for the full sweep, including the winner.
 		refreshAt = time.Now().Add(g.refreshDelay())
 	}
+	recovering := false
 	choose := func() {
 		sort.SliceStable(top, func(i, j int) bool { return g.faster(top[i], top[j]) })
 		for _, c := range top {
@@ -995,7 +1034,17 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			}
 			if g.active == nil || g.active.ID == avoid || g.shouldSwitch(c, g.active) {
 				healthAt = time.Now().Add(period)
-				g.selectRoute(c)
+				reason := "первое подключение"
+				if recovering {
+					reason = "восстановление"
+				} else if g.active != nil {
+					reason = "лучше по рейтингу"
+					if g.active.ID == avoid {
+						reason = "по запросу"
+					}
+				}
+				g.selectRoute(c, reason)
+				recovering = false
 			}
 			break
 		}
@@ -1063,13 +1112,14 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 					backup = c
 				}
 			}
-			g.selectRoute(backup)
+			g.selectRoute(backup, "маршрут недоступен")
 			old.close()
 			delete(g.previous, old.ID)
 			if forget != nil {
 				forget(old)
 			}
 			if backup == nil {
+				recovering = true
 				checkAt = time.Time{}
 				retryImmediately = true
 				recoveryDelay = 2 * time.Second
@@ -1080,6 +1130,34 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			g.selectRoute(old)
 		}
 		choose()
+	}
+	var pass int
+	var prior struct{ Servers []result }
+	readData(g.path("routes.json"), &prior)
+	// Country history is never used as a dial target or a live standby.
+	type observation struct {
+		Row    result
+		Missed bool
+	}
+	history := map[string]observation{}
+	readData(g.path("country-history.json"), &history)
+	if history == nil {
+		history = map[string]observation{}
+	}
+	remember := func(r result) {
+		if r.Country != "" && r.MS > 0 && r.Protocol != "tor" {
+			r.IP = ""
+			r.Source = ""
+			history[r.ID] = observation{Row: r}
+		}
+	}
+	for _, r := range prior.Servers {
+		if _, ok := history[r.ID]; !ok {
+			remember(r)
+		}
+	}
+	if g.active != nil {
+		remember(g.active.result)
 	}
 	for ctx.Err() == nil {
 		now := time.Now()
@@ -1125,13 +1203,30 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			if s := g.previous[c.ID]; s > 0 {
 				return s
 			}
+			if g.retained[c.ID] != "" {
+				return 1 << 59
+			}
 			return 1 << 60
 		}
 		interleaveSources(pool)
 		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
 		rows := []result{}
-		saveData(g.path("progress.json"), fields{"Checked": 0, "Total": len(pool), "Working": 0, "At": time.Now().Unix()})
-		countries := map[string]map[string]int64{}
+		pass++
+		// Cached measurements are display-only. Never dial an unverified cached row.
+		pending := map[string]result{}
+		candidates := map[string]*candidate{}
+		for _, c := range pool {
+			candidates[c.ID] = c
+		}
+		for _, r := range prior.Servers {
+			if c := candidates[r.ID]; c != nil && g.previous[r.ID] > 0 {
+				pending[r.ID] = r
+			}
+		}
+		progress := func(n int) {
+			saveData(g.path("progress.json"), fields{"Pass": pass, "Checked": n, "Total": len(pool), "Working": len(rows) + len(pending), "At": time.Now().Unix()})
+		}
+		progress(0)
 		counts := map[string]int{}
 		var persist time.Time
 		var failed []string
@@ -1140,6 +1235,34 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 		publicOK := false
 		var published, progressAt time.Time
 		sortedRows, reported := 0, -1
+		countries := map[string]map[string]int64{}
+		rejected := map[string]bool{}
+		for id := range history {
+			if candidates[id] == nil {
+				delete(history, id)
+			}
+		}
+		// Use a last known measurement only while there is no healthy alternative.
+		var countryUpdate time.Time
+		showCountries := func() {
+			countryUpdate = time.Now()
+			fallback := map[string]map[string]int64{}
+			for id, h := range history {
+				if countries[h.Row.Country] == nil && candidates[id] != nil {
+					recordCountry(fallback, &candidate{result: h.Row, manual: candidates[id].manual})
+				}
+			}
+			for code, row := range countries {
+				fallback[code] = row
+			}
+			g.publishCountries(fallback)
+		}
+		announce := func(c *candidate) {
+			newProtocol := countries[c.Country][c.Protocol] == 0 || (c.SpeedKbps > 0 && countries[c.Country]["_speed:"+c.Protocol] == 0)
+			if recordCountry(countries, c) && (newProtocol || time.Since(countryUpdate) >= 250*time.Millisecond) {
+				showCountries()
+			}
+		}
 		publish := func(checked int) {
 			published = time.Now()
 			if checked == reported && sortedRows == len(rows) && checked < len(pool) {
@@ -1148,10 +1271,40 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			mergeReports(rows, sortedRows)
 			sortedRows = len(rows)
 			reported = checked
-			saveData(g.path("routes.json"), fields{"Servers": rows, "Sources": counts, "Checked": checked, "Total": len(pool), "Working": len(rows), "At": time.Now().Unix()})
+			view := rows
+			sources := counts
+			if len(pending) > 0 {
+				view = append([]result(nil), rows...)
+				sources = map[string]int{}
+				for k, v := range counts {
+					sources[k] = v
+				}
+				for _, r := range prior.Servers {
+					if _, ok := pending[r.ID]; ok {
+						view = append(view, r)
+						c := candidates[r.ID]
+						sources[c.Source]++
+						for _, src := range c.origins {
+							sources[src]++
+						}
+					}
+				}
+				mergeReports(view, len(rows))
+			}
+			clear(countries)
+			for _, r := range view {
+				c := candidates[r.ID]
+				recordCountry(countries, &candidate{result: r, manual: c != nil && c.manual})
+			}
+			showCountries()
+			saveData(g.path("routes.json"), fields{"Pass": pass, "Servers": view, "Sources": sources, "Checked": checked, "Total": len(pool), "Working": len(view), "At": time.Now().Unix()})
+		}
+		if len(pending) > 0 || len(history) > 0 {
+			publish(0)
 		}
 		saveProgress := func(checked int) {
 			publish(checked)
+			saveData(g.path("country-history.json"), history)
 			saveData(g.path("private-ids.json"), g.secret)
 			saveData(g.path("verified.json"), g.retained)
 			saveData(g.path("misses.json"), misses)
@@ -1160,11 +1313,17 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				g.export()
 			}
 		}
-		manualID := ""
+
 		forget = func(dead *candidate) {
+			if _, ok := history[dead.ID]; !ok {
+				remember(dead.result)
+			}
+			delete(pending, dead.ID)
+			reportedBefore := reported
+			reported = -1
 			idx := slices.IndexFunc(rows, func(r result) bool { return r.ID == dead.ID })
 			if idx < 0 {
-				g.publishCountries(countries)
+				publish(max(0, reportedBefore))
 				return
 			}
 			rows = slices.Delete(rows, idx, idx+1)
@@ -1177,12 +1336,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 					counts[src]--
 				}
 			}
-			clear(countries)
-			for _, row := range rows {
-				recordCountry(countries, &candidate{result: row, manual: row.ID == manualID})
-			}
-			g.publishCountries(countries)
-			publish(max(0, reported))
+			publish(max(0, reportedBefore))
 		}
 		torReported := false
 		record := func(c *candidate) {
@@ -1195,8 +1349,11 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			if c.Source == "personal" {
 				delete(personalMisses, idOf(c.raw))
 			}
+			remember(c.result)
 			g.previous[c.ID] = c.MS
 			rows = append(rows, c.result)
+			// Publish a new country or improved measurement before waiting for peers.
+			announce(c)
 			counts[c.Source]++
 			for _, src := range c.origins {
 				counts[src]++
@@ -1206,10 +1363,6 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				delete(misses, c.ID)
 				g.retained[c.ID] = c.raw
 			}
-			if c.manual {
-				manualID = c.ID
-			}
-			recordCountry(countries, c)
 		}
 		for start := 0; start < len(pool); {
 			if start > 0 && (preview || g.cfg.Strategy == "eco") {
@@ -1230,19 +1383,36 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				ok bool
 			}
 			ready := make(chan outcome, len(batch))
+			verified := make(chan result)
 			for _, c := range batch {
 				c.previousMS = g.previous[c.ID]
-				go func(c *candidate) { ready <- outcome{c, measure(ctx, c)} }(c)
+				go func(c *candidate) {
+					c.onVerified = func(r result) {
+						select {
+						case verified <- r:
+						case <-ctx.Done():
+						}
+					}
+					ok := measure(ctx, c)
+					c.onVerified = nil
+					ready <- outcome{c, ok}
+				}(c)
 			}
 			for i := range batch {
 				var r outcome
-				select {
-				case r = <-ready:
-				case <-g.checkNow:
-					health()
-					r = <-ready
+				for r.c == nil {
+					select {
+					case r = <-ready:
+					case early := <-verified:
+						remember(early)
+						announce(&candidate{result: early, manual: candidates[early.ID].manual})
+					case <-g.checkNow:
+						health()
+					}
 				}
 				c := r.c
+				_, cached := pending[c.ID]
+				delete(pending, c.ID)
 				// A manual rotation may have changed the active route mid-sweep.
 				// Keep the live instance if it already owns this identity.
 				current := g.active
@@ -1263,7 +1433,11 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 						} else if c.Source == "personal" && !same {
 							personalFailed[idOf(c.raw)] = c.ID
 						}
+						rejected[c.ID] = true
 						delete(g.previous, c.ID)
+						if cached && time.Since(published) >= reportInterval(len(rows)) {
+							publish(start + i + 1)
+						}
 						if same {
 							healthAt = time.Time{}
 						}
@@ -1274,7 +1448,6 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				record(c)
 				if time.Since(published) >= reportInterval(len(rows)) {
 					publish(start + i + 1)
-					g.publishCountries(countries)
 				}
 				if preview || !g.eligible(c) {
 					if same {
@@ -1315,7 +1488,6 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 							if !torReported {
 								record(c)
 								publish(end)
-								g.publishCountries(countries)
 							}
 							if g.eligible(c) {
 								top = append(top, c)
@@ -1351,6 +1523,9 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 					return
 				}
 				if len(extra) > 0 {
+					for _, c := range extra {
+						candidates[c.ID] = c
+					}
 					pool = append(pool[:end], append(extra, pool[end:]...)...)
 				}
 			}
@@ -1359,7 +1534,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				persist = time.Now().Add(2 * time.Minute)
 			}
 			if end == len(pool) || time.Since(progressAt) >= time.Second {
-				saveData(g.path("progress.json"), fields{"Checked": end, "Total": len(pool), "Working": len(rows), "At": time.Now().Unix()})
+				progress(end)
 				progressAt = time.Now()
 			}
 			start = end
@@ -1369,6 +1544,18 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			return
 		}
 		if vpnOK && slices.ContainsFunc(rows, func(row result) bool { return row.Protocol != "tor" }) {
+			for id := range rejected {
+				h, ok := history[id]
+				if !ok || g.active != nil && g.active.ID == id {
+					continue
+				}
+				if h.Missed {
+					delete(history, id)
+				} else {
+					h.Missed = true
+					history[id] = h
+				}
+			}
 			for hash, id := range personalFailed {
 				if g.active != nil && g.active.ID == id {
 					continue
@@ -1398,8 +1585,8 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				}
 			}
 		}
-		g.publishCountries(countries)
 		saveProgress(len(pool))
+		prior.Servers = slices.Clone(rows)
 		if preview && !g.cfg.Watch {
 			saveData(g.path("done"), true)
 			return
