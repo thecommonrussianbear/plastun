@@ -73,8 +73,23 @@ internal fun countryChoices(stats:JSONObject,mode:String):List<CountryChoice> {
 internal fun connectionTypes(stats:JSONObject,country:String):List<String> =
     if(country.isBlank() || "auto" in modeChoices(stats,country))listOf("auto","tor") else listOf("tor")
 
+internal fun includeLiveVpn(stats: JSONObject, route: JSONObject) {
+    val code = route.optString("Country").uppercase()
+    val protocol = route.optString("Protocol").lowercase()
+    val ms = route.optLong("MS")
+    if (code.lowercase() !in SharedPolicy.EXIT_COUNTRY_CODES || protocol !in protocolsKnown ||
+        protocol == "tor" || ms <= 0) return
+    val row = stats.optJSONObject(code) ?: JSONObject()
+    if (row.optLong(protocol) <= 0) {
+        row.put(protocol, ms)
+        val speed = route.optLong("SpeedKbps")
+        if (speed > 0) row.put("_speed:$protocol", speed)
+        stats.put(code, row)
+    }
+}
+
 internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,mode:String,
-                           strict:Boolean,typesFor:String?=null,advanced:Boolean=false,select:(String)->Unit) {
+                           strict:Boolean,typesFor:String?=null,advanced:Boolean=false,live:()->Boolean={false},select:(String)->Unit) {
     val search=EditText(context).apply {
         hint="Название или код страны"
         if(typesFor!=null)visibility=View.GONE
@@ -102,17 +117,34 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
     }
         .setAdapter(adapter){_,i->visible.getOrNull(i)?.let{select(it.code)}}
         .setNegativeButton("Отмена",null).show()
+    if (typesFor == null) {
+        // AlertDialog only detects editors in its content, not in a custom title.
+        dialog.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        search.setOnClickListener {
+            search.requestFocus()
+            search.post {
+                if (dialog.isShowing && search.hasFocus()) {
+                    context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                        ?.showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
+    }
     val refresh=scope.launch {
         val source=File(folder,"countries.json")
         val tor=File(folder,"tor-countries.json")
-        var stamp:Pair<Long,Long>?=null
+        val route=File(folder,"route.json")
+        var stamp:Triple<Long,Long,Long>?=null
         while(dialog.isShowing){
+            val connected=!strict && live()
             val rows=withContext(Dispatchers.IO){
-                val version=source.lastModified() to tor.lastModified()
+                val version=Triple(source.lastModified(),tor.lastModified(),if(connected)route.lastModified() else -1L)
                 if(stamp==version)return@withContext null
                 stamp=version
                 val stats=if(strict) JSONObject() else runCatching{JSONObject(source.readText())}.getOrDefault(JSONObject())
                 if(!strict)TorPreview.merge(folder,stats)
+                if(connected)runCatching{includeLiveVpn(stats,JSONObject(route.readText()))}
                 if(typesFor==null)countryChoices(stats,mode)
                 else if(advanced){
                     val choices=modeChoices(stats,typesFor).filter{it!="mixed" && it!="tor"}

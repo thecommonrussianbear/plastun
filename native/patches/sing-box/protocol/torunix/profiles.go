@@ -64,6 +64,7 @@ type profiles struct {
 	torVerified atomic.Bool
 	starters    []string
 	firstRoute  chan struct{}
+	checkNow    chan struct{}
 	outbound.Adapter
 	ctx         context.Context
 	router      adapter.Router
@@ -99,7 +100,7 @@ func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag
 	if !c.Preview && c.Mode == "mixed" {
 		deps = append(deps, "tor")
 	}
-	return &profiles{firstRoute: make(chan struct{}), Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
+	return &profiles{firstRoute: make(chan struct{}), checkNow: make(chan struct{}, 1), Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
 }
 func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
@@ -145,7 +146,12 @@ func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksadd
 	g.mu.RLock()
 	if g.active == c {
 		if err != nil && ctx.Err() == nil {
-			g.failures.Add(1)
+			if g.failures.Add(1) == 3 {
+				select {
+				case g.checkNow <- struct{}{}:
+				default:
+				}
+			}
 		} else if err == nil {
 			g.failures.Store(0)
 		}
@@ -484,6 +490,7 @@ func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan 
 			seen[c.ID] = true
 			queue = append(queue, c)
 		}
+		interleaveSources(queue)
 		sort.SliceStable(queue, func(i, j int) bool {
 			a, b := g.previous[queue[i].ID], g.previous[queue[j].ID]
 			return a > 0 && (b == 0 || a < b)
@@ -495,7 +502,7 @@ func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan 
 	// large pool here would delay delivery of an already connected outbound.
 	pending := false
 	for {
-		if pending && g.active == nil && probeCtx.Err() == nil && running+len(queue) < parallel {
+		if pending && g.active == nil && probeCtx.Err() == nil && running < parallel {
 			pending = false
 			enqueue()
 		}
@@ -522,6 +529,16 @@ func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan 
 			running--
 			if c != nil && ctx.Err() == nil && g.active == nil && g.eligible(c) {
 				g.selectRoute(c)
+				// Publish the measured country before slow feeds or speed tests finish.
+				if c.Country != "" && c.MS > 0 {
+					countries := map[string]map[string]int64{}
+					readData(g.path("countries.json"), &countries)
+					if countries == nil {
+						countries = map[string]map[string]int64{}
+					}
+					recordCountry(countries, c)
+					saveData(g.path("countries.json"), countries)
+				}
 				stop()
 			} else {
 				c.close()
@@ -535,6 +552,18 @@ func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan 
 			pending = true
 		}
 	}
+}
+
+// Keep the order within each feed but try the first server of each
+// before consuming a long prefix of unreachable servers from one feed.
+func interleaveSources(pool []*candidate) {
+	next := make(map[string]int)
+	depth := make(map[*candidate]int, len(pool))
+	for _, c := range pool {
+		depth[c] = next[c.Source]
+		next[c.Source]++
+	}
+	sort.SliceStable(pool, func(i, j int) bool { return depth[pool[i]] < depth[pool[j]] })
 }
 
 func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
@@ -675,14 +704,18 @@ func (g *profiles) selectRoute(c *candidate) {
 	g.mu.Lock()
 	old := g.active
 	g.active = c
+	if old != nil && c == nil && g.firstRoute == nil {
+		// Bound new dials during recovery just like the initial connection.
+		g.firstRoute = make(chan struct{})
+	}
 	if c != nil && g.firstRoute != nil {
 		close(g.firstRoute)
 		g.firstRoute = nil
 	}
-	g.mu.Unlock()
 	if old != c {
 		g.failures.Store(0)
 	}
+	g.mu.Unlock()
 	var info result
 	if c != nil {
 		info = c.result
@@ -712,6 +745,25 @@ func (g *profiles) shouldSwitch(next, current *candidate) bool {
 		return next.SpeedKbps*10 >= current.SpeedKbps*11
 	}
 	return next.Score*10 <= current.Score*9
+}
+
+// A sweep builds a new map. Include the serving route even if its
+// independent retest has not finished. Do not modify the sweep itself.
+func (g *profiles) publishCountries(rows map[string]map[string]int64) {
+	if c := g.active; c != nil && c.Country != "" && c.MS > 0 {
+		view := make(map[string]map[string]int64, len(rows)+1)
+		for code, row := range rows {
+			view[code] = row
+		}
+		active := make(map[string]int64)
+		for k, v := range rows[c.Country] {
+			active[k] = v
+		}
+		view[c.Country] = active
+		recordCountry(view, c)
+		rows = view
+	}
+	saveData(g.path("countries.json"), rows)
 }
 
 func recordCountry(countries map[string]map[string]int64, c *candidate) {
@@ -924,8 +976,8 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 		period = 120 * time.Second
 		interval = 10 * time.Minute
 	}
+	g.readStarter()
 	if !preview && trace != nil {
-		g.readStarter()
 		sources, _ := g.sources()
 		g.connectFirst(ctx, parallel, g.fetchLists(ctx, sources), trace)
 		if g.active != nil {
@@ -958,6 +1010,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 	}
 	var forget func(*candidate)
 	retryImmediately := false
+	recoveryDelay := time.Duration(0)
 	health := func() {
 		if preview {
 			return
@@ -987,6 +1040,18 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			if ctx.Err() != nil {
 				return
 			}
+			// If both location providers failed, verify actual HTTPS transfer
+			// before discarding the last usable automatic VPN route.
+			if !ok && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
+				old.live != nil && g.failures.Load() < 3 && g.eligible(old) {
+				t, cancel := context.WithTimeout(ctx, 5*time.Second)
+				body := get(t, old.live, "https://speed.cloudflare.com/__down?bytes=1024", 1024)
+				cancel()
+				if len(body) == 1024 {
+					g.failures.Store(0)
+					return
+				}
+			}
 			// A failed route has no performance threshold. Publish the best
 			// surviving verified route before any disk cleanup or new probes.
 			avoid = ""
@@ -1007,6 +1072,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			if backup == nil {
 				checkAt = time.Time{}
 				retryImmediately = true
+				recoveryDelay = 2 * time.Second
 			}
 			return
 		} else {
@@ -1027,6 +1093,8 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			select {
 			case <-ctx.Done():
 				return
+			case <-g.checkNow:
+				health()
 			case <-time.After(time.Second):
 				health()
 			}
@@ -1059,6 +1127,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			}
 			return 1 << 60
 		}
+		interleaveSources(pool)
 		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
 		rows := []result{}
 		saveData(g.path("progress.json"), fields{"Checked": 0, "Total": len(pool), "Working": 0, "At": time.Now().Unix()})
@@ -1095,6 +1164,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 		forget = func(dead *candidate) {
 			idx := slices.IndexFunc(rows, func(r result) bool { return r.ID == dead.ID })
 			if idx < 0 {
+				g.publishCountries(countries)
 				return
 			}
 			rows = slices.Delete(rows, idx, idx+1)
@@ -1111,7 +1181,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 			for _, row := range rows {
 				recordCountry(countries, &candidate{result: row, manual: row.ID == manualID})
 			}
-			saveData(g.path("countries.json"), countries)
+			g.publishCountries(countries)
 			publish(max(0, reported))
 		}
 		torReported := false
@@ -1165,7 +1235,13 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				go func(c *candidate) { ready <- outcome{c, measure(ctx, c)} }(c)
 			}
 			for i := range batch {
-				r := <-ready
+				var r outcome
+				select {
+				case r = <-ready:
+				case <-g.checkNow:
+					health()
+					r = <-ready
+				}
 				c := r.c
 				// A manual rotation may have changed the active route mid-sweep.
 				// Keep the live instance if it already owns this identity.
@@ -1198,7 +1274,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				record(c)
 				if time.Since(published) >= reportInterval(len(rows)) {
 					publish(start + i + 1)
-					saveData(g.path("countries.json"), countries)
+					g.publishCountries(countries)
 				}
 				if preview || !g.eligible(c) {
 					if same {
@@ -1239,7 +1315,7 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 							if !torReported {
 								record(c)
 								publish(end)
-								saveData(g.path("countries.json"), countries)
+								g.publishCountries(countries)
 							}
 							if g.eligible(c) {
 								top = append(top, c)
@@ -1322,19 +1398,25 @@ func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.C
 				}
 			}
 		}
-		saveData(g.path("countries.json"), countries)
+		g.publishCountries(countries)
 		saveProgress(len(pool))
 		if preview && !g.cfg.Watch {
 			saveData(g.path("done"), true)
 			return
 		}
 		avoid = ""
+		if g.active != nil {
+			recoveryDelay = 0
+		}
 		if retryImmediately && g.active == nil {
 			checkAt = time.Time{}
 			continue
 		}
 		checkAt = time.Now().Add(interval)
-		if len(rows) == 0 {
+		if recoveryDelay > 0 && g.active == nil {
+			checkAt = time.Now().Add(recoveryDelay)
+			recoveryDelay = min(20*time.Second, 2*recoveryDelay)
+		} else if len(rows) == 0 {
 			checkAt = time.Now().Add(20 * time.Second)
 			if preview || g.cfg.Strategy == "eco" {
 				checkAt = time.Now().Add(90 * time.Second)

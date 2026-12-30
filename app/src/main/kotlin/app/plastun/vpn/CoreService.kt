@@ -1199,19 +1199,43 @@ class CoreService : VpnService() {
     private suspend fun profileLoop() {
         val file = java.io.File(paths.singBox,"profiles/route.json")
         val power = getSystemService(android.os.PowerManager::class.java)
+        var readErrors = 0
         while (phase.vpnUp) {
-            val label = withContext(Dispatchers.IO) {
+            val snapshot = withContext(Dispatchers.IO) {
                 runCatching{app.plastun.core.ProxyProfiles.prunePersonal(paths.settings,requireNotNull(file.parentFile))}
                 runCatching {
                     val r = org.json.JSONObject(file.readText())
-                    require(r.getString("Protocol").isNotEmpty())
+                    if (r.getString("Protocol").isEmpty()) return@runCatching ""
                     if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
                     else "${r.getString("Protocol").uppercase()} · ${r.getString("Country")} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
-                }.getOrDefault("")
+                }.getOrNull()
             }
+            if (snapshot == null && phase == CorePhase.CONNECTED) {
+                if (++readErrors < 3) {
+                    delay(250L)
+                    continue
+                }
+                tor.note("VPN: не удалось прочитать состояние маршрута")
+            } else readErrors = 0
+            val label = snapshot.orEmpty()
+            val progress = if (label.isEmpty()) withContext(Dispatchers.IO) {
+                runCatching {
+                    val data = org.json.JSONObject(java.io.File(file.parentFile, "progress.json").readText())
+                    val total = data.optInt("Total")
+                    val checked = data.optInt("Checked")
+                    when {
+                        total == 0 -> "Нет серверов VPN. Обновите списки или добавьте сервер."
+                        checked >= total -> "Подходящий VPN не найден. Повторяем проверку…"
+                        else -> "Проверяем VPN: $checked из $total"
+                    }
+                }.getOrDefault("Поиск серверов VPN…")
+            } else label
             if (label.isNotEmpty() && phase == CorePhase.CONNECTING) dispatch(CoreEvent.TorReady)
-            if (label.isEmpty() && phase == CorePhase.CONNECTED) dispatch(CoreEvent.TorLost)
-            status.update { it.copy(torSummary=label.ifEmpty { "Подключение…" },torBootstrap=if (label.isEmpty()) 0 else 100) }
+            if (label.isEmpty() && phase == CorePhase.CONNECTED) {
+                if (snapshot != null) tor.note("VPN: потерян активный маршрут, поиск замены. Туннель остаётся включён.")
+                dispatch(CoreEvent.TorLost)
+            }
+            status.update { it.copy(torSummary=progress,torBootstrap=if (label.isEmpty()) 0 else 100) }
             delay(if (phase == CorePhase.CONNECTING) 200L else if (power.isInteractive) 1000L else 5000L)
         }
     }

@@ -7,6 +7,31 @@ import java.nio.file.Files
 import java.io.File
 
 class TorPreviewTest {
+    @Test fun activeVlessRemainsVisibleWhileDirectoryIsEmpty() {
+        val stats = JSONObject()
+        val route = JSONObject("""{"Protocol":"vless","Country":"DE","MS":2478}""")
+        app.plastun.ui.includeLiveVpn(stats,route)
+        val rows = app.plastun.ui.countryChoices(stats,"auto")
+        assertEquals(listOf("", "de"), rows.map { it.code })
+        assertEquals(2478L, rows.last().latency)
+        val empty = JSONObject()
+        app.plastun.ui.includeLiveVpn(empty,route.put("Protocol","tor"))
+        assertEquals(0,empty.length())
+    }
+    @Test fun australiaDoesNotEraseOtherCountriesOrSelectTheirRelays(){
+        val dir=Files.createTempDirectory("tor-country-change").toFile()
+        try {
+            val all=mapOf("AU" to listOf("au"),"DE" to listOf("de"),"NL" to listOf("nl"))
+            TorPreview.sweep(dir,all,{true},{},0L){it.uppercase() to 91L}
+            val ranked=TorPreview.sweep(dir,mapOf("AU" to listOf("au")),{true},{},0L){"AU" to 42L}
+            assertEquals(listOf("au"),ranked)
+            val data=JSONObject(File(dir,"tor-countries.json").readText())
+            assertEquals(42,data.getInt("AU"))
+            assertEquals(91,data.getInt("DE"))
+            assertEquals(91,data.getInt("NL"))
+        } finally {dir.deleteRecursively()}
+    }
+
     @Test fun probeDirectoriesArePrivateEvenAfterUpgrade() {
         val root=Files.createTempDirectory("tor-permissions")
         try {

@@ -224,6 +224,11 @@ private fun CountryPreview(status: CoreStatus) {
                     val selectedCountry=options.exitCountry
                     val extra=ProxyProfiles.outbound(paths.settings,folder,selectedCountry,true)?:return@launch
                     if(options.strictPrivacy||cancelled.get())return@launch
+                    if (extra.optString("mode") in setOf("auto","vless") && extra.optString("strategy") != "private") {
+                        BundledResources.install(context.applicationContext, paths)
+                        if(cancelled.get())return@launch
+                        extra.put("starter",paths.resource(BundledResources.WHITELIST_VLESS).absolutePath)
+                    }
                     val config=JSONObject().put("log",JSONObject().put("disabled",true))
                         .put("outbounds",org.json.JSONArray().put(JSONObject().put("type","direct").put("tag","direct")).put(extra))
                     val marker=File(folder,"done")
@@ -334,9 +339,10 @@ private fun HomeScreen(status: CoreStatus) {
             }
         }
 
+        val liveVpn = androidx.compose.runtime.rememberUpdatedState(status.connected && activeMode != "tor")
         val countryScope=androidx.compose.runtime.rememberCoroutineScope()
         PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
-            showRouteChoices(context,countryScope,folder,mode,strict){code->
+            showRouteChoices(context,countryScope,folder,mode,strict,live={liveVpn.value}){code->
                 if(saveOption(context){options.exitCountry=code}) {
                     selectedCountry=code
                     Reconnector.settingsChanged(context,"country")
@@ -344,7 +350,7 @@ private fun HomeScreen(status: CoreStatus) {
             }
         }, Modifier.fillMaxWidth())
         PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(mode), {
-            showRouteChoices(context,countryScope,folder,mode,strict,selectedCountry){selected->
+            showRouteChoices(context,countryScope,folder,mode,strict,selectedCountry,live={liveVpn.value}){selected->
                 if(selected=="auto" && mode!="tor")return@showRouteChoices
                 if(saveOption(context){ProxyProfiles.update(paths.settings,"mode",selected)}) {
                     mode=selected;Reconnector.settingsChanged(context,"mode")

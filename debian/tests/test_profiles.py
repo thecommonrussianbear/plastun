@@ -10,6 +10,60 @@ import resources
 
 
 class ProfileTests(unittest.TestCase):
+    def test_country_filter_keeps_recent_measurements_only(self):
+        from test_run import run
+        from contextlib import nullcontext
+        from threading import Event
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            now=int(time.time())
+            history={"1"*40:["DE",90,now],"2"*40:["NL",80,now-1801],
+                     "3"*40:["GB",45,now,"miss"],"4"*40:["DE",55,now]}
+            (folder/"tor-samples.json").write_text(json.dumps(history))
+            with patch.object(run,"tor_trace",return_value=("AU",32)):
+                ranked=run.country_sweep({"AU":["A"*40]},None,lambda:nullcontext(lambda _:None),Event(),folder)
+            self.assertEqual(ranked,["A"*40])
+            self.assertEqual(json.loads((folder/"tor-countries.json").read_text()),{"AU":32,"DE":55})
+
+    def test_empty_cache_preview_and_connection_use_same_starter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            starter=root/"whitelist-vless.txt"
+            starter.write_text("vless://id@example.org:443")
+            policy=resources.validate_settings({})
+            with patch.object(resources,"PACKAGED",root):
+                for preview in (True,False):
+                    def config(**extra):
+                        return resources.profile_options(dict(policy,**extra),root/"empty",preview,
+                            packaged=None if preview else root)
+                    self.assertEqual(Path(config()["starter"]),starter.resolve())
+                    self.assertNotIn("starter",config(strategy="private"))
+                    self.assertNotIn("starter",config(profile_mode="manual"))
+                    self.assertIsNone(config(profile_mode="tor"))
+                starter.unlink()
+                self.assertNotIn("starter",resources.profile_options(policy,root,True))
+
+    def test_search_by_code_and_russian_name(self):
+        from unittest.mock import MagicMock
+        for query in ("au","АвстрАл"):
+            screen=MagicMock()
+            screen.getmaxyx.return_value=(24,80)
+            screen.get_wch.side_effect=[*query,"\n"]
+            index=settings_ui.choose(screen,"Страна",["Авто","DE Германия","AU Австралия"],search=True)
+            self.assertEqual(index,2)
+
+    def test_profile_progress_before_first_route(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def show(total,age=0):
+                (root/"progress.json").write_text(json.dumps(dict(At=time.time()-age,Checked=0,Total=total)))
+                return resources.profile_status(root)
+            self.assertIn("0 из 9",show(9))
+            self.assertIn("Нет серверов",show(0))
+            self.assertEqual("Подключение…",show(0,200))
+
     def test_default_and_strict(self):
         policy=resources.validate_settings({})
         self.assertEqual("auto",policy["profile_mode"])

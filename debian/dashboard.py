@@ -127,6 +127,7 @@ def run(app,folder,binary,hidden=False):
         win.bind("<Escape>",lambda event:win.destroy())
         ttk.Button(win,text="Выбрать",command=select).pack(pady=6)
         refresh()
+        entry.bind("<Map>", lambda _: entry.after_idle(entry.focus_set))
         entry.focus_set()
     country.heading_label.configure(cursor="hand2")
     country.heading_label.bind("<Button-1>",find_country)

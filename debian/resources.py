@@ -140,26 +140,46 @@ def tor_preview_allowed(policy):
             and not policy.get("strict_privacy") and not policy.get("whitelist"))
 
 
-def profile_options(policy,folder,preview=False):
+def profile_options(policy,folder,preview=False,*,packaged=None):
     mode = policy.get("profile_mode","tor")
     if policy.get("strict_privacy") or mode=="tor" or preview and not policy.get("preview_enabled",True):
         return None
-    return dict(type="plastun-profiles",tag="profiles",dir=str(folder.resolve()),mode=mode,
+    item=dict(type="plastun-profiles",tag="profiles",dir=str(folder.resolve()),mode=mode,
                 country=policy.get("exit_country","").upper(),strategy=policy.get("strategy","auto"),
                 links=policy.get("proxy_links",[]),imported=policy.get("imported_links",[]),
                 rules=[r for r in policy.get("route_rules",[]) if r!="pin:tor"],interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
+    if (preview or packaged is not None) and mode in ("mixed","auto","vless") and item["strategy"]!="private":
+        starter=Path(packaged if packaged is not None else PACKAGED)/"whitelist-vless.txt"
+        if starter.is_file():
+            item["starter"]=str(starter.resolve())
+    return item
+
+
+def profile_progress(folder):
+    try:
+        data=json.loads((folder/"progress.json").read_text(encoding="utf-8"))
+        checked,total=data["Checked"],data["Total"]
+        if type(total) is int and type(checked) is int and 0<=checked<=total and 0<=time.time()-data["At"]<120:
+            if not total:
+                return "Нет серверов VPN. Обновите списки или добавьте сервер."
+            if checked==total:
+                return "Подходящий VPN не найден. Повторяем проверку…"
+            return f"Проверяем VPN: {checked} из {total}"
+    except (OSError,ValueError,KeyError,TypeError):
+        pass
+    return "Подключение…"
 
 
 def profile_status(folder):
     try:
         row=json.loads((folder/"route.json").read_text(encoding="utf-8"))
         if not row.get("Protocol"):
-            return "Подключение…"
+            return profile_progress(folder)
         if not row.get("IP"):
             return f"{row['Protocol'].upper()} | IP уточняется…"
         return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}"
     except (OSError,ValueError,KeyError,AttributeError):
-        return "Подключение…"
+        return profile_progress(folder)
 
 
 def public_archive(directory,policy):

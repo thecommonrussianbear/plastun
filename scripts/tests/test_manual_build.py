@@ -21,7 +21,7 @@ class ManualBuildTests(unittest.TestCase):
 
     def test_switch_checks_required_even_offline(self):
         for job in ("core-linux","core-windows","e2e","android35"):
-            for key in ("vpn_failover","vpn_gain","tor_bridge","tor_exit"):
+            for key in ("vpn_failover","vpn_reconnect","vpn_gain","tor_bridge","tor_exit"):
                 outputs=self.jobs[job]["outputs"]
                 self.assertEqual("success",outputs.pop(key))
                 self.assertEqual([job+"/"+key],self.failures(False,False))

@@ -29,7 +29,7 @@ object BundledResources {
             val name = resource.name
             val target = paths.resource(name)
             if (target.exists() && target.lastModified() >= bundledAt) continue
-            val tmp = File(paths.resources, "$name.tmp")
+            val tmp = File.createTempFile("bundle-", ".tmp", paths.resources)
             try {
                 context.assets.open("bundled/$name").use { input ->
                     tmp.outputStream().use { input.copyTo(it) }

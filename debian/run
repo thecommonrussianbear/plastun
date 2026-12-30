@@ -67,11 +67,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
         }]
     policy = policy or {}
     from resources import profile_options
-    profile = profile_options(policy,state / "profiles")
-    if profile and profile["mode"] in ("mixed", "auto", "vless") and profile.get("strategy") != "private":
-        starter = Path(resources) / "whitelist-vless.txt"
-        if starter.is_file():
-            profile["starter"] = str(starter.resolve())
+    profile = profile_options(policy,state / "profiles",packaged=resources)
     main_route = "profiles" if profile else "tor"
     private = policy.get("strict_privacy", False)
     if private and proxy:
@@ -1213,12 +1209,21 @@ def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,bud
     history=read("tor-samples.json")
     failed=set(checkpoint.get("failed",[]))
     healthy=bool(checkpoint.get("healthy"))
-    samples=history
     allowed={relay:code for code,ids in groups.items() for relay in ids}
     now=int(time.time())
-    samples={relay:row for relay,row in samples.items() if relay in allowed and relay not in failed and isinstance(row,list) and len(row)>=3 and row[-1]!="miss"
-             and row[0]==allowed[relay] and type(row[1])==int and 0<row[1]<=60000
-             and type(row[2])==int and 0<=now-row[2]<1800}
+    # A filtered consensus only limits selection, not the country directory.
+    samples={}
+    found={}
+    for relay,row in history.items():
+        if (relay in failed or not isinstance(row,list) or len(row)<3 or row[-1]=="miss"
+                or not isinstance(row[0],str) or type(row[1])!=int or not 0<row[1]<=60000
+                or type(row[2])!=int or not 0<=now-row[2]<1800):
+            continue
+        code,ms=row[:2]
+        if allowed.get(relay)==code:
+            samples[relay]=row
+        elif relay not in allowed and code not in groups:
+            found[code]=min(ms,found.get(code,ms))
     # Preserve consensus rank within each round, including the first country.
     order=[(depth,code,relay) for code,ids in groups.items()
            for depth,relay in enumerate(dict.fromkeys(ids)) if allowed[relay]==code]
@@ -1242,8 +1247,7 @@ def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,bud
             preferred={row[0]:i for i,row in enumerate(ranked)}
     todo=[entry for entry in order if entry[2] not in done]
     if preferred:todo.sort(key=lambda item:preferred.get(item[2],len(preferred)))
-    found={}
-    live={}
+    live=dict(found)
     for code,ms,*_ in samples.values():live[code]=min(ms,live.get(code,ms))
     def save():
         nonlocal last_save

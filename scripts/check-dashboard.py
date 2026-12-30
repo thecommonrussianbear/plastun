@@ -64,6 +64,13 @@ def check(folder):
         heading.event_generate("<Button-1>",x=3,y=3)
         dialog=next(w for w in widgets(root) if isinstance(w,tk.Toplevel))
         search=next(w for w in widgets(dialog) if isinstance(w,ttk.Entry))
+        dialog.update_idletasks()
+        # On Xvfb a window manager may be absent. Check Tk's focus target.
+        assert dialog.focus_lastfor() == search, "Country search has no input focus"
+        search.insert(0,"de")
+        results=next(w for w in widgets(dialog) if isinstance(w,tk.Listbox))
+        assert results.size()==1 and results.get(0).startswith("DE ")
+        search.delete(0,tk.END)
         search.insert(0,"Герм")
         results=next(w for w in widgets(dialog) if isinstance(w,tk.Listbox))
         assert results.size()==1 and results.get(0).startswith("DE ")

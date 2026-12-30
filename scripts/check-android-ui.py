@@ -54,6 +54,19 @@ def tap(text,scroll=False):
     time.sleep(.7)
 
 
+def search_country(query):
+    # adb input text alone also works with a hidden keyboard.
+    tap("Название или код страны")
+    for _ in range(20):
+        if re.search(r"\bmInputShown=true\b", shell("dumpsys","input_method")):
+            break
+        time.sleep(.25)
+    else:
+        raise AssertionError("Country filter did not open the software keyboard")
+    shell("input","text",query)
+    shell("input","keyevent","BACK")
+
+
 def open_app():
     result=shell("am","start","-W","-n",PKG+"/app.plastun.MainActivity")
     assert "Status: ok" in result,result
@@ -70,8 +83,7 @@ def main():
     tap("Tor")
     assert settings("profiles")["mode"]=="tor"
     tap("Страна · Авто",True)
-    tap("Название или код страны")
-    shell("input","text","au")
+    search_country("au")
     find("AU · Австралия")
     tap("AU · Австралия")
     assert settings("options")["exit_country"]=="au"
@@ -86,8 +98,7 @@ def main():
     subprocess.run(["adb","exec-in","run-as",PKG,"tee",folder+"/countries.json"],
                    input=b'{"DE":{"vless":25},"AU":{"tor":80}}',check=True,timeout=15)
     tap("Страна · Авто",True)
-    tap("Название или код страны")
-    shell("input","text","de")
+    search_country("de")
     find("DE · Германия")
     snapshot("country-search")
     tap("DE · Германия")
@@ -142,4 +153,13 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    key="show_ime_with_hard_keyboard"
+    initial=shell("settings","get","secure",key)
+    try:
+        shell("settings","put","secure",key,"1")
+        main()
+    finally:
+        if initial=="null":
+            shell("settings","delete","secure",key)
+        else:
+            shell("settings","put","secure",key,initial)

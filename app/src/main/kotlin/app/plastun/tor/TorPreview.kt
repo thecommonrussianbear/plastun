@@ -132,8 +132,20 @@ internal object TorPreview {
         }else emptyMap()
         val remaining=order.filterNot {it.third in done}
         val todo=if(priority.isEmpty())remaining else remaining.sortedBy{priority[it.third]?:Int.MAX_VALUE}
+        // A country-specific consensus is only a selection filter. Preserve
+        // other fresh measurements for display, never as selectable relays.
         val observed=mutableMapOf<String,Long>()
-        val seen=mutableMapOf<String,Long>()
+        val activeIds=order.mapTo(hashSetOf()){it.third}
+        for (id in old.keys()) {
+            if (id in activeIds || failed.has(id)) continue
+            val row=old.optJSONObject(id) ?: continue
+            val code=row.optString("code")
+            val ms=row.optLong("ms")
+            if (code in groups || row.optBoolean("miss") || ms !in 1L..60000L ||
+                now-row.optLong("at") !in 0L..1799999L) continue
+            observed[code]=minOf(observed[code] ?: Long.MAX_VALUE, ms)
+        }
+        val seen=observed.toMutableMap()
         samples.keys().forEach { id ->
             val row=samples.getJSONObject(id)
             val code=row.getString("code")

@@ -225,6 +225,7 @@ jobs:
     container: debian:13
     outputs:
       vpn_failover: ${{ steps.switches.outputs.vpn_failover || 'skipped' }}
+      vpn_reconnect: ${{ steps.switches.outputs.vpn_reconnect || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -435,6 +436,7 @@ jobs:
   core-windows:
     outputs:
       vpn_failover: ${{ steps.switches.outputs.vpn_failover || 'skipped' }}
+      vpn_reconnect: ${{ steps.switches.outputs.vpn_reconnect || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -611,6 +613,12 @@ jobs:
         timeout-minutes: 3
         continue-on-error: true
         run: python scripts/check-feeds.py
+      - name: Windows country cache, empty VPN cache, search and progress
+        working-directory: debian/tests
+        env:
+          PYTHONPATH: ..
+        run: |
+          python -m unittest -v test_profiles.ProfileTests.test_country_filter_keeps_recent_measurements_only test_profiles.ProfileTests.test_empty_cache_preview_and_connection_use_same_starter test_profiles.ProfileTests.test_search_by_code_and_russian_name test_profiles.ProfileTests.test_profile_progress_before_first_route
       - name: Exercise desktop controls
         id: desktop
         run: |
@@ -905,6 +913,7 @@ jobs:
       mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
       mixed_ms: ${{ steps.device.outputs.mixed_ms }}
       vpn_failover: ${{ steps.device.outputs.vpn_failover || 'skipped' }}
+      vpn_reconnect: ${{ steps.device.outputs.vpn_reconnect || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
@@ -973,7 +982,7 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -992,6 +1001,7 @@ jobs:
       mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
       mixed_ms: ${{ steps.device.outputs.mixed_ms }}
       vpn_failover: ${{ steps.device.outputs.vpn_failover || 'skipped' }}
+      vpn_reconnect: ${{ steps.device.outputs.vpn_reconnect || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
@@ -1059,7 +1069,7 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4

@@ -911,3 +911,157 @@ func TestAutomaticSpeedSwitch(t *testing.T) {
 		})
 	}
 }
+
+func TestPreviewUsesStarterWithoutPublicFeeds(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/starter"
+	if err := os.WriteFile(path, []byte("vless://id@host:443?security=tls\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := &profiles{cfg: ProfileOptions{Mode: "auto", Preview: true, Dir: dir, Starter: path}}
+	g.readStarter()
+	pool := g.load(context.Background(), false)
+	if len(pool) != 1 || pool[0].Source != "starter" {
+		t.Fatal("empty offline preview")
+	}
+}
+
+func TestFeedFairness(t *testing.T) {
+	var pool []*candidate
+	for _, src := range []string{"starter", "starter", "starter", "a", "a", "b"} {
+		c := &candidate{}
+		c.Source = src
+		pool = append(pool, c)
+	}
+	interleaveSources(pool)
+	for i, src := range []string{"starter", "a", "b", "starter", "a", "starter"} {
+		if pool[i].Source != src {
+			t.Fatalf("source at %d: %s", i, pool[i].Source)
+		}
+	}
+}
+
+func TestLiveCountrySurvivesPartialSweep(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}}
+	g.active = &candidate{result: result{Country: "DE", Protocol: "vless", MS: 2478}}
+	rows := map[string]map[string]int64{"AU": {"trojan": 120}}
+	g.publishCountries(rows)
+	var report map[string]map[string]int64
+	readData(g.path("countries.json"), &report)
+	if report["DE"]["vless"] != 2478 || report["AU"]["trojan"] != 120 || rows["DE"] != nil {
+		t.Fatal(report, rows)
+	}
+	g.active = nil
+	g.publishCountries(rows)
+	report = nil
+	readData(g.path("countries.json"), &report)
+	if report["DE"] != nil {
+		t.Fatal("lost route still present")
+	}
+}
+
+// Exercise the actual outbound dial path, including failure accounting, while
+// keeping the endpoints deterministic and independent of public VPN services.
+type recoveryEndpoint struct {
+	adapter.Outbound
+	port    int
+	stage   *atomic.Int32
+	reserve bool
+}
+
+func (e recoveryEndpoint) up() bool {
+	return e.port == 10 && e.stage.Load() == 0 || e.port == 20 && (e.reserve || e.stage.Load() >= 2)
+}
+func (e recoveryEndpoint) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	if !e.up() {
+		return nil, net.ErrClosed
+	}
+	a, b := net.Pipe()
+	go func() {
+		defer b.Close()
+		var data [1]byte
+		if _, err := io.ReadFull(b, data[:]); err == nil {
+			b.Write([]byte{byte(e.port), data[0]})
+		}
+	}()
+	return a, nil
+}
+
+func TestVPNReconnectTraffic(t *testing.T) {
+	for _, country := range []string{"", "DE"} {
+		for _, reserve := range []bool{true, false} {
+			t.Run(fmt.Sprintf("country_%s_ready_%t", country, reserve), func(t *testing.T) {
+				dir := t.TempDir()
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					var stage atomic.Int32
+					g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Country: country, Strategy: "private", Links: []string{"trojan://pw@host:10", "trojan://pw@host:20"}}, checkNow: make(chan struct{}, 1)}
+					go g.rank(ctx, func(_ context.Context, c *candidate) bool {
+						port := c.options["server_port"].(int)
+						ep := recoveryEndpoint{port: port, stage: &stage, reserve: reserve}
+						if c.live == nil {
+							c.live = ep
+						}
+						c.MS = int64(port)
+						c.Score = c.MS
+						c.Country = "DE"
+						if port == 20 && country == "" {
+							c.Country = "NL"
+						}
+						return ep.up()
+					})
+					synctest.Wait()
+					exchange := func() int {
+						conn, err := g.DialContext(ctx, "tcp", M.Socksaddr{})
+						if err != nil {
+							return -1
+						}
+						defer conn.Close()
+						if _, err = conn.Write([]byte{73}); err != nil {
+							return -2
+						}
+						var data [2]byte
+						if _, err = io.ReadFull(conn, data[:]); err != nil || data[1] != 73 {
+							return -3
+						}
+						return int(data[0])
+					}
+					if got := exchange(); got != 10 {
+						t.Fatal("initial route", got)
+					}
+					if reserve {
+						stage.Store(2)
+					} else {
+						stage.Store(1)
+					}
+					for i := 0; i < 3; i++ {
+						if exchange() != -1 {
+							t.Fatal("dead server accepted traffic")
+						}
+					}
+					synctest.Wait()
+					if !reserve {
+						if g.active != nil {
+							t.Fatal("dead route still advertised")
+						}
+						stage.Store(2)
+					}
+					result := make(chan int, 1)
+					go func() { result <- exchange() }()
+					select {
+					case got := <-result:
+						if got != 20 {
+							t.Fatal("no traffic through replacement", got)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("reconnect deadline missed")
+					}
+					if country != "" && g.active.Country != country {
+						t.Fatal("country changed")
+					}
+				})
+			})
+		}
+	}
+}

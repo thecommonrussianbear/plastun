@@ -10,9 +10,10 @@ TITLES={
     "windows":"Windows x64", "linux-packages":"RPM и Flatpak", "systemd":"Linux · служба systemd",
     "e2e-apks":"Android x86_64", "e2e":"Android 14 · API 34", "bundle":"Общий архив сборок"
 }
-SWITCHES=("vpn_failover","vpn_gain","tor_bridge","tor_exit")
+SWITCHES=("vpn_failover","vpn_reconnect","vpn_gain","tor_bridge","tor_exit")
 LABELS={
     "vpn_failover":"VPN · обрыв и переход на самый быстрый резерв в выбранной стране",
+    "vpn_reconnect":"VPN · восстановление передачи данных с готовым резервом и без него",
     "vpn_gain":"VPN · сохранение при +9,9%, смена при +10% и выбор страны",
     "tor_bridge":"Tor · смена моста и сохранение резерва",
     "tor_exit":"Tor · смена выходной ноды по измерениям",
