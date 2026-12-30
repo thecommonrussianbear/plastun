@@ -64,9 +64,17 @@ def check(folder):
         heading.event_generate("<Button-1>",x=3,y=3)
         dialog=next(w for w in widgets(root) if isinstance(w,tk.Toplevel))
         search=next(w for w in widgets(dialog) if isinstance(w,ttk.Entry))
-        dialog.update_idletasks()
-        # On Xvfb a window manager may be absent. Check Tk's focus target.
-        assert dialog.focus_lastfor() == search, "Country search has no input focus"
+        # Let Tk dispatch native map and activation events. The test must
+        # never assign focus itself, even on a headless Windows runner.
+        root.after(25, check_focus, dialog, search, boxes, 80)
+    def check_focus(dialog, search, boxes, remaining):
+        ready = search.winfo_viewable() and dialog.focus_lastfor() == search
+        if sys.platform == "win32":
+            ready = ready and dialog.focus_get() == search
+        if not ready and remaining:
+            root.after(25, check_focus, dialog, search, boxes, remaining - 1)
+            return
+        assert ready, "Country search has no input focus"
         search.insert(0,"de")
         results=next(w for w in widgets(dialog) if isinstance(w,tk.Listbox))
         assert results.size()==1 and results.get(0).startswith("DE ")

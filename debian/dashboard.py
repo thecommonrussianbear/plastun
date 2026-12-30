@@ -84,6 +84,7 @@ def run(app,folder,binary,hidden=False):
     country.configure(postcommand=populate)
     def find_country(event=None):
         win=tk.Toplevel(root)
+        win.transient(root)
         win.title("Страна")
         win.geometry("520x440")
         query=tk.StringVar()
@@ -127,8 +128,20 @@ def run(app,folder,binary,hidden=False):
         win.bind("<Escape>",lambda event:win.destroy())
         ttk.Button(win,text="Выбрать",command=select).pack(pady=6)
         refresh()
-        entry.bind("<Map>", lambda _: entry.after_idle(entry.focus_set))
-        entry.focus_set()
+        # On Windows activation of the top-level window may reset an
+        # earlier focus request made while the child widgets are mapping.
+        def focus_search():
+            if not entry.winfo_viewable():
+                return
+            if win.tk.call("tk", "windowingsystem") == "win32":
+                entry.focus_force()
+            else:
+                entry.focus_set()
+        def on_map(event):
+            if event.widget is win:
+                win.unbind("<Map>", binding)
+                win.after_idle(focus_search)
+        binding = win.bind("<Map>", on_map, add="+")
     country.heading_label.configure(cursor="hand2")
     country.heading_label.bind("<Button-1>",find_country)
     root.bind("<Control-f>",find_country)
