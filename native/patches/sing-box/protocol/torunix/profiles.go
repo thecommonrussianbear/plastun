@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"github.com/sagernet/sing-box/adapter"
@@ -117,7 +116,7 @@ func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	}
 	ctx, cancel := context.WithCancel(s.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); g.runRanking(ctx, g.probe, g.quickConnect) }()
+	go func() { defer close(done); g.runRanking(ctx, g.probe, g.trace) }()
 	s.Add(func() error { cancel(); <-done; return nil })
 	return nil
 }
@@ -321,34 +320,8 @@ func routeTrace(ctx context.Context, fetch func(context.Context, string) string)
 	return "", "", 0
 }
 
-// A lazy outbound may succeed at Dial before its remote peer responds.
-// Verify a TLS handshake inside the tunnel without waiting for HTTP or GeoIP.
-func (g *profiles) quickConnect(ctx context.Context, c *candidate) bool {
-	if g.cfg.Country != "" {
-		return g.trace(ctx, c)
-	}
-	if !g.activate(ctx, c) {
-		return false
-	}
-	for _, host := range []string{"www.cloudflare.com", "api.myip.com"} {
-		t, cancel := context.WithTimeout(ctx, 3*time.Second)
-		conn, err := c.live.DialContext(t, "tcp", M.ParseSocksaddr(host+":443"))
-		if err == nil {
-			err = tls.Client(conn, &tls.Config{ServerName: host}).HandshakeContext(t)
-			conn.Close()
-		}
-		cancel()
-		if err == nil {
-			c.Score = 1 << 30
-			return true
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return false
-}
-
+// Also used for the first route: a TLS handshake alone cannot prove
+// the server forwards an HTTPS request and returns a valid response.
 func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 	if !g.activate(ctx, c) {
 		return false

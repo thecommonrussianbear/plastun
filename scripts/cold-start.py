@@ -243,9 +243,11 @@ def android(probe, started=None, offline=False):
     if started is not None:
         started.append(start)
     # /proc/uptime and elapsedRealtime both include device suspend time.
-    stamp = adb("shell", f"cat /proc/uptime; am start -n {PKG}/app.plastun.MainActivity --ez connect true")
+    stamp = adb("shell", f"cat /proc/uptime; am start -W -n {PKG}/app.plastun.MainActivity --ez connect true")
+    if "Error:" in stamp or "Status: timeout" in stamp:
+        raise RuntimeError("Android failed to start the VPN activity")
     origin = round(float(stamp.split()[0]) * 1000)
-    adb("shell", "am", "start", "-n", PROBE + "/.ProbeActivity", "--ez", "cold", "true")
+    adb("shell", "am", "start", "-W", "-n", PROBE + "/.ProbeActivity", "--ez", "cold", "true")
     while time.monotonic() - start < LIMIT + 3:
         log = adb("logcat", "-d", "-v", "raw", "-s", "PlastunProbe:I")
         match = re.search(r"^COLD_OK ([0-9]+)$", log, re.M)

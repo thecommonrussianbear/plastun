@@ -1,6 +1,7 @@
 package app.plastun.probe
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import java.net.HttpURLConnection
@@ -16,8 +17,13 @@ class ProbeActivity : Activity() {
         super.onCreate(savedInstanceState)
         if (intent.getBooleanExtra("cold", false)) {
             val screenOff = intent.getBooleanExtra("screen_off", false)
+            if (screenOff) {
+                startForegroundService(Intent(this, ScreenProbeService::class.java))
+                finish()
+                return
+            }
             thread {
-                coldStart(screenOff)
+                ColdProbe(applicationContext).run(false)
                 runOnUiThread { finish() }
             }
             return
@@ -29,47 +35,6 @@ class ProbeActivity : Activity() {
             Log.i(TAG, "PROBE ru-dns ${ruAddrs.getOrElse { "FAIL $it" }}")
             Log.i(TAG, "PROBE DONE")
             runOnUiThread { finish() }
-        }
-    }
-
-    private fun coldStart(screenOff: Boolean) {
-        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
-        val clock = android.os.SystemClock::elapsedRealtime
-        val until = clock() + 150_000
-        val power = getSystemService(android.os.PowerManager::class.java) ?: return
-        var sleepingSince = 0L
-        while (clock() < until) {
-            if (screenOff) {
-                if (power.isInteractive) sleepingSince = 0L
-                else if (sleepingSince == 0L) sleepingSince = clock()
-                if (sleepingSince == 0L || clock() - sleepingSince < 15_000) {
-                    Thread.sleep(250)
-                    continue
-                }
-            }
-            val network = cm.activeNetwork
-            if (network != null && cm.getNetworkCapabilities(network)
-                    ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true) {
-                val ok = runCatching {
-                    val c = network.openConnection(URL("https://www.cloudflare.com/cdn-cgi/trace")) as HttpURLConnection
-                    try {
-                        c.useCaches = false
-                        c.instanceFollowRedirects = false
-                        c.connectTimeout = 4000
-                        c.readTimeout = 4000
-                        c.responseCode == 200 && c.inputStream.bufferedReader().useLines { rows ->
-                            rows.take(64).any { it.startsWith("ip=") }
-                        }
-                    } finally {
-                        c.disconnect()
-                    }
-                }.getOrDefault(false)
-                if (ok && (!screenOff || !power.isInteractive)) {
-                    Log.i(TAG, if (screenOff) "SCREEN_OFF_VPN_OK" else "COLD_OK ${clock()}")
-                    return
-                }
-            }
-            Thread.sleep(150)
         }
     }
 

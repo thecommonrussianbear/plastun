@@ -8,6 +8,20 @@ failed=0
 record(){
   printf '%s=%s\n' "$1" "$2" | tee -a "$out/results.txt"
 }
+# Collect only the probe state and whether a route was published. The full
+# device log can contain server credentials and is cleared by the next case.
+diagnose_vpn(){
+  {
+    adb logcat -d -v raw -s PlastunProbe:I | tr -d '\r' |
+      grep -Ex 'VPN_CHECK [A-Za-z0-9_]{1,64}|COLD_OK [0-9]+|SCREEN_OFF_VPN_OK' | tail -20 || true
+    if adb shell run-as "$pkg" test -s files/sing-box/profiles/route.json; then
+      echo "Route file present"
+    else
+      echo "No route file"
+    fi
+    if adb shell pidof "$pkg:core" >/dev/null; then echo "Core running"; else echo "No core"; fi
+  } | tee "$out/$1-diagnostics.txt"
+}
 run_case(){
   local label=$1
   shift
@@ -28,12 +42,14 @@ if [[ ${PLASTUN_COLD_TEST:-false} == true ]]; then
     record mixed_start success
   else
     record mixed_start failure
+    diagnose_vpn mixed_start
     echo "::warning::Android VPN or Tor HTTPS failed"
   fi
   if timeout 150 bash scripts/android-screen-vpn.sh; then
     record android_screen success
   else
     record android_screen failure
+    diagnose_vpn android_screen
     echo "::warning::No verified HTTPS through VPN while screen off"
   fi
   # The second pass clears both apps again before configuring the outage.
@@ -41,6 +57,7 @@ if [[ ${PLASTUN_COLD_TEST:-false} == true ]]; then
     record cold_start success
   else
     record cold_start failure
+    diagnose_vpn cold_start
     echo "::warning::Android first VPN HTTPS without Tor failed"
   fi
   adb uninstall "$pkg"
