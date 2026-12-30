@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 import zipfile
@@ -154,6 +155,63 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(rows["NL"]["vless"],30)
             self.assertGreater(rows["NL"]["tor"],0)
             self.assertNotIn("DE",rows)
+
+    @unittest.skipUnless(os.environ.get("PLASTUN_TEST_TOR"),"Tor executable unavailable")
+    def test_real_tor_preview_control_and_geoip(self):
+        import subprocess,time
+        from test_run import run
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            (root/"geoip").write_text("0,4294967295,DE\n")
+            rc=root/"torrc"
+            rc.write_text("DisableNetwork 1\nControlPort auto\nCookieAuthentication 1\n"+
+                "".join(f'{key} "{path.as_posix()}"\n' for key,path in (
+                    ("DataDirectory",root),("ControlPortWriteToFile",root/"port"),
+                    ("CookieAuthFile",root/"cookie"),("GeoIPFile",root/"geoip"))))
+            child=subprocess.Popen([os.environ["PLASTUN_TEST_TOR"],"--defaults-torrc",
+                os.devnull,"-f",str(rc)],stdout=subprocess.DEVNULL)
+            try:
+                for _ in range(100):
+                    if (root/"cookie").exists() and (root/"port").exists():break
+                    self.assertIsNone(child.poll())
+                    time.sleep(.05)
+                port=int((root/"port").read_text().strip().rsplit(":",1)[1])
+                def control():return run.tor_control(root/"cookie",("127.0.0.1",port))
+                with control() as cmd:
+                    cmd("SETCONF ExitNodes=$"+"A"*40)
+                self.assertEqual("DE",run.exit_country(control,"8.8.8.8",compact=True))
+            finally:
+                child.terminate()
+                child.wait(timeout=5)
+
+    def test_preview_recovers_after_two_bridge_failures(self):
+        from test_run import run
+        from threading import Event
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            bridges=folder/"bridges.txt"
+            bridges.write_text("".join(f"192.0.2.{i}:443\n" for i in range(1,38)))
+            policy=resources.validate_settings({"profile_mode":"tor","custom_only":True})
+            with patch.object(run,"probe_bridge",side_effect=[OSError(),None,True]) as probe:
+                run.tor_preview(policy,folder,bridges,Event())
+            self.assertEqual(3,probe.call_count)
+
+    def test_verified_exit_uses_same_credentials_and_local_geoip(self):
+        from test_run import run
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        control=Mock(return_value="ip-to-country/8.8.8.8=de")
+        proxy="socks5h://127.0.0.1:9001"
+        with patch.object(run,"exit_ip",return_value="8.8.8.8") as fetch:
+            code,ms=run.verified_exit_trace(proxy,lambda:nullcontext(control),"sample")
+            self.assertEqual("DE",code)
+            self.assertGreater(ms,0)
+            fetch.assert_called_once_with(proxy,credentials="sample:check")
+            control.assert_called_once_with("GETINFO ip-to-country/8.8.8.8")
+            control.return_value="ip-to-country/8.8.8.8=??"
+            self.assertIsNone(run.verified_exit_trace(proxy,lambda:nullcontext(control),"sample"))
+            fetch.return_value="127.0.0.1"
+            self.assertIsNone(run.verified_exit_trace(proxy,lambda:nullcontext(control),"sample"))
 
     def test_preview_tor_privacy(self):
         from test_run import run

@@ -164,7 +164,7 @@ class DefaultNetworkMonitor(
             published = null // try again on the next callback
             return
         }
-        log("default network: $name (index $index${if (metered) ", metered" else ""}, ipv6 $hasIpv6)")
+        log("default network: $name (index $index${if (metered) ", metered" else ""}, ipv6 $hasIpv6) transport=$type")
         l.updateDefaultInterface(name, index, metered, false)
     }
 

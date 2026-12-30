@@ -210,7 +210,9 @@ private fun CountryPreview(status: CoreStatus) {
                     app.plastun.tor.TorPreview.measure(context.applicationContext,paths,
                         app.plastun.ComponentInfo.lyrebirdExecutable(context),snapshot,settings){!cancelled.get()}
                     if(settings.optString("strategy")=="eco")1500000L else 900000L
-                }.getOrDefault(900000L)
+                }.onFailure {
+                    if(!cancelled.get())android.util.Log.w("PlastunPreview","Failed: "+it.javaClass.simpleName)
+                }.getOrDefault(60000L)
                 delay(wait)
             }
         } else null

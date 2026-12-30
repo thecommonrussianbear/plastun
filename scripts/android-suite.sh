@@ -35,7 +35,7 @@ adb shell run-as "$pkg" rm -f files/settings/options.json shared_prefs/release-c
 adb shell run-as "$pkg" cp /data/local/tmp/ci-profiles.json files/settings/profiles.json
 run_case android_idle timeout 180 bash scripts/android-background.sh
 if [[ ${PLASTUN_PUBLIC_TEST:-false} == true ]]; then
-  if timeout 300 bash scripts/android-preview.sh; then
+  if timeout 540 bash scripts/android-preview.sh; then
     record android_preview success
   else
     record android_preview failure

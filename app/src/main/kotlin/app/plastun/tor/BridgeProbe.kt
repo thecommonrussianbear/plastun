@@ -88,7 +88,7 @@ internal class BridgeProbe(
         socket.soTimeout=8000
         val reader=socket.inputStream.bufferedReader(Charsets.US_ASCII)
         socket.outputStream.write("AUTHENTICATE\r\nGETINFO ns/all\r\n".toByteArray())
-        check(reader.readLine()=="250 OK" && reader.readLine()?.startsWith("250+ns/all=")==true)
+        if(reader.readLine()!="250 OK" || reader.readLine()?.startsWith("250+ns/all=")!=true)throw IOException("Tor consensus unavailable")
         val text=StringBuilder()
         while(true){
             val line=reader.readLine()?:throw IOException("Tor consensus incomplete")
@@ -96,7 +96,7 @@ internal class BridgeProbe(
             require(text.length<32*1024*1024)
             text.appendLine(line)
         }
-        check(reader.readLine()=="250 OK")
+        if(reader.readLine()!="250 OK")throw IOException("Tor consensus incomplete")
         text.toString()
     }
 
@@ -106,6 +106,7 @@ internal class BridgeProbe(
             val locations=mutableMapOf<String,String>()
             val directory=ExitPin(Paths(context).settings,exitCountry,geoip,false)
             val groups=directory.choices(consensus(control),locations).groupBy{locations.getValue(it)}
+            diagnostic("eligible exits="+locations.size)
             scan(socks,control,groups,eco,current,{}).isNotEmpty()
         } ?: false
 
@@ -133,13 +134,31 @@ internal class BridgeProbe(
                 if(!current())return@sweep null
                 val start=SystemClock.elapsedRealtime()
                 val bytes=runCatching{Libbox.plastunFetchWithIdentity(
-                    url,socks.absolutePath,5,8192L,identity
+                    url,socks.absolutePath,15,8192L,identity
                 )}.getOrNull() ?: return@firstNotNullOfOrNull null
                 TorPreview.location(bytes)?.let { it to (SystemClock.elapsedRealtime()-start).coerceAtLeast(1) }
-            }
+            } ?: if(current())verifiedTrace(socks,control,identity) else null
         }
-
     }
+
+    private fun verifiedTrace(socks:File,control:File,identity:String):Pair<String,Long>? = runCatching {
+        val start=SystemClock.elapsedRealtime()
+        val body=Libbox.plastunFetchWithIdentity(ExitRotation.URL,socks.absolutePath,12,4096L,identity)
+        val ip=ExitRotation.parse(body) ?: return null
+        val key="ip-to-country/$ip"
+        LocalSocket().use { channel ->
+            channel.connect(LocalSocketAddress(control.absolutePath,LocalSocketAddress.Namespace.FILESYSTEM))
+            channel.soTimeout=3000
+            val reader=channel.inputStream.bufferedReader(Charsets.US_ASCII)
+            channel.outputStream.write("AUTHENTICATE\r\nGETINFO $key\r\n".toByteArray())
+            if(reader.readLine()!="250 OK")return null
+            val reply=reader.readLine() ?: return null
+            val prefix="250-$key="
+            if(!reply.startsWith(prefix) || reader.readLine()!="250 OK")return null
+            val code=TorPreview.location(("ip=$ip\nloc="+reply.removePrefix(prefix)).toByteArray()) ?: return null
+            code to (SystemClock.elapsedRealtime()-start).coerceAtLeast(1)
+        }
+    }.getOrNull()
 
     private fun select(control: File, id: String, renew:Boolean=true): Boolean = try {
         LocalSocket().use { socket ->

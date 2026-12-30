@@ -64,16 +64,20 @@ internal object TorPreview {
         val own=CustomBridges(paths).bridges()
         val other=if(options.customBridgesOnly)emptyList() else
             Bridge.parseAll(paths.resource(SharedPolicy.BRIDGES).readText()).filterNot{it in own}
-        val groups=(BridgeSelector.batches(own)+BridgeSelector.batches(other)).take(2)
+        val groups=(BridgeSelector.batches(own)+BridgeSelector.batches(other))
         if(groups.isEmpty() || !current())return
         val state=File(context.cacheDir,"preview-transport")
         val pt=Lyrebird(executable,state){}
-        val probe=BridgeProbe(context,paths.resource(SharedPolicy.TOR_GEOIP),options.exitCountry,null)
+        val probe=BridgeProbe(context,paths.resource(SharedPolicy.TOR_GEOIP),options.exitCountry,null){ android.util.Log.i("PlastunPreview",it) }
         try {
             val transports=if(groups.flatten().any{!it.isVanilla})pt.start() else emptyMap()
             for(group in groups){
                 if(!current())break
-                if(probe.countries(group,transports,settings.optString("strategy")=="eco",current))break
+                try {
+                    if(probe.countries(group,transports,settings.optString("strategy")=="eco",current))break
+                } catch(e:java.io.IOException) {
+                    android.util.Log.w("PlastunPreview","Transport unavailable: "+e.javaClass.simpleName)
+                }
             }
         } finally {pt.stop()}
     }
@@ -93,8 +97,8 @@ internal object TorPreview {
               first:Boolean=false,deep:((String,Long)->List<Long>)?=null, probe:(String)->Pair<String,Long>?):List<String>{
         folder.mkdirs()
         // Interleave the countries so smaller ones are not starved.
-        val order=groups.toSortedMap().flatMap { (code,ids) ->
-            ids.distinct().sorted().mapIndexed { depth,id -> Triple(depth,code,id) }
+        val order=groups.flatMap { (code,ids) ->
+            ids.distinct().mapIndexed { depth,id -> Triple(depth,code,id) }
         }.sortedBy { it.first }.distinctBy { it.third }
         val checkpoint=read(File(folder,"tor-pass.json"))
         val prior=checkpoint.optJSONObject("done")?:JSONObject()
@@ -128,6 +132,7 @@ internal object TorPreview {
         }else emptyMap()
         val remaining=order.filterNot {it.third in done}
         val todo=if(priority.isEmpty())remaining else remaining.sortedBy{priority[it.third]?:Int.MAX_VALUE}
+        val observed=mutableMapOf<String,Long>()
         val seen=mutableMapOf<String,Long>()
         samples.keys().forEach { id ->
             val row=samples.getJSONObject(id)
@@ -135,7 +140,7 @@ internal object TorPreview {
             seen[code]=minOf(seen[code]?:Long.MAX_VALUE,row.getLong("ms"))
         }
         fun persist(){
-            val best=mutableMapOf<String,Long>()
+            val best=observed.toMutableMap()
             samples.keys().forEach { id ->
                 val row=samples.getJSONObject(id)
                 val code=row.getString("code")
@@ -163,7 +168,12 @@ internal object TorPreview {
             var line="Tor · "+(done.size+1)+"/"+order.size
             if(result!=null){
                 val (actual,ms)=result
-                if(actual!=code)seen[actual]=minOf(ms,seen[actual]?:Long.MAX_VALUE)
+                if(actual!=code){
+                    // A verified location is not proof of this relay's identity.
+                    observed[actual]=minOf(ms,observed[actual]?:Long.MAX_VALUE)
+                    seen[actual]=minOf(ms,seen[actual]?:Long.MAX_VALUE)
+                    save(folder,"tor-countries.json",JSONObject(seen.toMap()))
+                }
                 if(actual==code){
                     healthy=true
                     failed.remove(id)

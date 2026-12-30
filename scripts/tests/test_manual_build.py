@@ -151,14 +151,14 @@ class AdditionalChecks(unittest.TestCase):
         fixture=r"""
 set -uo pipefail
 OUT=. PKG=fixture PLASTUN_HANDOFF=true
-echo wlan0 > link
+echo wifi > link
 adb(){
     case "$*" in
         "shell getprop ro.kernel.qemu") echo 1;;
         "shell settings get global mobile_data") echo 0;;
-        "shell run-as fixture cat files/logs/tor.log") echo "default network: $(cat link) (index 2)";;
-        "shell svc wifi disable") echo rmnet0 > link;;
-        "shell svc wifi enable") echo wlan0 > link;;
+        "shell run-as fixture cat files/logs/tor.log") echo "default network: eth0 (index 2, ipv6 false) transport=$(cat link)";;
+        "shell svc wifi disable") echo cellular > link;;
+        "shell svc wifi enable") echo wifi > link;;
         "shell svc data disable") touch restored;;
         "shell pidof fixture:core") echo 10;;
         "logcat -d -s PlastunProbe") echo 'PROBE tor OK 200 {"IsTor":true}';;
@@ -166,10 +166,12 @@ adb(){
 }
 run_probe(){ test "$mode" != bad; }
 """
-        for mode,result in [("good","success"),("bad","failure"),("absent","skipped")]:
+        for mode,result in [("good","success"),("bad","failure"),("absent","skipped"),("restart","failure"),("direct","failure")]:
             with tempfile.TemporaryDirectory() as tmp:
-                run=fixture.replace("echo rmnet0 > link","echo none > link") if mode=="absent" else fixture
+                run=fixture.replace("echo cellular > link","echo none > link") if mode=="absent" else fixture
+                if mode=="restart":run=run.replace("echo 10;;",'if [[ $(cat link) == cellular ]]; then echo 20; else echo 10; fi;;')
+                if mode=="direct":run=run.replace('"IsTor":true','"IsTor":false')
                 subprocess.run(["bash","-c","mode="+mode+"\nsleep(){ :; }\n"+run+segment],cwd=tmp,check=True,timeout=10)
                 self.assertEqual((Path(tmp)/"results.txt").read_text().strip(),"android_handoff="+result)
-                self.assertEqual((Path(tmp)/"link").read_text().strip(),"wlan0")
+                self.assertEqual((Path(tmp)/"link").read_text().strip(),"wifi")
                 self.assertTrue((Path(tmp)/"restored").exists())

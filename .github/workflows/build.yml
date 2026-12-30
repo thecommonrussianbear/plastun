@@ -393,7 +393,7 @@ jobs:
         id: tor_preview
         if: inputs.public_test || inputs.publish
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: python3 scripts/check-tor-preview.py build/appimage
       - name: Report Tor preview
         if: always()
@@ -516,7 +516,7 @@ jobs:
         id: tor_preview
         if: inputs.public_test || inputs.publish
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: python scripts/check-tor-preview.py build/windows-package
       - name: Report Tor preview
         if: always()

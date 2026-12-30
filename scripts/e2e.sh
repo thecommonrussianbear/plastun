@@ -173,44 +173,56 @@ collect
 # Restricted to the disposable CI emulator. A transport must be observed by the VPN.
 last_link() {
   adb shell run-as "$PKG" cat files/logs/tor.log 2>/dev/null |
-    sed -n 's/.*default network: \([^ ]*\).*/\1/p' | tail -1 | tr -d '\r'
+    tr -d '\r' | awk '/default network: / {t="none"; if ($NF ~ /^transport=/) {split($NF,a,"="); t=a[2]}} END {print t}'
 }
 wait_link() {
-  local pattern=$1 link
-  for attempt in $(seq 1 30); do
+  local target=$1 link
+  for attempt in $(seq 1 45); do
     link=$(last_link)
-    if [[ $link =~ $pattern ]]; then echo "$link" >> "$OUT/handoff.txt"; return 0; fi
+    if [[ $link == "$target" ]]; then echo "$link" >> "$OUT/handoff.txt"; return 0; fi
     sleep 2
   done
+  echo "Timed out waiting for $target, last VPN transport: $link" >&2
   return 1
 }
 verify_link() {
   local label=$1
-  adb shell pidof "$PKG:core" >/dev/null || return 1
+  [[ $(adb shell pidof "$PKG:core" | tr -d '\r') == "$core_pid" ]] || return 1
   run_probe || return 1
   adb logcat -d -s PlastunProbe > "$OUT/probe-$label.txt"
-  grep -q 'PROBE tor OK 200 .*"IsTor":true' "$OUT/probe-$label.txt"
+  grep -q 'PROBE tor OK 200 .*"IsTor":true' "$OUT/probe-$label.txt" || return 1
+  [[ $(last_link) == "$label" && $(adb shell pidof "$PKG:core" | tr -d '\r') == "$core_pid" ]]
 }
 handoff() (
-  [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || exit 2
-  [[ $(last_link) == wlan* ]] || exit 2
+  [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ||
+     $(adb shell getprop ro.boot.qemu | tr -d '\r') == 1 ]] || exit 2
+  core_pid=$(adb shell pidof "$PKG:core" | tr -d '\r')
+  [[ $core_pid =~ ^[0-9]+$ ]] || exit 1
   data=$(adb shell settings get global mobile_data | tr -d '\r')
+  wifi=$(adb shell settings get global wifi_on | tr -d '\r')
   restore_link() {
     adb shell svc wifi enable
     if [[ "$data" == 0 ]]; then adb shell svc data disable; fi
+    if [[ "$wifi" == 0 ]]; then adb shell svc wifi disable; fi
   }
   trap restore_link EXIT
   trap 'exit 1' TERM INT
-  adb shell svc data enable || exit 2
-  adb shell svc wifi disable || exit 2
-  wait_link '^(rmnet|ccmni|pdp|v4-rmnet)' || {
+  adb shell svc wifi enable || exit 1
+  if [[ $(last_link) != wifi ]]; then
+    adb shell cmd wifi connect-network AndroidWifi open || true
+  fi
+  wait_link wifi || exit 2
+  adb emu gsm data home || echo "::warning::Could not preset emulator data registration"
+  adb shell svc data enable || exit 1
+  adb shell svc wifi disable || exit 1
+  wait_link cellular || {
     adb shell pidof "$PKG:core" >/dev/null || exit 1
-    if adb shell ip link | grep -Eq '(rmnet|ccmni|pdp).*UP'; then exit 1; fi
+    if adb shell dumpsys connectivity | grep -Ei 'Transports:.*CELLULAR' >/dev/null; then exit 1; fi
     exit 2
   }
   verify_link cellular || exit 1
   adb shell svc wifi enable || exit 1
-  wait_link '^wlan' || exit 1
+  wait_link wifi || exit 1
   verify_link wifi || exit 1
   exit 0
 )

@@ -7,6 +7,21 @@ import java.nio.file.Files
 import java.io.File
 
 class TorPreviewTest {
+    @Test fun keepsConsensusPriorityAndDoesNotPinMismatchedCountry(){
+        val dir=Files.createTempDirectory("preview-order").toFile()
+        try {
+            val calls=mutableListOf<String>()
+            val ranked=TorPreview.sweep(dir,linkedMapOf("NL" to listOf("z","a"),"DE" to listOf("b")),{true},{},0L){
+                calls.add(it)
+                if(it=="z") "FR" to 80L else null
+            }
+            assertEquals(listOf("z","b","a"),calls)
+            assertTrue(ranked.isEmpty())
+            assertEquals(80,JSONObject(File(dir,"tor-countries.json").readText()).getInt("FR"))
+            assertEquals(0,JSONObject(File(dir,"tor-samples.json").readText()).length())
+        } finally {dir.deleteRecursively()}
+    }
+
     @Test fun recheckFastestRecentExitOnConnect(){
         val dir=Files.createTempDirectory("fastest").toFile()
         try {

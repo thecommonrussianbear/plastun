@@ -341,7 +341,10 @@ def tor_control(cookie_path, address):
         connection.connect(address)
         with connection.makefile("rb") as reader:
             control_exchange(connection, reader, "AUTHENTICATE " + cookie.hex())
-            yield lambda line: control_exchange(connection, reader, line)
+            def command(line):
+                connection.settimeout(10 if line == "GETINFO ns/all" else 1)
+                return control_exchange(connection, reader, line)
+            yield command
 
 
 def tor_progress(command):
@@ -357,12 +360,12 @@ def request_newnym(control):
         command("SIGNAL NEWNYM")
 
 
-def exit_ip(socks):
+def exit_ip(socks, *, credentials="plastun-exit:update"):
     if not socks or not socks.startswith("socks5h://"):
         raise ValueError("Tor SOCKS unavailable")
     reply = subprocess.run([
         resources.CURL, "--disable", "--silent", "--fail", "--proto", "=https",
-        "--proxy", socks, "--noproxy", "", "--proxy-user", "plastun-exit:update",
+        "--proxy", socks, "--noproxy", "", "--proxy-user", credentials,
         "--max-time", "12", "--max-filesize", "4096", "--header", "Cache-Control: no-cache",
         "--url", "https://check.torproject.org/api/ip",
     ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=14,
@@ -1148,12 +1151,12 @@ def trace_request(socks,cancel,identity,url):
     began=time.monotonic()
     args=[resources.CURL,"-q","-fsS","--proto","=https","--proxy",socks,
           "--noproxy","","--proxy-user",(identity or secrets.token_hex(16))+":check",
-          "--max-time","5","--max-filesize","8192",url]
+          "--max-time","15","--max-filesize","8192",url]
     proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                           creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     try:
         while proc.poll() is None:
-            if cancel.wait(.05) or time.monotonic()-began>12:return None
+            if cancel.wait(.05) or time.monotonic()-began>17:return None
         data=proc.stdout.read(8193)
     finally:
         if proc.poll() is None:proc.kill()
@@ -1165,6 +1168,16 @@ def trace_request(socks,cancel,identity,url):
     ip=ipaddress.ip_address(str(info.get("ip","")))
     if actual not in EXIT_COUNTRY_NAMES or not ip.is_global or ip.is_multicast:return None
     return actual,max(1,round((time.monotonic()-began)*1000))
+
+
+def verified_exit_trace(socks, control, identity):
+    start=time.monotonic()
+    ip=exit_ip(socks, credentials=identity+":check")
+    address=ipaddress.ip_address(ip)
+    if not address.is_global or address.is_multicast:return None
+    code=exit_country(control,ip,compact=True)
+    if code not in EXIT_COUNTRY_NAMES:return None
+    return code,max(1,round((time.monotonic()-start)*1000))
 
 
 def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,budget=0,pending=None,measured=None,first=False):
@@ -1186,8 +1199,10 @@ def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,bud
     samples={relay:row for relay,row in samples.items() if relay in allowed and relay not in failed and isinstance(row,list) and len(row)>=3 and row[-1]!="miss"
              and row[0]==allowed[relay] and type(row[1])==int and 0<row[1]<=60000
              and type(row[2])==int and 0<=now-row[2]<1800}
-    order=sorted((depth,code,relay) for code,ids in groups.items()
-                 for depth,relay in enumerate(sorted(set(ids))) if allowed[relay]==code)
+    # Preserve consensus rank within each round, including the first country.
+    order=[(depth,code,relay) for code,ids in groups.items()
+           for depth,relay in enumerate(dict.fromkeys(ids)) if allowed[relay]==code]
+    order.sort(key=lambda item:item[0])
     prior=checkpoint.get("done",{})
     done={relay:code for relay,code in allowed.items() if isinstance(prior,dict) and prior.get(relay)==code}
     if len(done)==len(order):done.clear()
@@ -1223,19 +1238,24 @@ def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,bud
         if cancel.is_set() or (index and budget and time.monotonic()-started>=budget):break
         if report:report(f"Tor · {code} · {len(done)+1}/{len(order)}")
         ready=False
-        samples.pop(relay,None)
         try:
             with control() as command:command("SETCONF ExitNodes=$"+fingerprint(relay))
             identity=secrets.token_hex(16)
             sample=tor_trace(socks,cancel,identity)
+            if not sample and not cancel.is_set():
+                sample=verified_exit_trace(socks,control,identity)
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
             sample=None
         if cancel.is_set():break
+        samples.pop(relay,None)
         if not sample:
             if relay in history:failed.add(relay)
         else:
             actual,ms=sample
-            if actual!=code:found[actual]=min(found.get(actual,ms),ms)
+            if actual!=code:
+                found[actual]=min(found.get(actual,ms),ms)
+                live[actual]=min(live.get(actual,ms),ms)
+                resources.save(folder/"tor-countries.json",json.dumps(live).encode())
             else:
                 healthy=True
                 failed.discard(relay)
@@ -1303,13 +1323,21 @@ def tor_preview(policy, folder, bridges, cancel, *, start=None, layout=None):
         locations={}
         geo=cache_file(updated,"tor/geoip") if updated is not None else geoip/"geoip"
         pool=exit_candidates(status,geo,country,PENDING,locations)
+        if os.getenv("GITHUB_ACTIONS"):
+            print(f"Tor preview bootstrapped, eligible exits: {len(pool)}",flush=True)
         groups={}
         for relay in pool:
             groups.setdefault(locations[relay],[]).append(relay)
         return bool(country_sweep(groups,socks,control,cancel,folder,policy["strategy"]=="eco",measured=[]))
-    for batch in batches[:2]:
+    for index,batch in enumerate(batches,1):
         if not batch or cancel.is_set():return
-        if probe_bridge(tuple(batch),cancel,runtime,start or isolated,render,tcp_loopback=True,benchmark=measure):return
+        try:
+            if probe_bridge(tuple(batch),cancel,runtime,start or isolated,render,tcp_loopback=True,benchmark=measure):return
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+            if os.getenv("GITHUB_ACTIONS"):
+                print(f"Tor preview batch {index}: {type(exc).__name__}",flush=True)
+        if os.getenv("GITHUB_ACTIONS") and not cancel.is_set():
+            print(f"Tor preview batch {index}: no usable sample",flush=True)
 
 
 @contextmanager
