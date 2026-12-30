@@ -141,9 +141,10 @@ def prepare(mode, config, routes=None):
             raise ValueError("Нет VLESS-серверов. Сначала скачайте ресурсы клавишей U.")
     custom_file = DATA / "bridges.txt"
     custom = custom_file.read_text(encoding="utf-8") if custom_file.exists() else ""
-    bundled = "" if policy.get("custom_only") else resources.cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
+    bundled = "" if not needs_tor or policy.get("custom_only") else resources.cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
     history = DATA / f"bridge-history-{mode}.json"
     batches, candidates = core.bridge_plan(custom, bundled, policy, history) if needs_tor else ([[]],[])
+    needs_tor = needs_tor and bool(batches[0])
     vless_feed = (resources.publish_vless_feed(updated, private=policy["strict_privacy"])
                   if servers and not policy["custom_only"] else None)
     sb = core.sing_box_config(0, runtime, state, PACKAGED, proxy=mode == "proxy",

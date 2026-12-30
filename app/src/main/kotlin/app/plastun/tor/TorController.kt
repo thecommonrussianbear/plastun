@@ -59,6 +59,7 @@ class TorController(private val context: Context, private val logFile: File) {
 
     suspend fun start(torrc: String, bridges: List<Bridge>) {
         // The log is cleared by CoreService at the very start of a connection.
+        require(bridges.isNotEmpty()) { "No Tor bridges available" }
         log("start, bridges: ${describe(bridges)}")
         TorService.getTorrc(context).writeText(torrc)
         val socketFile = controlSocketFile()
@@ -128,6 +129,7 @@ class TorController(private val context: Context, private val logFile: File) {
 
     /** Returns whether tor accepted the new bridges. */
     suspend fun setBridges(bridges: List<Bridge>): Boolean {
+        if (bridges.isEmpty() || bridges.any { it.line.isBlank() || it.line.trimStart().startsWith("#") }) return false
         log("switching bridges: ${describe(bridges)}")
         val applied = call("SETCONF Bridge") {
             it.setConf(listOf("UseBridges 1") + bridges.map { b -> "Bridge ${b.line}" })

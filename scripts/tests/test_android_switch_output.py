@@ -1,0 +1,40 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+@unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash runner required")
+class AndroidSwitchOutput(unittest.TestCase):
+    def test_marker_and_process_status_are_both_required(self):
+        script = Path(__file__).resolve().parents[1] / "check-switches.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            adb = root / "adb"
+            adb.write_text(r"""#!/bin/bash
+case "$*" in
+  *-test.run=*) printf '%s\n' '--- PASS: TestFailureUsesFastestRemainingInCountry (0.01s)' '--- PASS: TestAutomaticSpeedSwitch (0.01s)' ;;
+  *SwitchChecks*)
+    kind=${2##* }
+    [[ $CASE == missing ]] && exit 0
+    [[ $CASE == malformed ]] && printf 'PASS %s extra\n' "$kind" && exit 0
+    printf 'PASS %s\r\n' "$kind"
+    [[ $CASE != failed ]] || exit 7 ;;
+esac
+""")
+            adb.chmod(0o755)
+            out = root / "e2e-out/results.txt"
+            out.parent.mkdir()
+            for case in ("ok", "failed", "missing", "malformed"):
+                with self.subTest(case=case):
+                    out.write_text("")
+                    result = subprocess.run(["bash", script, "android", "test.apk"], cwd=root,
+                                            env=dict(os.environ, PATH=folder + ":" + os.environ["PATH"], CASE=case),
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if case == "ok" else 1, result)
+                    status = "success" if case == "ok" else "failure"
+                    self.assertEqual(out.read_text().splitlines(), [
+                        "vpn_failover=success", "vpn_gain=success",
+                        "tor_bridge=" + status, "tor_exit=" + status])

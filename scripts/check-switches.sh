@@ -41,8 +41,13 @@ tor(){
   local kind=$1
   shift
   if [[ $platform == android ]]; then
-    timeout 45 adb shell "CLASSPATH=$remote.apk app_process /system/bin app.plastun.SwitchChecks $kind" |
-      tr -d '\r' | tee /dev/stderr | grep -Fx "PASS $kind"
+    local log
+    log=$(timeout 45 adb shell "CLASSPATH=$remote.apk app_process /system/bin app.plastun.SwitchChecks $kind" |
+      tr -d '\r') || {
+      printf '%s\n' "$log"; return 1;
+    }
+    printf '%s\n' "$log"
+    grep -Fxq "PASS $kind" <<<"$log"
   else
     local py=python3
     if [[ $platform == windows ]]; then py=python; fi

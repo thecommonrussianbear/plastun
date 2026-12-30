@@ -23,7 +23,13 @@ object TorConfig {
         appendLine("HTTPTunnelPort 0")
         appendLine("DNSPort 0")
         appendLine("TransPort 0")
-        appendLine("UseBridges 1")
+        if (bridges.isEmpty()) {
+            appendLine("UseBridges 0")
+            appendLine("DisableNetwork 1")
+        } else {
+            require(bridges.all { it.line.isNotBlank() && !it.line.trimStart().startsWith("#") })
+            appendLine("UseBridges 1")
+        }
         // lyrebird is already running (see Lyrebird): tor only gets its SOCKS
         // addresses, for every transport, so any bridge set switched in later works.
         for ((transport, address) in transports) {

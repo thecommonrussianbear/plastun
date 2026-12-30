@@ -20,6 +20,28 @@ def route(dest, prefix, iface):
 
 
 class RunTests(unittest.TestCase):
+    def test_bridge_modes_with_real_tor_when_available(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            for bridges in ([], [" ", "# comment"], ["192.0.2.1:443"]):
+                with self.subTest(bridges=bridges):
+                    active = "192.0.2.1:443" in bridges
+                    config = run.tor_config(work, work, bridges, "/bin/false", work,
+                                            listeners=["SocksPort auto"])
+                    lines = config.splitlines()
+                    self.assertEqual([x for x in lines if x.startswith("UseBridges ")],
+                                     [f"UseBridges {int(active)}"])
+                    self.assertEqual("DisableNetwork 1" in lines, not active)
+                    self.assertEqual([x for x in lines if x.startswith("Bridge ")],
+                                     ["Bridge 192.0.2.1:443"] if active else [])
+                    if tor := os.environ.get("PLASTUN_TEST_TOR"):
+                        path = work / "torrc"
+                        path.write_text(config)
+                        subprocess.run([tor, "--defaults-torrc", os.devnull, "-f", path,
+                                        "--verify-config"], check=True, timeout=10)
+
     def test_strict_dns_uses_tor_and_udp_is_rejected_before_direct_routes(self):
         policy = {"strict_privacy": True, "direct_domains": ["direct.example"],
                   "applications": {"/usr/bin/app": "direct"}}
