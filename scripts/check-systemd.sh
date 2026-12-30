@@ -5,17 +5,23 @@ set -euo pipefail
 [[ $EUID == 0 && ${GITHUB_ACTIONS:-} == true && -d /run/systemd/system ]]
 [[ $# == 1 && -f $1 ]]
 name=pl-ci-$$
-base=/run/$name
+# /run may be mounted noexec, including through read-only bind mounts.
 unit=$name.service
 file=/run/systemd/system/$unit
 state=/var/lib/$name
 [[ ! -e $file && ! -e $state && ! -e /run/plastun ]]
-mkdir -m755 "$base"
+base=$(mktemp -d "/opt/$name.XXXXXXXX")
 cleanup(){
   code=$?
   set +e
-  if ((code)); then journalctl --no-pager -u "$unit" -n 50; fi
+  if ((code)); then
+    systemctl status --no-pager --full "$unit"
+    journalctl --no-pager -u "$unit" -n 50
+    namei -l "$base/root/usr/lib/plastun/run"
+    findmnt -T "$base" -o TARGET,OPTIONS
+  fi
   systemctl stop "$unit"
+  systemctl reset-failed "$unit" 2>/dev/null || true
   systemctl clean --what=state "$unit"
   rm -f "$file"
   systemctl daemon-reload
@@ -23,7 +29,15 @@ cleanup(){
   exit "$code"
 }
 trap cleanup EXIT
+chmod 0755 "$base"
+options=$(findmnt -n -T "$base" -o OPTIONS)
+if [[ ,$options, == *,noexec,* ]]; then
+  echo "Cannot execute the extracted DEB on a noexec mount: $base" >&2
+  exit 1
+fi
 dpkg-deb -x "$1" "$base/root"
+source "$(dirname "$0")/preview-checks.sh"
+check_launcher "$base"
 printf '%s\n' '{"profile_mode":"auto","strategy":"private","preview_enabled":true,"automatic_updates":false}' > "$base/sources.json"
 touch "$base/bridges.txt"
 sed -e "s|/etc/plastun/|$base/|g" -e "s/^User=plastun$/User=$name/" \
@@ -49,7 +63,7 @@ assert r["Working"]==r["Checked"]==r["Total"]==0
 PY
 pid=$(systemctl show -p MainPID --value "$unit")
 [[ $pid -gt 1 ]]
-if flock -n "$state/.profiles.lock" true; then echo "Missing exclusive lock";exit 1;fi
+check_lock "$state"
 systemctl reload "$unit"
 sleep 1
 systemctl is-active --quiet "$unit"
@@ -61,5 +75,5 @@ systemctl start "$unit"
 sleep 3
 systemctl is-active --quiet "$unit"
 [[ $(systemctl show -p MainPID --value "$unit") != "$pid" ]]
-if flock -n "$state/.profiles.lock" true; then exit 1; fi
+check_lock "$state"
 echo "Preview start, report, lock, reload, stop, persistence and restart passed"

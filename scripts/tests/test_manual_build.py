@@ -140,8 +140,8 @@ class AdditionalChecks(unittest.TestCase):
         self.assertEqual([],ci["report"](jobs,True,False)[1])
         self.assertEqual([],ci["report"](jobs,False,True)[1])
         self.assertEqual({"deb/feeds","e2e/android_handoff"},set(ci["report"](jobs,True,True)[1]))
-        jobs["windows"]["outputs"]["endurance"]="failure"
-        self.assertIn("windows/endurance",ci["report"](jobs,False,False)[1])
+        jobs["soak-windows"]["outputs"]["endurance"]="failure"
+        self.assertIn("soak-windows/endurance",ci["report"](jobs,False,False)[1])
 
     def test_handoff_outcomes_and_restoration(self):
         import subprocess,shutil

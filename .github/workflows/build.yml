@@ -623,10 +623,11 @@ jobs:
       - name: Package and install Linux builds
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm flatpak
+          sudo apt-get install -y rpm flatpak ostree
           chmod +x input/*.AppImage
           input/*.AppImage --appimage-extract >/dev/null
           bash scripts/package-linux.sh "${{ needs.version.outputs.apk }}" squashfs-root
+          bash scripts/verify-linux-packages.sh dist
           docker run --rm -v "$PWD/dist:/packages:ro" fedora:43 bash -ec 'dnf install -y /packages/*.rpm && plastun --check'
           export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
           flatpak install --user --noninteractive --no-deps --bundle dist/*.flatpak
