@@ -24,24 +24,59 @@ def configuration(port):
             "outbounds":[dict(type="direct",tag="direct")]}
 
 
-def exchange(proc, server):
-    for _ in range(15):
+def wait_for_route(proc):
+    # Interface creation precedes installation of the policy routing rules.
+    # Query the actual TCP destination without sending a packet.
+    deadline = time.monotonic() + 20
+    last = "no route"
+    while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError("TUN process exited")
-        try:
-            with socket.create_connection((TARGET, 8443),timeout=1) as client:
-                nonce = secrets.token_bytes(32)
-                client.sendall(nonce)
-                with server.accept()[0] as peer, peer.makefile("rb") as inbound:
-                    peer.settimeout(3)
-                    assert inbound.read(32) == nonce
-                    peer.sendall(nonce[::-1])
-                with client.makefile("rb") as response:
-                    assert response.read(32) == nonce[::-1]
+            raise RuntimeError(f"TUN exited before route installation: {proc.returncode}")
+        result = subprocess.run(
+            ["ip", "-j", "-4", "route", "get", TARGET, "ipproto", "tcp", "dport", "8443"],
+            capture_output=True, text=True, timeout=3,
+        )
+        last = (result.stdout or result.stderr).strip()
+        if result.returncode == 0:
+            routes = json.loads(result.stdout)
+            if routes and routes[0].get("dev") == NAME:
                 return
-        except OSError:
-            time.sleep(.25)
-    raise TimeoutError("No return traffic over TUN")
+        time.sleep(.1)
+    raise TimeoutError(f"TCP route to {TARGET} did not select {NAME}: {last}")
+
+
+def exchange(proc, server):
+    # Never reuse a listener for a retry after a connection has been made.
+    # A delayed upstream connection could be mistaken for the next request.
+    if sys.platform.startswith("linux"):
+        wait_for_route(proc)
+        client = socket.create_connection((TARGET, 8443), timeout=1)
+    else:
+        for _ in range(15):
+            if proc.poll() is not None:
+                raise RuntimeError("TUN process exited")
+            try:
+                client = socket.create_connection((TARGET, 8443), timeout=1)
+                break
+            except OSError:
+                time.sleep(.25)
+        else:
+            raise TimeoutError("No TCP connection over TUN")
+
+    with client:
+        nonce = secrets.token_bytes(32)
+        client.sendall(nonce)
+        with server.accept()[0] as peer:
+            peer.settimeout(3)
+            with peer.makefile("rb") as inbound:
+                received = inbound.read(32)
+            if received != nonce:
+                raise AssertionError(f"TUN request mismatch: received {len(received)}/32 bytes")
+            peer.sendall(nonce[::-1])
+        with client.makefile("rb") as response:
+            received = response.read(32)
+        if received != nonce[::-1]:
+            raise AssertionError(f"TUN response mismatch: received {len(received)}/32 bytes")
 
 
 def removed():
@@ -55,14 +90,15 @@ def removed():
 def run(binary):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("CI runner only")
-    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
-        listener.bind((HOST,0))
-        listener.listen()
-        listener.settimeout(2)
-        cfg=configuration(listener.getsockname()[1])
-        Path(tmp,"tun.json").write_text(json.dumps(cfg),encoding="utf-8")
-        assert removed(), "Test route already in use"
-        for cycle in range(2):
+    for cycle in range(2):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            listener.bind((HOST,0))
+            listener.listen()
+            listener.settimeout(2)
+            cfg=configuration(listener.getsockname()[1])
+            Path(tmp,"tun.json").write_text(json.dumps(cfg),encoding="utf-8")
+            if not removed():
+                raise RuntimeError("Test route already in use")
             proc=subprocess.Popen([binary,"run","-c","tun.json"],cwd=tmp)
             try:
                 exchange(proc,listener)
