@@ -179,7 +179,7 @@ def prepare(mode, config, routes=None):
     own = set(resources.bridge_lines(custom))
     refresh = downloaded_bridge_reader(updated, own, policy)
     checks = BridgeChecks(history, policy, candidates, f"socks5h://127.0.0.1:{tor_port}", probe,
-                          custom=own, refresh=refresh,
+                          custom=own, refresh=refresh, custom_path=custom_file,
                           reject_transport=(lambda: resources.reject_vless_trial(vless_feed)) if vless_feed else None)
     core.configure_exit_tests(pin, checks, tor_runtime, start_probe, render_probe, tcp=True)
     checks.tor_enabled=needs_tor
@@ -297,7 +297,7 @@ class Application:
                 if os.getenv("PLASTUN_PACKAGE")!="flatpak":self.proxy.enable(PORT)
             self.progress, self.index, self.generation = 0, 0, 0
             self.since = self.connected_at = time.monotonic()
-            self.message = "Подключение Tor…"
+            self.message = "Подключение Tor…" if self.checks.tor_enabled else "Подключение VPN…"
         except Exception:
             self.stop()
             raise
@@ -599,11 +599,11 @@ def terminal(screen, app,profiles):
             route=resources.profile_status(profiles.folder) if using and app.children else ""
             ready=" | IP " in route if using else app.progress>=100
             status="○ Отключено"
-            if app.children:status="● Подключено" if ready else "Проверка серверов…"
+            if app.children:status="● Подключено" if ready else "Подключение…"
             system="Системный прокси" if app.mode=="proxy" else "VPN / TUN"
             put(6,status+"   "+system,colors[2] if app.children and ready else colors[0])
             if using:
-                put(8,resources.MODE_LABELS.get(using["mode"],using["mode"])+" · "+(using["country"].upper() or "Авто"))
+                put(8,resources.type_label(using["mode"])+" · "+(using["country"].upper() or "Авто"))
                 line=route
             else:
                 put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
@@ -754,8 +754,9 @@ def main():
             app.close()
         return
     with (DATA / "instance.lock").open("a+b") as lock:
-        lock.seek(0)
-        if not lock.read(1):
+        # Windows mandatory locks also reject reads of the locked byte.
+        # Inspect the file size so duplicate launches reach the lock handler.
+        if os.fstat(lock.fileno()).st_size == 0:
             lock.write(b"0")
             lock.flush()
         lock.seek(0)

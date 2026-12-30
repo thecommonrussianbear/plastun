@@ -287,7 +287,7 @@ internal class BridgeProbe(
         }
 
         internal fun wins(medianRatio: Double): Boolean =
-            medianRatio <= (100 - SharedPolicy.BRIDGE_PROMOTION_GAIN_PERCENT) / 100.0
+            TorSwitch.wins(medianRatio)
 
         internal suspend fun healthy(socks: File, fresh: Boolean = false, stillCurrent: () -> Boolean): Boolean =
             withContext(Dispatchers.IO) {

@@ -24,11 +24,27 @@ class ProxyProfilesTest {
         }finally{dir.deleteRecursively()}
     }
 
+    @Test fun pruneConfirmedLinks(){
+        val dir=Files.createTempDirectory("prune").toFile()
+        try{
+            val uri="trojan://pw@host:443"
+            ProxyProfiles.save(dir,JSONObject().put("links",JSONArray().put(uri+"#label").put("sub+https://example.org")))
+            val hash=java.security.MessageDigest.getInstance("SHA-256").digest(uri.toByteArray()).joinToString(""){"%02x".format(it)}
+            java.io.File(dir,"removed-personal.json").writeText(JSONObject().put(hash,true).toString())
+            ProxyProfiles.prunePersonal(dir,dir)
+            assertEquals("sub+https://example.org",ProxyProfiles.load(dir).getJSONArray("links").getString(0))
+        }finally{dir.deleteRecursively()}
+    }
+
     @Test fun defaultsAndTor() {
         val tmp=Files.createTempDirectory("profile").toFile()
         try {
             val out=ProxyProfiles.outbound(tmp,tmp,"de",true)!!
-            assertEquals("mixed",out.getString("mode"))
+            assertEquals("auto",out.getString("mode"))
+            ProxyProfiles.save(tmp,JSONObject("""{"mode":"mixed","rules":["pin:tor"]}"""))
+            val migrated=ProxyProfiles.outbound(tmp,tmp,"",false)!!
+            assertEquals("auto",migrated.getString("mode"))
+            assertEquals(0,migrated.getJSONArray("rules").length())
             assertEquals("DE",out.getString("country"))
             ProxyProfiles.save(tmp,JSONObject().put("mode","tor"))
             assertNull(ProxyProfiles.outbound(tmp,tmp,"",false))
@@ -49,6 +65,23 @@ class ProxyProfilesTest {
     @Test fun importMerge(){
         assertEquals(listOf("socks5://host:90"),read("socks5://host:90",2))
         assertTrue(runCatching{read("sub+https://host")}.isFailure)
+    }
+    @Test fun twentyThousandUniqueServersSurviveReimport(){
+        val tmp = Files.createTempDirectory("large-import").toFile()
+        try {
+            val privateLink = "trojan://personal@private.invalid:443"
+            ProxyProfiles.update(tmp, "links", JSONArray().put(privateLink))
+            val links = (1..20000).map { "trojan://fixture$it@public.invalid:443" }
+            val decoded = read(links.joinToString("\n"), 2)
+            assertEquals(links, decoded)
+            assertEquals(20000, ProxyProfiles.mergeImported(tmp, decoded))
+            assertEquals(0, ProxyProfiles.mergeImported(tmp, decoded))
+            val stored = ProxyProfiles.load(tmp)
+            assertEquals(20000, stored.getJSONArray("imported").length())
+            assertEquals(privateLink, stored.getJSONArray("links").getString(0))
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
     @Test fun largeArchive(){
         val line="trojan://"+"x".repeat(8170)+"@host:443"
@@ -82,15 +115,15 @@ class ProxyProfilesTest {
             assertEquals(15,ProxyProfiles.load(tmp).getInt("interval"))
         }finally{tmp.deleteRecursively()}
     }
-    @Test fun mixedFailure(){
-        assertTrue(ProxyProfiles.canSkipTor(JSONObject(),false))
-        assertFalse(ProxyProfiles.canSkipTor(JSONObject(),true))
-        assertFalse(ProxyProfiles.canSkipTor(JSONObject().put("mode","tor"),false))
-        assertFalse(ProxyProfiles.canSkipTor(JSONObject().put("rules",JSONArray().put("pin:tor")),false))
+    @Test fun noTorFallback(){
+        for(mode in ProxyProfiles.modes){
+            assertEquals(mode=="tor",ProxyProfiles.needsTor(mode,false))
+            assertTrue(ProxyProfiles.needsTor(mode,true))
+        }
     }
 
-    @org.junit.Test fun mixedStatusUsesActualProtocol(){
-        val s=app.plastun.vpn.CoreStatus(phase=app.plastun.vpn.CorePhase.CONNECTED,profileMode="mixed",torSummary="TUIC · NL · 29 мс · 192.0.2.1")
+    @org.junit.Test fun vpnStatusUsesActualProtocol(){
+        val s=app.plastun.vpn.CoreStatus(phase=app.plastun.vpn.CorePhase.CONNECTED,profileMode="auto",torSummary="TUIC · NL · 29 мс · 192.0.2.1")
         val view=app.plastun.vpn.StatusView.of(s)
         org.junit.Assert.assertTrue(view.tileSubtitle.startsWith("TUIC · NL"))
         org.junit.Assert.assertEquals(s.torSummary,view.notification)

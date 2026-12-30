@@ -57,6 +57,20 @@ HINTS = {
 }
 
 
+def prune_personal(path,folder):
+    import hashlib
+    marker=folder/"removed-personal.json"
+    if not marker.is_file():return
+    evidence=marker.read_bytes()
+    gone=json.loads(evidence)
+    current=read_values(path)
+    links=current["proxy_links"]
+    kept=[uri for uri in links if uri.startswith("sub+") or
+          gone.get(hashlib.sha256(uri.partition("#")[0].strip().encode()).hexdigest()) is not True]
+    if links!=kept:write_value(path,"proxy_links",links,kept)
+    if marker.read_bytes()==evidence:marker.unlink()
+
+
 def read_values(path):
     values = resources.settings(path)
     bridges = path.with_name("bridges.txt")
@@ -523,7 +537,7 @@ if __name__ == "__main__":
             print(json.dumps({k:values[k] for k in ("profile_mode","strict_privacy","automatic_updates","exit_country")}))
         elif request==["refresh"]:
             if not folder.is_dir() or not resources.profile_options(read_values(config),folder):
-                raise ValueError("Подключитесь в режиме прокси или MIXED")
+                raise ValueError("Выберите VPN")
             # Never follow a service-provided link from a privileged process.
             import os
             fd=os.open(folder,os.O_NOFOLLOW|os.O_DIRECTORY|os.O_RDONLY)
@@ -606,44 +620,98 @@ def network_keys(active,width):
     return "Enter  C  P  ?"
 
 
-def choose(screen,title,items,refresh=None,*,initial=0):
+def choose(screen,title,items,refresh=None,*,initial=0,search=False):
     if not items:
         return None
     screen.timeout(2000 if refresh else -1)
     pos=initial if 0<=initial<len(items) else 0
+    query=""
+    selected=None
     try:
         while True:
             h,w=screen.getmaxyx()
             count=max(1,h-2)
             screen.erase()
-            screen.addnstr(0,0,title+" · Enter / Esc",max(1,w-1))
+            visible=[i for i,label in enumerate(items) if not query or query.casefold() in label.casefold()]
+            if selected:
+                pos=next((n for n,i in enumerate(visible) if items[i].split()[0]==selected),0)
+                selected=None
+            header=("Поиск · "+query if query else title+(" · Поиск по названию или коду" if search else ""))
+            screen.addnstr(0,0,header+" · Enter / Esc",max(1,w-1))
             start=pos//count*count
-            for n,row in enumerate(items[start:start+count]):
-                screen.addnstr(n+1,0,row,max(1,w-1),curses.A_REVERSE if start+n==pos else 0)
-            key=screen.getch()
+            for n,i in enumerate(visible[start:start+count]):
+                screen.addnstr(n+1,0,items[i],max(1,w-1),curses.A_REVERSE if start+n==pos else 0)
+            if not visible:screen.addnstr(1,0,"Нет совпадений",max(1,w-1))
+            try:key=screen.get_wch() if search else screen.getch()
+            except curses.error:key=-1
+            if isinstance(key,str):key=ord(key)
             if key==-1 and refresh:
+                selected=items[visible[pos]].split()[0] if visible else None
                 title,items=refresh()
                 if not items:return None
-                pos=min(pos,len(items)-1)
                 continue
-            if key in (27,ord("q")): return None
-            if key in (10,13,curses.KEY_ENTER): return pos
-            pos=(pos+{curses.KEY_UP:-1,curses.KEY_DOWN:1,curses.KEY_NPAGE:count,curses.KEY_PPAGE:-count}.get(key,0))%len(items)
+            if key==27 or not search and key==ord("q"):return None
+            if search and key in (8,127,curses.KEY_BACKSPACE):
+                query=query[:-1]
+                pos=0
+                continue
+            if search and (32<=key<127 or 0x400<=key<=0x4ff):
+                query=(query+chr(key))[:80]
+                pos=0
+                continue
+            if not visible:continue
+            if key in (10,13,curses.KEY_ENTER):return visible[pos]
+            pos=(pos+{curses.KEY_UP:-1,curses.KEY_DOWN:1,curses.KEY_NPAGE:count,curses.KEY_PPAGE:-count}.get(key,0))%len(visible)
     finally:
         screen.timeout(200)
 
 
+PROTOCOLS=set(resources.MODE_LABELS)-{"mixed","proxy","auto","manual"}
+
+def measured(stats,country=""):
+    if not isinstance(stats,dict):return
+    for code,values in stats.items():
+        if code not in EXIT_COUNTRY_NAMES or (country and code!=country.upper()):continue
+        if not isinstance(values,dict):continue
+        for key,ms in values.items():
+            if isinstance(key,str) and key.lower().removeprefix("_manual:") in PROTOCOLS and type(ms) is int and ms>0:
+                yield code,key.lower(),ms
+
+def accepts(mode,p):
+    if (mode=="manual")!=p.startswith("_manual:"):return False
+    p=p.removeprefix("_manual:")
+    return {"mixed":p not in ("http","socks"),"auto":p not in ("http","socks","tor"),
+            "manual":p!="tor","proxy":p not in ("tor","vless")}.get(mode,p==mode)
+
+def mode_choices(stats,country):
+    found={p for _,p,_ in measured(stats,country)}
+    return [(key,label) for key,label in resources.MODE_LABELS.items()
+            if (key=="mixed" and not country) or any(accepts(key,p) for p in found)]
+
+def connection_types(stats,country):
+    found=dict(mode_choices(stats,country))
+    return [(key,resources.type_label(key)) for key in ("auto","tor") if key=="tor" or not country or key in found]
+
+def protocols(stats,country):
+    choices=dict(mode_choices(stats,country))
+    return ([("auto","По скорости")] if not country or "auto" in choices else [])+[
+        (key,label) for key,label in choices.items() if key not in ("auto","mixed","tor")]
+
 def countries(stats,mode):
+    groups={code:[] for code in EXIT_COUNTRY_NAMES} if mode=="tor" else {}
+    for code,p,ms in measured(stats):
+        if not accepts(mode,p):continue
+        speed=stats[code].get("_speed:"+p,0)
+        speed=speed if type(speed) is int and speed>0 else 0
+        groups.setdefault(code,[]).append((-speed,ms,p.removeprefix("_manual:").upper()))
     result=[]
-    for code,name in EXIT_COUNTRY_NAMES.items():
-        values=stats.get(code,{}) if isinstance(stats,dict) else {}
-        if not isinstance(values,dict):values={}
-        def accepts(p):
-            return {"mixed":p not in ("http","socks"),"auto":p not in ("http","socks","tor"),
-                    "manual":p!="tor","proxy":p not in ("tor","vless")}.get(mode,p==mode)
-        pairs=sorted((ms,p.upper()) for p,ms in values.items() if type(ms) is int and ms>0 and accepts(p.lower()))
-        result.append((pairs[0][0] if pairs else float("inf"),code.lower(),code+" "+name+" "+" ".join(f"{p} {ms} мс" for ms,p in pairs)))
-    return [("","Авто")]+[(key,label) for _,key,label in sorted(result)]
+    for code,pairs in groups.items():
+        pairs.sort()
+        speed,delay,_=pairs[0] if pairs else (0,float("inf"),"")
+        rate=(f"{-speed/1000:.2f} Мбит/с · ".replace(".",",") if speed else "")
+        detail=" · ".join(f"{p} {ms} мс" for _,ms,p in pairs) or "Нет подтверждённого выхода"
+        result.append((speed,delay,code.lower(),code+" "+EXIT_COUNTRY_NAMES[code]+" "+rate+detail))
+    return [("","Авто")]+[(key,label) for _,_,key,label in sorted(result)]
 
 
 def input_line(screen,hidden=False):
@@ -724,6 +792,9 @@ class Profiles:
     def sync(self,path,active,system=False):
         import time,threading
         self.path,self.system,self.active=path,system,active
+        if not system:
+            try:prune_personal(path,self.folder)
+            except (OSError,ValueError,AttributeError):pass
         if self.preview and self.preview.poll() is not None:
             self.close()
             self.retry=time.monotonic()+60
@@ -788,6 +859,7 @@ class Profiles:
                 "Enter   Подключить или отключить",
                 "N       Сменить сервер",
                 "C / P   Страна / тип подключения",
+                "D       Дополнительно · Протокол VPN",
                 "T / S   Стратегия / рейтинг",
                 "V       Источники",
                 "I / E   Импорт / экспорт ZIP",
@@ -804,13 +876,13 @@ class Profiles:
             self.folder.mkdir(parents=True,exist_ok=True)
             (self.folder/"refresh").touch()
             return "Обновление списков запрошено"
-        if k not in "cptslxiebvfr":return ""
+        if k not in "cdptslxiebvfr":return ""
         try:
             if k=="r":
                 system_settings(screen,["refresh"])
                 return "Обновление списков запрошено"
             val=system_settings(screen,[]) if self.system else read_values(self.path)
-            if val.get("strict_privacy") and k in "psve":
+            if val.get("strict_privacy") and k in "dpsve":
                 return "Строгий режим · только Tor"
             def read(name):
                 if val.get("strict_privacy"):return {}
@@ -829,21 +901,32 @@ class Profiles:
                 minutes=[5,15,30,60,180,360,720,1440]
                 i=choose(screen,"Обновление списков",[f"{x} мин" for x in minutes],initial=minutes.index(val["refresh_minutes"]) if val["refresh_minutes"] in minutes else 0)
                 if i is not None:return save("refresh_minutes",minutes[i])
-            elif k in "cpt":
-                field={"c":"exit_country","p":"profile_mode","t":"strategy"}[k]
-                items=countries(read("countries.json"),val["profile_mode"]) if k=="c" else list((resources.MODE_LABELS if k=="p" else resources.STRATEGY_LABELS).items())
-                title={"c":"Страна","p":"Тип подключения","t":"Стратегия"}[k]
+            elif k in "cdpt":
+                if k=="d" and val["profile_mode"]=="tor":return "Сначала выберите VPN"
+                field={"d":"profile_mode","c":"exit_country","p":"profile_mode","t":"strategy"}[k]
+                def choices():
+                    if k=="t":return list(resources.STRATEGY_LABELS.items())
+                    stats=read("countries.json")
+                    if k=="c":return countries(stats,"tor" if val["strict_privacy"] else val["profile_mode"])
+                    return (connection_types if k=="p" else protocols)(stats,val["exit_country"])
+                items=choices()
+                if not items:return "Нет проверенных маршрутов · выберите страну Авто"
+                title={"d":"Дополнительно · Протокол VPN","c":"Страна","p":"Тип подключения","t":"Стратегия"}[k]
                 if k=="c" and val["profile_mode"] in ("mixed","tor") and not val["strict_privacy"]:
                     title+=val.get("_progress","") if self.system else tor_progress(self.folder)
                 refresh=None
-                if k=="c" and not self.system and not val["strict_privacy"]:
+                if k in "cp" and not self.system and not val["strict_privacy"]:
                     def refresh():
-                        live=dict(countries(read("countries.json"),val["profile_mode"]))
+                        live=dict(choices())
+                        items[:]=list(live.items())
+                        if k=="p":return title,[label for _,label in items]
                         extra=tor_progress(self.folder) if val["profile_mode"] in ("mixed","tor") else ""
-                        return "Страна"+extra,[live.get(code,label) for code,label in items]
+                        return "Страна"+extra,[label for _,label in items]
                 initial=next((n for n,(code,_) in enumerate(items) if code==val[field]),0)
-                i=choose(screen,title,[x[1] for x in items],refresh,initial=initial)
-                if i is not None:return save(field,items[i][0])
+                i=choose(screen,title,[x[1] for x in items],refresh,initial=initial,search=k=="c")
+                if i is not None:
+                    if k=="p" and items[i][0]=="auto" and val[field]!="tor":return "VPN уже выбран"
+                    return save(field,items[i][0])
             elif k=="b":return save("preview_enabled",not val["preview_enabled"])
             elif k=="x":
                 if choose(screen,"Удалить последний личный сервер?",["Нет","Да"])==1:return save("proxy_links",val["proxy_links"][:-1])

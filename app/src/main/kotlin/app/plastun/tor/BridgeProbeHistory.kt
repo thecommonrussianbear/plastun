@@ -25,6 +25,16 @@ internal class BridgeProbeHistory(
     }
 
     @Synchronized
+    fun available(profile:String?,bridges:List<Bridge>,personal:Boolean=false):List<Bridge>{
+        val entries=read().optJSONObject(profile?:return bridges)
+        return bridges.filter { bridge ->
+            val id=key(bridge)
+            val row=sample(entries,id)
+            row==null || row.successes>0 || (personal && (entries?.optJSONArray(id)?.optInt(3,1)?:1)<2)
+        }
+    }
+
+    @Synchronized
     fun next(profile: String, bridges: List<Bridge>): Bridge? {
         val entries = read().optJSONObject(profile)
         return bridges.minByOrNull { sample(entries, key(it))?.at ?: 0 }
@@ -51,7 +61,8 @@ internal class BridgeProbeHistory(
             val elapsed = if (old != null && old.successes > 0 && duration != null) {
                 (old.duration + duration) / 2
             } else duration ?: 0
-            entries.put(id, JSONArray().put(now()).put(elapsed).put(successes))
+            val failures=if(duration!=null)0 else if(old?.successes==0)2 else 1
+            entries.put(id, JSONArray().put(now()).put(elapsed).put(successes).put(failures))
             file.parentFile?.mkdirs()
             val temporary = File(file.parentFile, "${file.name}.tmp")
             try {

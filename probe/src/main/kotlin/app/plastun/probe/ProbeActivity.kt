@@ -14,6 +14,14 @@ import kotlin.concurrent.thread
 class ProbeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.getBooleanExtra("cold", false)) {
+            val screenOff = intent.getBooleanExtra("screen_off", false)
+            thread {
+                coldStart(screenOff)
+                runOnUiThread { finish() }
+            }
+            return
+        }
         thread {
             for ((name, url) in URLS) Log.i(TAG, "PROBE $name ${fetch(url)}")
             // Addresses a browser would try for a Russian site (must be IPv4 only).
@@ -21,6 +29,47 @@ class ProbeActivity : Activity() {
             Log.i(TAG, "PROBE ru-dns ${ruAddrs.getOrElse { "FAIL $it" }}")
             Log.i(TAG, "PROBE DONE")
             runOnUiThread { finish() }
+        }
+    }
+
+    private fun coldStart(screenOff: Boolean) {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val clock = android.os.SystemClock::elapsedRealtime
+        val until = clock() + 150_000
+        val power = getSystemService(android.os.PowerManager::class.java) ?: return
+        var sleepingSince = 0L
+        while (clock() < until) {
+            if (screenOff) {
+                if (power.isInteractive) sleepingSince = 0L
+                else if (sleepingSince == 0L) sleepingSince = clock()
+                if (sleepingSince == 0L || clock() - sleepingSince < 15_000) {
+                    Thread.sleep(250)
+                    continue
+                }
+            }
+            val network = cm.activeNetwork
+            if (network != null && cm.getNetworkCapabilities(network)
+                    ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true) {
+                val ok = runCatching {
+                    val c = network.openConnection(URL("https://www.cloudflare.com/cdn-cgi/trace")) as HttpURLConnection
+                    try {
+                        c.useCaches = false
+                        c.instanceFollowRedirects = false
+                        c.connectTimeout = 4000
+                        c.readTimeout = 4000
+                        c.responseCode == 200 && c.inputStream.bufferedReader().useLines { rows ->
+                            rows.take(64).any { it.startsWith("ip=") }
+                        }
+                    } finally {
+                        c.disconnect()
+                    }
+                }.getOrDefault(false)
+                if (ok && (!screenOff || !power.isInteractive)) {
+                    Log.i(TAG, if (screenOff) "SCREEN_OFF_VPN_OK" else "COLD_OK ${clock()}")
+                    return
+                }
+            }
+            Thread.sleep(150)
         }
     }
 

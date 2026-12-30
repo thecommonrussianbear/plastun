@@ -78,6 +78,37 @@ class TorPreviewTest {
             assertNull(TorPreview.location(reply(ip)))
     }
 
+    @Test fun onlyMeasuredPairs(){
+        val data=JSONObject("""{"AU":{"tor":70,"vless":0},"DE":{"vless":130},"NL":{"unknown":2}}""")
+        assertEquals(listOf("auto","tor"),app.plastun.ui.connectionTypes(JSONObject(),""))
+        assertEquals(listOf("tor"),app.plastun.ui.connectionTypes(data,"au"))
+        assertEquals(listOf("auto","tor"),app.plastun.ui.connectionTypes(data,"de"))
+        val allTor=app.plastun.ui.countryChoices(JSONObject(),"tor")
+        assertTrue(allTor.size>100 && allTor.any{it.matches("Австр") && it.code=="au"})
+        val speeds=JSONObject("""{"AU":{"vless":45,"_speed:vless":950,"trojan":70,"_speed:trojan":2500},"DE":{"vless":10,"_speed:vless":1200}}""")
+        val fastest=app.plastun.ui.countryChoices(speeds,"auto")[1]
+        assertEquals("au",fastest.code)
+        assertEquals(2500L,fastest.speed)
+        assertEquals(70L,fastest.latency)
+        assertTrue(fastest.label().contains("Мбит/с"))
+        assertEquals(listOf("","de"),app.plastun.ui.countryChoices(data,"vless").map{it.code})
+        assertEquals(listOf("mixed","tor"),app.plastun.ui.modeChoices(data,"au"))
+        assertEquals(listOf("mixed"),app.plastun.ui.modeChoices(JSONObject(),""))
+        for(protocol in listOf("tor","vless","trojan","shadowsocks","vmess","tuic","hysteria2","http","socks")){
+            val stats=JSONObject().put("AU",JSONObject().put(protocol,42))
+            assertTrue(protocol in app.plastun.ui.modeChoices(stats,"au"))
+            assertFalse(protocol in app.plastun.ui.modeChoices(stats,"de"))
+            assertEquals("au",app.plastun.ui.countryChoices(stats,protocol)[1].code)
+            assertFalse("manual" in app.plastun.ui.modeChoices(stats,"au"))
+        }
+        data.getJSONObject("AU").put("_manual:vless",20)
+        assertTrue("manual" in app.plastun.ui.modeChoices(data,"au"))
+        assertFalse("vless" in app.plastun.ui.modeChoices(data,"au"))
+        data.getJSONObject("AU").put("vless",20)
+        assertTrue("vless" in app.plastun.ui.modeChoices(data,"AU"))
+        assertEquals(listOf("","au","de"),app.plastun.ui.countryChoices(data,"vless").map{it.code})
+    }
+
     @Test fun searchableLiveDirectory(){
         val data=JSONObject().put("DE",JSONObject().put("tor",4).put("http",2))
             .put("NL",JSONObject().put("vless",15))

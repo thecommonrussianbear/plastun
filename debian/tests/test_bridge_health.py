@@ -32,11 +32,16 @@ class BridgeHealthTests(unittest.TestCase):
         self.assertEqual(["stable", "one-off"], self.history.rank("wifi", ["other", "one-off", "stable"]))
         self.assertEqual("unknown", self.history.next_candidate("wifi", ["one-off", "unknown"]))
         self.history.record("wifi", "stable", None)
+        self.assertEqual([],self.history.available("wifi",["stable"]))
+        self.assertEqual(["stable"],self.history.available("wifi",["stable"],True))
+        self.history.record("wifi","stable",None)
+        self.assertEqual([],self.history.available("wifi",["stable"],True))
+        self.assertEqual(["stable"],self.history.available("cellular",["stable"],True))
         self.assertEqual(["one-off"], self.history.rank("wifi", ["stable", "one-off"]))
         self.clock += health.BRIDGE_CHECKS["profile_timeout"]
         self.assertEqual([], self.history.rank("wifi", ["one-off"]))
 
-    def test_plan_preserves_custom_order_and_never_probes_custom_bridges(self):
+    def test_plan_preserves_custom_order_and_separates_downloads(self):
         own = "192.0.2.1:443\n192.0.2.2:443"
         previous = "192.0.2.3:443"
         best = "192.0.2.4:443"
@@ -221,6 +226,29 @@ class BridgeHealthTests(unittest.TestCase):
             clock[0] += health.BRIDGE_CHECKS["promotion_cooldown"]
             self.assertTrue(checks.can_promote(clock[0], ("active",)))
             self.assertFalse(checks.can_promote(clock[0], ("user",)))
+            checks.custom.add("user2")
+            self.assertTrue(checks.can_promote(clock[0], ("user",),"user2"))
+            self.assertFalse(checks.can_promote(clock[0], ("user",),"candidate"))
+
+    def test_remove_personal_bridge_only_after_two_healthy_comparisons(self):
+        from concurrent.futures import Future
+        clock=[100]
+        path=self.root/"private-bridges.txt"
+        path.write_text("Bridge 192.0.2.10:443\n# keep\n192.0.2.11:443\n")
+        bad="192.0.2.10:443"
+        checks=health.BridgeChecks(self.history_path,{"adaptive_bridges":True},[],"main",
+                                  lambda *_:None,lambda:clock[0],custom=[bad],custom_path=path)
+        self.addCleanup(checks.close)
+        with patch.object(health,"network_profile",return_value="wifi"),patch.object(health,"healthy",return_value=True):
+            checks.tick(True,0,("active",))
+            checks.pending.result(timeout=2)
+            for count in (1,2):
+                done=Future()
+                done.set_result(("wifi",checks.epoch,bad,None))
+                checks.probing=done
+                checks.tick(True,0,("active",))
+                self.assertEqual(bad in path.read_text(),count==1)
+            self.assertEqual("# keep\n192.0.2.11:443\n",path.read_text())
 
     def test_downloaded_bridge_reader_picks_up_updated_resources(self):
         with patch.object(health.resources, "cache_file", side_effect=lambda directory, name: directory / name):

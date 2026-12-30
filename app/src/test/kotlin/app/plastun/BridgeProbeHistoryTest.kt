@@ -31,6 +31,10 @@ class BridgeProbeHistoryTest {
         history.record("wifi", second, 100)
         assertEquals(listOf(second, first), history.ranked("wifi", listOf(first, second)))
         history.record("wifi", second, null)
+        assertEquals(listOf(first),history.available("wifi",listOf(first,second)))
+        assertEquals(listOf(second),history.available("wifi",listOf(second),true))
+        history.record("wifi", second, null)
+        assertEquals(emptyList<Bridge>(),history.available("wifi",listOf(second),true))
         assertEquals(listOf(first), history.ranked("wifi", listOf(first, second)))
     }
 

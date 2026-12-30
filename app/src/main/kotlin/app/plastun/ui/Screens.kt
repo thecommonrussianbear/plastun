@@ -78,7 +78,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.text.Collator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -188,6 +187,7 @@ private fun CountryPreview(status: CoreStatus) {
             delay(600) // allow the running service to answer ACTION_QUERY first
             while(true){
                 revision=withContext(Dispatchers.IO){
+                    runCatching{ProxyProfiles.prunePersonal(paths.settings,folder)}
                     listOf("options.json","profiles.json","bridges.txt").joinToString { name ->
                         val file=File(paths.settings,name)
                         file.lastModified().toString()+"-"+file.length()
@@ -252,7 +252,7 @@ private fun HomeScreen(status: CoreStatus) {
     val paths=remember{Paths(context)}
     val folder=remember{File(paths.singBox,"profiles")}
     val strict=remember { options.strictPrivacy }
-    var mode by remember {mutableStateOf(runCatching{if(strict)"tor" else ProxyProfiles.load(paths.settings).optString("mode","mixed")}.getOrDefault("tor"))}
+    var mode by remember {mutableStateOf(runCatching{if(strict)"tor" else ProxyProfiles.load(paths.settings).optString("mode","auto")}.getOrDefault("tor"))}
     var selectedCountry by remember {mutableStateOf(options.exitCountry)}
     val activeMode=if(status.phase.active)status.profileMode else mode
     var sweepText by remember { mutableStateOf("") }
@@ -296,7 +296,7 @@ private fun HomeScreen(status: CoreStatus) {
             Text(view.title, style = MaterialTheme.typography.titleMedium)
             when {
                 status.phase.active -> {
-                    Text(ProxyProfiles.modeLabel(activeMode)+" "+status.traffic, style = MaterialTheme.typography.titleSmall)
+                    Text(ProxyProfiles.typeLabel(activeMode)+" "+status.traffic, style = MaterialTheme.typography.titleSmall)
                     PixelProgress(status.torBootstrap)
                     Text("> ${status.torSummary.ifEmpty { "..." }}", style = MaterialTheme.typography.bodySmall)
                     if (status.connected && activeMode=="tor") {
@@ -336,20 +336,20 @@ private fun HomeScreen(status: CoreStatus) {
 
         val countryScope=androidx.compose.runtime.rememberCoroutineScope()
         PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
-            showCountries(context,countryScope,folder,mode,strict){code->
+            showRouteChoices(context,countryScope,folder,mode,strict){code->
                 if(saveOption(context){options.exitCountry=code}) {
                     selectedCountry=code
                     Reconnector.settingsChanged(context,"country")
                 }
             }
         }, Modifier.fillMaxWidth())
-        PixelButton("Тип подключения · "+ProxyProfiles.modeLabel(mode), {
-            val modes=ProxyProfiles.modes
-            AlertDialog.Builder(context).setItems(modes.map{ProxyProfiles.modeLabel(it)}.toTypedArray()){_,i->
-                if(saveOption(context){ProxyProfiles.update(paths.settings,"mode",modes[i])}) {
-                    mode=modes[i];Reconnector.settingsChanged(context,"mode")
+        PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(mode), {
+            showRouteChoices(context,countryScope,folder,mode,strict,selectedCountry){selected->
+                if(selected=="auto" && mode!="tor")return@showRouteChoices
+                if(saveOption(context){ProxyProfiles.update(paths.settings,"mode",selected)}) {
+                    mode=selected;Reconnector.settingsChanged(context,"mode")
                 }
-            }.show()
+            }
         },Modifier.fillMaxWidth(),enabled=!strict)
         when (view.action) {
             StatusView.Action.CONNECT ->
@@ -383,7 +383,7 @@ private fun HomeScreen(status: CoreStatus) {
             if(exceptions>0) RouteLine("Прямые домены ($exceptions)", "НАПРЯМУЮ")
             if(!strict) RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
             RouteLine("локальная сеть", if (allowLan) "НАПРЯМУЮ" else "БЛОК")
-            RouteLine("всё остальное (TCP)", ProxyProfiles.modeLabel(activeMode))
+            RouteLine("всё остальное (TCP)", ProxyProfiles.typeLabel(activeMode))
             RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
             RouteLine("прочий UDP", if (strictUdp) "БЛОК" else "НАПРЯМУЮ")
         }
@@ -901,18 +901,7 @@ private fun ExitCountryPanel(paths: Paths) {
     val options = remember(paths) { Options(paths) }
     var intervalMinutes by remember(paths) { mutableStateOf(options.exitProbeIntervalMinutes) }
     var fixed by remember(paths) { mutableStateOf(options.fixedExit) }
-    var country by remember(paths) { mutableStateOf(options.exitCountry) }
-    val countries = remember {
-        val locale = Locale.forLanguageTag("ru")
-        val collator = Collator.getInstance(locale)
-        val names = SharedPolicy.EXIT_COUNTRY_CODES.map { code ->
-            val region = code.uppercase(Locale.ROOT)
-            code to "${Locale.Builder().setRegion(region).build().getDisplayCountry(locale)} ($region)"
-        }
-        listOf("" to "Автоматически") + names.sortedWith { first, second -> collator.compare(first.second, second.second) }
-    }
-    val label = countries.first { it.first == country }.second
-    PixelPanel("СТРАНА ВЫХОДА TOR") {
+    PixelPanel("ВЫХОД TOR") {
         PixelButton(if (fixed) "Режим: фиксированный" else "Режим: автоматический", {
             if (saveOption(context) { options.fixedExit = !fixed }) {
                 fixed = !fixed
@@ -944,22 +933,6 @@ private fun ExitCountryPanel(paths: Paths) {
                     dialog.dismiss()
                 }
             }
-        })
-        Text(label, style = MaterialTheme.typography.bodyMedium)
-        PixelButton("Страна", {
-            AlertDialog.Builder(context)
-                .setTitle("Страна")
-                .setSingleChoiceItems(countries.map { it.second }.toTypedArray(),
-                    countries.indexOfFirst { it.first == country }) { dialog, index ->
-                    val selected = countries[index].first
-                    dialog.dismiss()
-                    if (selected != country && saveOption(context) { options.exitCountry = selected }) {
-                        country = selected
-                        Reconnector.settingsChanged(context, "Tor exit country")
-                    }
-                }
-                .setNegativeButton("Отмена", null)
-                .show()
         })
         Text("В режиме Авто проверяются все доступные выходы Tor. Каждый доступный выход проходит три замера скорости и проверку стабильности.",
             style = MaterialTheme.typography.bodySmall)
@@ -1433,7 +1406,14 @@ private fun ProfileSettings(paths: Paths) {
             }}.onFailure{notifyUser("Список пока недоступен")}
         }
     }
-    PixelPanel("ПРОКСИ") {
+    PixelPanel("ДОПОЛНИТЕЛЬНО") {
+        val protocol=data.optString("mode","auto")
+        val prefsOptions=remember{app.plastun.core.Options(paths)}
+        if(protocol!="tor" && !prefsOptions.strictPrivacy){
+            PixelButton("Протокол VPN · "+ProxyProfiles.protocolLabel(protocol),{
+                showRouteChoices(context,scope,folder,protocol,false,prefsOptions.exitCountry,true){change("mode",it)}
+            })
+        }
         PixelButton("Стратегия · "+SharedPolicy.STRATEGY_LABELS.getValue(data.optString("strategy","auto")),{
             AlertDialog.Builder(context).setItems(SharedPolicy.STRATEGY_LABELS.values.toTypedArray()){_,i->change("strategy",ProxyProfiles.strategies[i])}.show()
         })

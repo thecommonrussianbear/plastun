@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"github.com/sagernet/sing-box/adapter"
@@ -19,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ import (
 
 type ProfileOptions struct {
 	Dir      string   `json:"dir"`
+	Starter  string   `json:"starter,omitempty"`
 	Mode     string   `json:"mode"`
 	Country  string   `json:"country,omitempty"`
 	Strategy string   `json:"strategy,omitempty"`
@@ -53,11 +56,15 @@ type candidate struct {
 	raw     string
 	options fields
 	private bool
+	manual  bool
 	origins []string
 	live    adapter.Outbound
 	scope   *adapter.Scope
 }
 type profiles struct {
+	torVerified atomic.Bool
+	starters    []string
+	firstRoute  chan struct{}
 	outbound.Adapter
 	ctx         context.Context
 	router      adapter.Router
@@ -68,6 +75,7 @@ type profiles struct {
 	active      *candidate
 	failures    atomic.Int32
 	retained    map[string]string
+	removed     map[string]bool
 	secret      map[string]bool
 	cache       map[string][]string
 	last        string
@@ -92,7 +100,7 @@ func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag
 	if !c.Preview && c.Mode == "mixed" {
 		deps = append(deps, "tor")
 	}
-	return &profiles{Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
+	return &profiles{firstRoute: make(chan struct{}), Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
 }
 func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
@@ -109,12 +117,23 @@ func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	}
 	ctx, cancel := context.WithCancel(s.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); g.rank(ctx, g.probe) }()
+	go func() { defer close(done); g.runRanking(ctx, g.probe, g.quickConnect) }()
 	s.Add(func() error { cancel(); <-done; return nil })
 	return nil
 }
 func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksaddr) (net.Conn, error) {
 	g.mu.RLock()
+	if ready := g.firstRoute; ready != nil && g.active == nil {
+		g.mu.RUnlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(8 * time.Second):
+			return nil, errors.New("no verified route")
+		case <-ready:
+		}
+		g.mu.RLock()
+	}
 	c := g.active
 	if c != nil {
 		c.users.Add(1)
@@ -143,19 +162,20 @@ func (g *profiles) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, e
 	return nil, os.ErrInvalid
 }
 func (g *profiles) path(name string) string { return filepath.Join(g.cfg.Dir, name) }
-func atomicWrite(path string, write func(io.Writer) error) {
-	f, e := os.CreateTemp(filepath.Dir(path), ".profile-*")
-	if e != nil {
-		return
+func atomicWrite(path string, write func(io.Writer) error) bool {
+	f, err := os.CreateTemp(filepath.Dir(path), ".profile-*")
+	if err != nil {
+		return false
 	}
-	defer os.Remove(f.Name())
-	err := write(f)
-	if f.Close() == nil && err == nil {
-		os.Rename(f.Name(), path)
+	err = write(f)
+	if f.Close() == nil && err == nil && os.Rename(f.Name(), path) == nil {
+		return true
 	}
+	os.Remove(f.Name())
+	return false
 }
-func saveData(path string, v any) {
-	atomicWrite(path, func(w io.Writer) error { return json.NewEncoder(w).Encode(v) })
+func saveData(path string, v any) bool {
+	return atomicWrite(path, func(w io.Writer) error { return json.NewEncoder(w).Encode(v) })
 }
 func readData(path string, v any) {
 	if f, e := os.Open(path); e == nil {
@@ -301,9 +321,35 @@ func routeTrace(ctx context.Context, fetch func(context.Context, string) string)
 	return "", "", 0
 }
 
-func (g *profiles) probe(ctx context.Context, c *candidate) bool {
-	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
-	defer cancel()
+// A lazy outbound may succeed at Dial before its remote peer responds.
+// Verify a TLS handshake inside the tunnel without waiting for HTTP or GeoIP.
+func (g *profiles) quickConnect(ctx context.Context, c *candidate) bool {
+	if g.cfg.Country != "" {
+		return g.trace(ctx, c)
+	}
+	if !g.activate(ctx, c) {
+		return false
+	}
+	for _, host := range []string{"www.cloudflare.com", "api.myip.com"} {
+		t, cancel := context.WithTimeout(ctx, 3*time.Second)
+		conn, err := c.live.DialContext(t, "tcp", M.ParseSocksaddr(host+":443"))
+		if err == nil {
+			err = tls.Client(conn, &tls.Config{ServerName: host}).HandshakeContext(t)
+			conn.Close()
+		}
+		cancel()
+		if err == nil {
+			c.Score = 1 << 30
+			return true
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return false
+}
+
+func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 	if !g.activate(ctx, c) {
 		return false
 	}
@@ -311,10 +357,31 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	if ip == "" {
 		return false
 	}
+	// Record only the first validated HTTPS trace over the actual Tor outbound.
+	// MIXED can already be carrying traffic through another protocol.
+	g.recordTorTrace(c, ip)
 	c.IP = ip
 	c.Country = loc
 	c.MS = ms
 	c.Score = ms
+	return true
+}
+
+func (g *profiles) recordTorTrace(c *candidate, ip string) {
+	if g.cfg.Mode == "mixed" && !g.cfg.Preview && c.ID == "tor" && c.Protocol == "tor" && ip != "" {
+		if !g.torVerified.Load() && saveData(g.path("tor-verified.json"), true) {
+			g.torVerified.Store(true)
+		}
+	}
+}
+
+func (g *profiles) probe(ctx context.Context, c *candidate) bool {
+	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	if !g.trace(ctx, c) {
+		return false
+	}
+	ms := c.MS
 	if g.cfg.Strategy == "auto" || g.cfg.Strategy == "" {
 		if past := c.previousMS; past > 0 {
 			c.Score = (ms*3 + past) / 4
@@ -322,6 +389,7 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	}
 	if time.Since(c.qualityAt) >= 5*time.Minute {
 		c.qualityAt = time.Now()
+		c.SpeedKbps, c.Stability = 0, 0
 		var times []int64
 		size := int64(16384)
 		target := "https://speed.cloudflare.com/__down?bytes=16384"
@@ -374,9 +442,132 @@ func (g *profiles) allowed(k string) bool {
 	}
 	return g.cfg.Mode == k
 }
+
+type listResult struct {
+	key   string
+	lines []string
+}
+
+func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan listResult {
+	results := make(chan listResult, len(sources))
+	var wg sync.WaitGroup
+	for _, link := range sources {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			body := strings.TrimSpace(get(t, g.direct, link, 4<<20))
+			if !strings.Contains(body, "://") {
+				body = decode64(body)
+			}
+			lines := strings.Split(body, "\n")
+			for _, line := range lines {
+				if len(line) > 16384 {
+					continue
+				}
+				if _, parsed := parseServer(canonical(line)); parsed != nil {
+					results <- listResult{idOf(link), lines}
+					return
+				}
+			}
+		}()
+	}
+	go func() { wg.Wait(); close(results) }()
+	return results
+}
+
+func (g *profiles) sources() (sources []string, personal int) {
+	if g.cfg.Mode == "manual" {
+		return nil, 0
+	}
+	for _, s := range g.cfg.Links {
+		if strings.HasPrefix(s, "sub+https://") {
+			sources = append(sources, s[4:])
+		}
+	}
+	personal = len(sources)
+	if g.cfg.Strategy != "private" {
+		sources = append(sources, feeds...)
+	}
+	return
+}
+
+// The owner of the ranking publishes the first usable connection. Workers
+// only touch their own outbound. List downloads continue after publication.
+func (g *profiles) connectFirst(ctx context.Context, parallel int, lists <-chan listResult, trace func(context.Context, *candidate) bool) {
+	// Bound the initial pass even when no exit matches the country.
+	// The regular sweep will continue checking every route.
+	probeCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	completed := make(chan *candidate, parallel)
+	seen := map[string]bool{}
+	var queue []*candidate
+	enqueue := func() {
+		for _, c := range g.load(ctx, false) {
+			if seen[c.ID] || !g.permitted(c.ID) {
+				continue
+			}
+			seen[c.ID] = true
+			queue = append(queue, c)
+		}
+		sort.SliceStable(queue, func(i, j int) bool {
+			a, b := g.previous[queue[i].ID], g.previous[queue[j].ID]
+			return a > 0 && (b == 0 || a < b)
+		})
+	}
+	enqueue()
+	running := 0
+	// Coalesce feed arrivals while all trial slots are occupied. Re-parsing a
+	// large pool here would delay delivery of an already connected outbound.
+	pending := false
+	for {
+		if pending && g.active == nil && probeCtx.Err() == nil && running+len(queue) < parallel {
+			pending = false
+			enqueue()
+		}
+		for g.active == nil && probeCtx.Err() == nil && running < parallel && len(queue) > 0 {
+			c := queue[0]
+			queue = queue[1:]
+			running++
+			go func() {
+				t, cancel := context.WithTimeout(probeCtx, 9*time.Second)
+				defer cancel()
+				if !trace(t, c) {
+					c.close()
+					completed <- nil
+					return
+				}
+				completed <- c
+			}()
+		}
+		if running == 0 && lists == nil {
+			return
+		}
+		select {
+		case c := <-completed:
+			running--
+			if c != nil && ctx.Err() == nil && g.active == nil && g.eligible(c) {
+				g.selectRoute(c)
+				stop()
+			} else {
+				c.close()
+			}
+		case item, ok := <-lists:
+			if !ok {
+				lists = nil
+				continue
+			}
+			g.cache[item.key] = item.lines
+			pending = true
+		}
+	}
+}
+
 func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 	var pool []*candidate
 	seen := map[string]*candidate{}
+	firstPersonal := true
 	add := func(raw, src string, private bool) {
 		raw = canonical(raw)
 		if raw == "" || len(raw) > 16384 {
@@ -393,7 +584,11 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 			g.secret[key] = true
 			delete(g.retained, id)
 		}
-		if !g.allowed(kind) {
+		manual := src == "personal" && !g.removed[idOf(raw)] && firstPersonal && !slices.Contains(g.cfg.Rules, "block:"+id)
+		if manual {
+			firstPersonal = false
+		}
+		if (src == "personal" && g.removed[idOf(raw)]) || !g.allowed(kind) {
 			return
 		}
 		if prior := seen[id]; prior != nil {
@@ -407,22 +602,19 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 			}
 			return
 		}
-		for _, r := range g.cfg.Rules {
-			if r == "block:"+id {
-				return
-			}
+		if slices.Contains(g.cfg.Rules, "block:"+id) {
+			return
 		}
-		c := &candidate{result: result{ID: id, Protocol: kind, Source: src}, options: p, raw: raw, private: private}
+		c := &candidate{result: result{ID: id, Protocol: kind, Source: src}, options: p, raw: raw, private: private, manual: manual}
 		seen[id] = c
 		pool = append(pool, c)
 	}
-	if g.cfg.Mode == "mixed" && g.tor != nil && !g.cfg.Preview {
+	if g.cfg.Mode == "mixed" && g.tor != nil && !g.cfg.Preview && !slices.Contains(g.cfg.Rules, "block:tor") {
 		pool = append(pool, &candidate{result: result{Protocol: "tor", ID: "tor", Source: "Tor"}, live: g.tor, private: true})
 	}
-	var sources []string
+	sources, personal := g.sources()
 	for _, s := range g.cfg.Links {
 		if strings.HasPrefix(s, "sub+https://") {
-			sources = append(sources, s[4:])
 			continue
 		}
 		add(s, "personal", true)
@@ -431,39 +623,11 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 		g.exportReady = false
 		return pool[:min(1, len(pool))]
 	}
-	personal := len(sources)
 	g.exportReady = true
-	if g.cfg.Strategy != "private" {
-		sources = append(sources, feeds...)
-	}
 	if refresh {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		for _, link := range sources {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				t, cancel := context.WithTimeout(ctx, 12*time.Second)
-				defer cancel()
-				body := strings.TrimSpace(get(t, g.direct, link, 4<<20))
-				if !strings.Contains(body, "://") {
-					body = decode64(body)
-				}
-				lines := strings.Split(body, "\n")
-				for _, line := range lines {
-					if len(line) > 16384 {
-						continue
-					}
-					if _, parsed := parseServer(canonical(line)); parsed != nil {
-						mu.Lock()
-						g.cache[idOf(link)] = lines
-						mu.Unlock()
-						break
-					}
-				}
-			}()
+		for item := range g.fetchLists(ctx, sources) {
+			g.cache[item.key] = item.lines
 		}
-		wg.Wait()
 	}
 	for i, s := range sources {
 		if i < personal && len(g.cache[idOf(s)]) == 0 {
@@ -484,6 +648,9 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 	if g.cfg.Strategy != "private" {
 		for _, line := range g.cfg.Imported {
 			add(line, "import", false)
+		}
+		for _, line := range g.starters {
+			add(line, "starter", false)
 		}
 		for _, line := range g.retained {
 			add(line, "cache", false)
@@ -535,6 +702,10 @@ func (g *profiles) selectRoute(c *candidate) {
 	g.mu.Lock()
 	old := g.active
 	g.active = c
+	if c != nil && g.firstRoute != nil {
+		close(g.firstRoute)
+		g.firstRoute = nil
+	}
 	g.mu.Unlock()
 	if old != c {
 		g.failures.Store(0)
@@ -544,17 +715,65 @@ func (g *profiles) selectRoute(c *candidate) {
 		info = c.result
 	}
 	data, _ := json.Marshal(info)
-	if string(data) != g.last {
-		saveData(g.path("route.json"), info)
+	if string(data) != g.last && saveData(g.path("route.json"), info) {
 		g.last = string(data)
 	}
 }
+
+// Compare only fully measured throughput. Retain an explicit latency/eco strategy.
+func (g *profiles) faster(a, b *candidate) bool {
+	if (g.cfg.Strategy == "" || g.cfg.Strategy == "auto" || g.cfg.Strategy == "speed" || g.cfg.Strategy == "private") && a.SpeedKbps != b.SpeedKbps {
+		return a.SpeedKbps > b.SpeedKbps
+	}
+	if g.cfg.Strategy != "latency" && g.cfg.Strategy != "eco" && a.SpeedKbps > 0 && a.SpeedKbps == b.SpeedKbps && a.MS != b.MS {
+		return a.MS < b.MS
+	}
+	return a.Score < b.Score
+}
+
+func (g *profiles) shouldSwitch(next, current *candidate) bool {
+	if next == current || !g.faster(next, current) {
+		return false
+	}
+	if g.cfg.Strategy != "latency" && g.cfg.Strategy != "eco" && next.SpeedKbps > 0 {
+		return next.SpeedKbps*10 >= current.SpeedKbps*11
+	}
+	return next.Score*10 <= current.Score*9
+}
+
+func recordCountry(countries map[string]map[string]int64, c *candidate) {
+	if c.Country == "" || c.MS <= 0 {
+		return
+	}
+	m := countries[c.Country]
+	if m == nil {
+		m = map[string]int64{}
+		countries[c.Country] = m
+	}
+	put := func(key string) {
+		speed := "_speed:" + key
+		if m[key] == 0 || c.SpeedKbps > m[speed] || c.SpeedKbps == m[speed] && c.MS < m[key] {
+			m[key] = c.MS
+			if c.SpeedKbps > 0 {
+				m[speed] = c.SpeedKbps
+			}
+		}
+	}
+	put(c.Protocol)
+	if c.manual {
+		put("_manual:" + c.Protocol)
+	}
+}
+
 func (g *profiles) eligible(c *candidate) bool {
 	if g.cfg.Country != "" && !strings.EqualFold(c.Country, g.cfg.Country) {
 		return false
 	}
+	return g.permitted(c.ID)
+}
+func (g *profiles) permitted(id string) bool {
 	for _, r := range g.cfg.Rules {
-		if strings.HasPrefix(r, "pin:") && r != "pin:"+c.ID || r == "block:"+c.ID {
+		if strings.HasPrefix(r, "pin:") && r != "pin:"+id || r == "block:"+id {
 			return false
 		}
 	}
@@ -638,6 +857,25 @@ func (g *profiles) refreshDelay() time.Duration {
 }
 
 func (g *profiles) rank(ctx context.Context, measure func(context.Context, *candidate) bool) {
+	g.runRanking(ctx, measure, nil)
+}
+func (g *profiles) readStarter() {
+	if g.cfg.Starter == "" || g.cfg.Strategy == "private" || g.cfg.Mode == "manual" || !g.allowed("vless") {
+		return
+	}
+	f, err := os.Open(g.cfg.Starter)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	scan := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	for scan.Scan() {
+		if line := strings.TrimSpace(scan.Text()); strings.HasPrefix(line, "vless://") {
+			g.starters = append(g.starters, line)
+		}
+	}
+}
+func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.Context, *candidate) bool) {
 	readData(g.path("scores.json"), &g.previous)
 	if g.previous == nil {
 		g.previous = map[string]int64{}
@@ -654,6 +892,8 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 	preview := g.cfg.Preview
 	if !preview {
 		os.Remove(g.path("next"))
+		g.torVerified.Store(false)
+		os.Remove(g.path("tor-verified.json"))
 		os.Remove(g.archive())
 		g.selectRoute(nil)
 	}
@@ -678,7 +918,16 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 		return pool
 	}
 	var avoid string
-	var lastSwitch time.Time
+	g.removed = map[string]bool{}
+	readData(g.path("removed-personal.json"), &g.removed)
+	if g.removed == nil {
+		g.removed = map[string]bool{}
+	}
+	personalMisses := map[string]int{}
+	readData(g.path("personal-misses.json"), &personalMisses)
+	if personalMisses == nil {
+		personalMisses = map[string]int{}
+	}
 	misses := map[string]int{}
 	var savedMisses map[string]int
 	readData(g.path("misses.json"), &savedMisses)
@@ -702,16 +951,24 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 		period = 120 * time.Second
 		interval = 10 * time.Minute
 	}
+	if !preview && trace != nil {
+		g.readStarter()
+		sources, _ := g.sources()
+		g.connectFirst(ctx, parallel, g.fetchLists(ctx, sources), trace)
+		if g.active != nil {
+			top = append(top, g.active)
+			healthAt = time.Now().Add(period)
+		}
+		// Reuse downloaded lists for the full sweep, including the winner.
+		refreshAt = time.Now().Add(g.refreshDelay())
+	}
 	choose := func() {
-		sort.SliceStable(top, func(i, j int) bool { return top[i].Score < top[j].Score })
+		sort.SliceStable(top, func(i, j int) bool { return g.faster(top[i], top[j]) })
 		for _, c := range top {
 			if c.ID == avoid && len(top) > 1 {
 				continue
 			}
-			if g.active == nil || g.active.ID == avoid || (c.Score*110 < g.active.Score*100 && (time.Since(lastSwitch) >= 30*time.Second || c.Score*2 < g.active.Score)) {
-				if g.active != nil && g.active != c {
-					lastSwitch = time.Now()
-				}
+			if g.active == nil || g.active.ID == avoid || g.shouldSwitch(c, g.active) {
 				healthAt = time.Now().Add(period)
 				g.selectRoute(c)
 			}
@@ -726,6 +983,8 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 			top = append(top[:i], top[i+1:]...)
 		}
 	}
+	var forget func(*candidate)
+	retryImmediately := false
 	health := func() {
 		if preview {
 			return
@@ -744,16 +1003,39 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 		}
 		healthAt = time.Now().Add(period)
 		old := g.active
-		if !measure(ctx, old) || !g.eligible(old) {
-			g.selectRoute(nil)
-			for i, c := range top {
-				if c == old {
-					top = append(top[:i], top[i+1:]...)
-					break
+		ok := measure(ctx, old)
+		// A failed IP lookup alone does not mean the tunnel stopped working.
+		if !ok && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
+			score := old.Score
+			ok = trace(ctx, old)
+			old.Score = score
+		}
+		if !ok || !g.eligible(old) {
+			if ctx.Err() != nil {
+				return
+			}
+			// A failed route has no performance threshold. Publish the best
+			// surviving verified route before any disk cleanup or new probes.
+			avoid = ""
+			top = slices.DeleteFunc(top, func(c *candidate) bool { return c == old })
+			var backup *candidate
+			for _, c := range top {
+				if g.eligible(c) && (backup == nil || c.SpeedKbps > backup.SpeedKbps ||
+					c.SpeedKbps == backup.SpeedKbps && c.MS < backup.MS) {
+					backup = c
 				}
 			}
+			g.selectRoute(backup)
 			old.close()
-			checkAt = time.Time{}
+			delete(g.previous, old.ID)
+			if forget != nil {
+				forget(old)
+			}
+			if backup == nil {
+				checkAt = time.Time{}
+				retryImmediately = true
+			}
+			return
 		} else {
 			g.failures.Store(0)
 			g.selectRoute(old)
@@ -777,20 +1059,21 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 			}
 			continue
 		}
+		retryImmediately = false
 		pool := load(!now.Before(refreshAt))
 		if ctx.Err() != nil {
 			return
 		}
 		old := g.active
-		for _, c := range top {
-			if c != old {
-				c.close()
+		// Keep verified standbys live during the next pass. Replace or
+		// retire each one only when its own fresh result arrives.
+		top = slices.DeleteFunc(top, func(c *candidate) bool {
+			if c == old || slices.ContainsFunc(pool, func(n *candidate) bool { return n.ID == c.ID }) {
+				return false
 			}
-		}
-		top = nil
-		if old != nil {
-			top = append(top, old)
-		}
+			c.close()
+			return true
+		})
 		score := func(c *candidate) int64 {
 			if old != nil && old.ID == c.ID {
 				return -2
@@ -810,6 +1093,8 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 		counts := map[string]int{}
 		var persist time.Time
 		var failed []string
+		personalFailed := map[string]string{}
+		vpnOK := false
 		publicOK := false
 		var published, progressAt time.Time
 		sortedRows, reported := 0, -1
@@ -832,6 +1117,56 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 			if g.exportReady {
 				g.export()
 			}
+		}
+		manualID := ""
+		forget = func(dead *candidate) {
+			idx := slices.IndexFunc(rows, func(r result) bool { return r.ID == dead.ID })
+			if idx < 0 {
+				return
+			}
+			rows = slices.Delete(rows, idx, idx+1)
+			sortedRows = 0
+			if counts[dead.Source] > 0 {
+				counts[dead.Source]--
+			}
+			for _, src := range dead.origins {
+				if counts[src] > 0 {
+					counts[src]--
+				}
+			}
+			clear(countries)
+			for _, row := range rows {
+				recordCountry(countries, &candidate{result: row, manual: row.ID == manualID})
+			}
+			saveData(g.path("countries.json"), countries)
+			publish(max(0, reported))
+		}
+		torReported := false
+		record := func(c *candidate) {
+			if c.ID == "tor" {
+				torReported = true
+			}
+			if c.Protocol != "tor" {
+				vpnOK = true
+			}
+			if c.Source == "personal" {
+				delete(personalMisses, idOf(c.raw))
+			}
+			g.previous[c.ID] = c.MS
+			rows = append(rows, c.result)
+			counts[c.Source]++
+			for _, src := range c.origins {
+				counts[src]++
+			}
+			if !c.private {
+				publicOK = true
+				delete(misses, c.ID)
+				g.retained[c.ID] = c.raw
+			}
+			if c.manual {
+				manualID = c.ID
+			}
+			recordCountry(countries, c)
 		}
 		for start := 0; start < len(pool); {
 			if start > 0 && (preview || g.cfg.Strategy == "eco") {
@@ -863,10 +1198,21 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 				// Keep the live instance if it already owns this identity.
 				current := g.active
 				same := current != nil && current.ID == c.ID
+				if !same {
+					for j, existing := range top {
+						if existing.ID == c.ID {
+							existing.close()
+							top = append(top[:j], top[j+1:]...)
+							break
+						}
+					}
+				}
 				if !r.ok || ctx.Err() != nil {
 					if ctx.Err() == nil {
 						if !c.private {
 							failed = append(failed, c.ID)
+						} else if c.Source == "personal" && !same {
+							personalFailed[idOf(c.raw)] = c.ID
 						}
 						delete(g.previous, c.ID)
 						if same {
@@ -876,24 +1222,7 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 					c.close()
 					continue
 				}
-				g.previous[c.ID] = c.MS
-				rows = append(rows, c.result)
-				counts[c.Source]++
-				for _, src := range c.origins {
-					counts[src]++
-				}
-				if !c.private {
-					publicOK = true
-					delete(misses, c.ID)
-					g.retained[c.ID] = c.raw
-				}
-				if countries[c.Country] == nil {
-					countries[c.Country] = map[string]int64{}
-				}
-				m := countries[c.Country]
-				if m[c.Protocol] == 0 || m[c.Protocol] > c.MS {
-					m[c.Protocol] = c.MS
-				}
+				record(c)
 				if time.Since(published) >= reportInterval(len(rows)) {
 					publish(start + i + 1)
 					saveData(g.path("countries.json"), countries)
@@ -912,15 +1241,8 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 					c.close()
 					continue
 				}
-				for j, existing := range top {
-					if existing.ID == c.ID {
-						existing.close()
-						top = append(top[:j], top[j+1:]...)
-						break
-					}
-				}
 				top = append(top, c)
-				if g.active == nil || c.Score*110 < g.active.Score*100 {
+				if g.active == nil || g.faster(c, g.active) {
 					choose()
 				}
 			}
@@ -928,7 +1250,7 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 				return
 			}
 			if !preview {
-				if g.tor != nil && g.cfg.Mode == "mixed" && time.Now().After(torAt) {
+				if g.tor != nil && g.cfg.Mode == "mixed" && time.Now().After(torAt) && !slices.Contains(g.cfg.Rules, "block:tor") {
 					torAt = time.Now().Add(period)
 					found := false
 					for _, e := range top {
@@ -938,8 +1260,21 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 					}
 					if !found && start > 0 {
 						c := &candidate{result: result{ID: "tor", Protocol: "tor", Source: "Tor"}, live: g.tor, private: true}
-						if measure(ctx, c) && g.eligible(c) {
-							top = append(top, c)
+						if measure(ctx, c) && ctx.Err() == nil {
+							// The first probe can precede Tor bootstrap. Count the late
+							// success once, even if the live shortlist later evicts it.
+							if !torReported {
+								record(c)
+								publish(end)
+								saveData(g.path("countries.json"), countries)
+							}
+							if g.eligible(c) {
+								top = append(top, c)
+							} else {
+								c.close()
+							}
+						} else {
+							c.close()
 						}
 					}
 				}
@@ -980,6 +1315,26 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 			}
 			start = end
 		}
+		// Count only independent completed passes with a working non-Tor peer.
+		if ctx.Err() != nil {
+			return
+		}
+		if vpnOK && slices.ContainsFunc(rows, func(row result) bool { return row.Protocol != "tor" }) {
+			for hash, id := range personalFailed {
+				if g.active != nil && g.active.ID == id {
+					continue
+				}
+				personalMisses[hash]++
+				if personalMisses[hash] >= 2 {
+					g.removed[hash] = true
+					delete(personalMisses, hash)
+				}
+			}
+			if len(g.removed) > 0 && len(personalFailed) > 0 {
+				saveData(g.path("removed-personal.json"), g.removed)
+			}
+			saveData(g.path("personal-misses.json"), personalMisses)
+		}
 		// An outage is not evidence that every cached endpoint expired.
 		// Only retire after two independent failed sweeps with a working public peer.
 		if publicOK {
@@ -1001,6 +1356,10 @@ func (g *profiles) rank(ctx context.Context, measure func(context.Context, *cand
 			return
 		}
 		avoid = ""
+		if retryImmediately && g.active == nil {
+			checkAt = time.Time{}
+			continue
+		}
 		checkAt = time.Now().Add(interval)
 		if len(rows) == 0 {
 			checkAt = time.Now().Add(20 * time.Second)

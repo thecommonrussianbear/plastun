@@ -40,7 +40,7 @@ def check(folder):
     def begin():
         root.update_idletasks()
         for widget in widgets(root):
-            if isinstance(widget,(ttk.Button,ttk.Checkbutton,ttk.Combobox)):
+            if isinstance(widget,(ttk.Button,ttk.Menubutton,ttk.Checkbutton,ttk.Combobox)):
                 assert widget.winfo_ismapped(),widget
                 dx=widget.winfo_rootx()-root.winfo_rootx()
                 dy=widget.winfo_rooty()-root.winfo_rooty()
@@ -50,7 +50,15 @@ def check(folder):
         fixed.invoke()
         boxes=[w for w in widgets(root) if isinstance(w,ttk.Combobox)]
         assert len(boxes)==5
-        boxes[0].set("VLESS")
+        assert boxes[0].get()=="VPN"
+        boxes[0].tk.call(boxes[0].cget("postcommand"))
+        assert tuple(boxes[0]["values"])==("VPN","Tor")
+        advanced=next(w for w in widgets(root) if isinstance(w,ttk.Menubutton) and w.cget("text")=="Дополнительно · Протокол VPN")
+        menu=advanced.nametowidget(str(advanced.cget("menu")))
+        menu.tk.call(menu.cget("postcommand"))
+        choices={menu.entrycget(i,"label"):i for i in range(menu.index("end")+1)}
+        assert "Tor" not in choices
+        menu.invoke(choices["VLESS"])
         boxes[1].set("Минимальная задержка")
         heading=next(w for w in widgets(root) if isinstance(w,ttk.Label) and w.cget("text").startswith("Страна"))
         heading.event_generate("<Button-1>",x=3,y=3)

@@ -77,3 +77,24 @@ systemctl is-active --quiet "$unit"
 [[ $(systemctl show -p MainPID --value "$unit") != "$pid" ]]
 check_lock "$state"
 echo "Preview start, report, lock, reload, stop, persistence and restart passed"
+
+# Crash only the disposable test unit, then require a newly generated report.
+systemctl kill --signal=SIGKILL "$unit"
+for n in {1..30}; do
+  systemctl is-failed --quiet "$unit" && break
+  sleep 1
+done
+systemctl is-failed --quiet "$unit"
+flock -n "$state/.profiles.lock" true
+systemctl reset-failed "$unit"
+mv "$report" "$report.previous"
+systemctl start "$unit"
+for n in {1..45}; do
+  systemctl is-active --quiet "$unit"
+  [[ -s $report ]] && break
+  sleep 1
+done
+test -s "$report"
+test -s "$report.previous"
+check_lock "$state"
+echo "Recovery after forced termination passed"

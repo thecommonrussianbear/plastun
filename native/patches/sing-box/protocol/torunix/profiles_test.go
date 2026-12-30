@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +70,11 @@ func TestProfileFullSweep(t *testing.T) {
 		Checked int
 	}
 	readData(g.path("routes.json"), &report)
+	var stats map[string]map[string]int64
+	readData(g.path("countries.json"), &stats)
+	if stats["DE"]["_manual:trojan"] != 99 || stats["DE"]["trojan"] != 39 {
+		t.Fatal(stats)
+	}
 	if calls.Load() != 61 || report.Checked != 61 || len(report.Servers) != 61 || report.Servers[0].MS != 39 {
 		t.Fatal(calls.Load(), report.Checked)
 	}
@@ -448,4 +455,456 @@ func TestThreeDayRouteRecovery(t *testing.T) {
 			t.Fatal("temporary files leaked")
 		}
 	})
+}
+
+func TestConnectBeforeSlowListAndQuality(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Mode: "mixed", Country: "NL", Dir: dir, Links: []string{
+			"trojan://pw@host:11", "trojan://pw@host:22", "trojan://pw@host:33", "vless://user@host:77",
+		}}, cache: map[string][]string{}, secret: map[string]bool{}}
+		lists := make(chan listResult)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			g.connectFirst(context.Background(), 4, lists, func(ctx context.Context, c *candidate) bool {
+				n := c.options["server_port"].(int)
+				c.Country = "NL"
+				if n == 11 {
+					c.Country = "DE"
+				}
+				if n == 33 {
+					<-ctx.Done()
+					return false
+				}
+				time.Sleep(time.Duration(n) * time.Millisecond)
+				c.Score = int64(n)
+				c.MS = c.Score
+				return true
+			})
+		}()
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		if g.active != nil {
+			t.Fatal("country filter ignored")
+		}
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		var row result
+		readData(g.path("route.json"), &row)
+		if row.MS != 22 || row.Country != "NL" || row.Protocol != "trojan" {
+			t.Fatalf("first route not available before feed completion: %+v", row)
+		}
+		close(lists)
+		<-done
+		g.active.close()
+	})
+}
+
+func TestConnectFromFirstSubscriptionWithPin(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Mode: "trojan", Dir: t.TempDir(), Strategy: "private", Links: []string{"sub+https://one.example", "sub+https://two.example"}}, cache: map[string][]string{}, secret: map[string]bool{}}
+	key := idOf("https://one.example")
+	lines := []string{"trojan://pw@host:10", "trojan://pw@host:20", "vmess://invalid"}
+	g.cache[key] = lines
+	id := g.load(context.Background(), false)[1].ID
+	g.cfg.Rules = []string{"pin:" + id}
+	delete(g.cache, key)
+	lists := make(chan listResult, 1)
+	lists <- listResult{key, lines}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.connectFirst(context.Background(), 2, lists, func(ctx context.Context, c *candidate) bool {
+			if c.ID != id {
+				t.Error("probed unpinned server")
+			}
+			c.MS = 42
+			return true
+		})
+	}()
+	until := time.Now().Add(2 * time.Second)
+	var row result
+	for time.Now().Before(until) {
+		readData(g.path("route.json"), &row)
+		if row.ID == id {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(lists)
+	<-done
+	if row.ID != id {
+		t.Fatal("waited for second subscription")
+	}
+	g.active.close()
+}
+
+func TestColdStartWithoutGeoIP(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/starter"
+	if err := os.WriteFile(path, []byte("trojan://pw@host:20\nvless://id@host:443?security=tls\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: dir, Starter: path}}
+	g.readStarter()
+	g.connectFirst(context.Background(), 2, nil, func(ctx context.Context, c *candidate) bool { return true })
+	if g.active == nil || g.active.Protocol != "vless" || g.active.IP != "" {
+		t.Fatal("no provisional route")
+	}
+	g.active.close()
+	for _, cfg := range []ProfileOptions{{Mode: "mixed", Strategy: "private"}, {Mode: "manual"}, {Mode: "trojan"}} {
+		cfg.Starter = path
+		h := &profiles{cfg: cfg}
+		h.readStarter()
+		if len(h.starters) > 0 {
+			t.Fatal("disallowed starter loaded")
+		}
+	}
+}
+
+type initialOutbound struct{ adapter.Outbound }
+
+func (initialOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	a, b := net.Pipe()
+	b.Close()
+	return a, nil
+}
+func TestEarlyTrafficWaitsForTunnel(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Dir: dir}, firstRoute: make(chan struct{})}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := g.DialContext(ctx, "tcp", M.Socksaddr{}); err != context.Canceled {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			conn, err := g.DialContext(context.Background(), "tcp", M.Socksaddr{})
+			if err == nil {
+				conn.Close()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		if len(done) > 0 {
+			t.Fatal("request failed before the first route")
+		}
+		c := &candidate{live: initialOutbound{}}
+		g.selectRoute(c)
+		g.selectRoute(c)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if c.users.Load() != 0 {
+			t.Fatal("leaked connection")
+		}
+	})
+}
+
+func TestMixedTorEvidence(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: t.TempDir()}}
+	c := &candidate{result: result{ID: "tor", Protocol: "tor"}}
+	file := g.path("tor-verified.json")
+	g.recordTorTrace(c, "")
+	g.recordTorTrace(&candidate{result: result{ID: "other", Protocol: "vless"}}, "8.8.8.8")
+	g.cfg.Preview = true
+	g.recordTorTrace(c, "8.8.8.8")
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal("false positive")
+	}
+	g.cfg.Preview = false
+	g.recordTorTrace(c, "8.8.8.8")
+	data, err := os.ReadFile(file)
+	if err != nil || strings.TrimSpace(string(data)) != "true" {
+		t.Fatal("expected anonymous Tor evidence")
+	}
+}
+
+func TestLateTorInReports(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: dir, Strategy: "private"}, tor: initialOutbound{}}
+		for port := 1; port <= 12; port++ {
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		var attempts atomic.Int32
+		go func() {
+			defer close(done)
+			g.rank(ctx, func(_ context.Context, c *candidate) bool {
+				if c.ID == "tor" {
+					if attempts.Add(1) == 1 {
+						return false
+					}
+					c.Country = "NL"
+					c.MS = 7
+				} else {
+					time.Sleep(11 * time.Second)
+					c.Country = "DE"
+					c.MS = 90
+				}
+				c.Score = c.MS
+				return true
+			})
+		}()
+		time.Sleep(65 * time.Second)
+		synctest.Wait()
+		var rows struct {
+			Servers []result
+			Sources map[string]int
+		}
+		var countries map[string]map[string]int64
+		readData(g.path("routes.json"), &rows)
+		readData(g.path("countries.json"), &countries)
+		cancel()
+		<-done
+		if len(rows.Servers) != 13 || rows.Sources["Tor"] != 1 || countries["NL"]["tor"] != 7 {
+			t.Fatalf("late Tor absent or duplicated: %d %+v %+v", len(rows.Servers), rows.Sources, countries)
+		}
+	})
+}
+
+func TestBlockedTorNotProbed(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Mode: "mixed", Rules: []string{"block:tor"}}, tor: initialOutbound{}}
+	if len(g.load(context.Background(), false)) != 0 {
+		t.Fatal("blocked Tor in probe pool")
+	}
+}
+
+func TestRetryAfterStatusWriteFailure(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: filepath.Join(t.TempDir(), "missing")}}
+	c := &candidate{result: result{ID: "tor", Protocol: "tor"}}
+	g.selectRoute(c)
+	g.recordTorTrace(c, "8.8.8.8")
+	if g.last != "" || g.torVerified.Load() {
+		t.Fatal("failed write cached as success")
+	}
+	if err := os.Mkdir(g.cfg.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	g.selectRoute(c)
+	g.recordTorTrace(c, "8.8.8.8")
+	var row result
+	var verified bool
+	readData(g.path("route.json"), &row)
+	readData(g.path("tor-verified.json"), &verified)
+	if row.ID != "tor" || !verified {
+		t.Fatal("failed status never retried")
+	}
+}
+
+// Exercise the actual ranking loop without sending thousands of network requests.
+func TestLargeRankingRefresh(t *testing.T) {
+	const count = 20000
+	dir := t.TempDir()
+	g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "mixed", Strategy: "private"}}
+	for i := 1; i <= count; i++ {
+		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://fixture@host.invalid:%d", i))
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		var calls atomic.Int32
+		go func() {
+			defer close(done)
+			g.rank(ctx, func(_ context.Context, c *candidate) bool {
+				calls.Add(1)
+				c.Country = "DE"
+				c.MS = int64(count + 1 - c.options["server_port"].(int))
+				c.Score = c.MS
+				return true
+			})
+		}()
+		for pass := 1; pass <= 2; pass++ {
+			if pass > 1 {
+				saveData(g.path("refresh"), true)
+			}
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			var report struct {
+				Checked, Total, Working int
+				Servers                 []result
+			}
+			readData(g.path("routes.json"), &report)
+			if report.Checked != count || report.Total != count || report.Working != count || len(report.Servers) != count || calls.Load() != int32(pass*count) {
+				t.Fatalf("pass %d: checked %d, total %d, working %d, calls %d", pass, report.Checked, report.Total, report.Working, calls.Load())
+			}
+			for i, row := range report.Servers {
+				if row.MS != int64(i+1) {
+					t.Fatalf("wrong order at %d", i)
+				}
+			}
+			if _, err := os.Stat(g.archive()); !os.IsNotExist(err) {
+				t.Fatal("private list exported")
+			}
+		}
+	})
+}
+
+func TestFastestVerifiedRoute(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "auto"}}
+	slow := &candidate{result: result{ID: "a", Country: "AU", Protocol: "vless", SpeedKbps: 500, MS: 20, Score: 10}}
+	fast := &candidate{result: result{ID: "b", Country: "AU", Protocol: "vless", SpeedKbps: 1900, MS: 80, Score: 70}}
+	overseas := &candidate{result: result{ID: "c", Country: "DE", Protocol: "trojan", SpeedKbps: 4000, MS: 90}}
+	if !g.faster(fast, slow) || !g.faster(overseas, fast) || !g.eligible(overseas) {
+		t.Fatal("global throughput")
+	}
+	g.cfg.Country = "au"
+	if g.eligible(overseas) || !g.eligible(fast) {
+		t.Fatal("country boundary")
+	}
+	stats := map[string]map[string]int64{}
+	for _, c := range []*candidate{slow, fast, slow, overseas} {
+		recordCountry(stats, c)
+	}
+	if stats["AU"]["_speed:vless"] != 1900 || stats["AU"]["vless"] != 80 {
+		t.Fatal(stats)
+	}
+	g.cfg.Strategy = "latency"
+	if !g.faster(slow, fast) {
+		t.Fatal("latency override")
+	}
+}
+
+func TestSwitchThreshold(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Strategy: "auto"}}
+	a, b := &candidate{}, &candidate{}
+	a.SpeedKbps = 1000
+	for _, speed := range []int64{0, 900, 1000, 1099, 1100, 1150} {
+		b.SpeedKbps = speed
+		if g.shouldSwitch(b, a) != (speed >= 1100) {
+			t.Fatal(speed)
+		}
+	}
+}
+func TestPersonalConfirmedFailures(t *testing.T) {
+	link := "trojan://pw@host:10"
+	cfg := ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{link, "trojan://pw@host:20"}}
+	for i := 0; i < 4; i++ {
+		g := &profiles{cfg: cfg}
+		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
+			c.MS = 30
+			c.Country = "AU"
+			return i >= 2 && c.raw != link
+		})
+		if g.removed[idOf(link)] != (i == 3) {
+			t.Fatal(i, g.removed)
+		}
+	}
+}
+
+func TestFailureUsesFastestRemainingInCountry(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Country: "AU", Dir: dir}}
+		for _, port := range []int{10, 20, 30, 40} {
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var failed atomic.Bool
+		go g.rank(ctx, func(_ context.Context, c *candidate) bool {
+			n := c.options["server_port"].(int)
+			c.Country = "AU"
+			if n == 40 {
+				c.Country = "DE"
+			}
+			c.SpeedKbps = map[int]int64{10: 500, 20: 1000, 30: 1600, 40: 5000}[n]
+			c.MS = int64(n)
+			c.Score = c.MS
+			return !(failed.Load() && n == 30)
+		})
+		synctest.Wait()
+		var row result
+		readData(g.path("route.json"), &row)
+		if row.MS != 30 {
+			t.Fatal(row)
+		}
+		failed.Store(true)
+		g.failures.Store(3)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		row = result{}
+		readData(g.path("route.json"), &row)
+		if row.Country != "AU" || row.SpeedKbps != 1000 {
+			t.Fatal(row)
+		}
+		var report map[string]map[string]int64
+		readData(g.path("countries.json"), &report)
+		if report["AU"]["_speed:trojan"] != 1000 {
+			t.Fatal(report)
+		}
+		cancel()
+	})
+}
+
+// Synchronize probe completions so scheduler order cannot change the baseline.
+func TestAutomaticSpeedSwitch(t *testing.T) {
+	for _, country := range []string{"", "AU"} {
+		t.Run("country_"+country, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Country: country}}
+				release := map[int]chan struct{}{}
+				for _, port := range []int{10, 20, 30, 40} {
+					g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+					release[port] = make(chan struct{})
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var down atomic.Bool
+				go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+					port := c.options["server_port"].(int)
+					select {
+					case <-release[port]:
+					case <-ctx.Done():
+						return false
+					}
+					c.Country = "AU"
+					if port == 40 {
+						c.Country = "DE"
+					}
+					c.SpeedKbps = map[int]int64{10: 1000, 20: 1099, 30: 1100, 40: 1500}[port]
+					c.MS = int64(port)
+					c.Score = c.MS
+					return !down.Load() || port != 30 && port != 40
+				})
+				expect := func(speed int64) {
+					t.Helper()
+					synctest.Wait()
+					var route result
+					readData(g.path("route.json"), &route)
+					if route.SpeedKbps != speed || country != "" && route.Country != country {
+						t.Fatalf("wanted %d Kbps in %q, got %+v", speed, country, route)
+					}
+					t.Logf("%s %d Kbps", route.Country, route.SpeedKbps)
+				}
+				close(release[10])
+				expect(1000)
+				close(release[20])
+				expect(1000)
+				close(release[30])
+				expect(1100)
+				close(release[40])
+				if country == "" {
+					expect(1500)
+				} else {
+					expect(1100)
+				}
+				down.Store(true)
+				g.failures.Store(3)
+				time.Sleep(2 * time.Second)
+				if country == "" {
+					expect(1100)
+					g.failures.Store(3)
+					time.Sleep(2 * time.Second)
+				}
+				expect(1099)
+			})
+		})
+	}
 }

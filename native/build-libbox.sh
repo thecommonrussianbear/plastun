@@ -57,4 +57,10 @@ gomobile bind -v \
   -tags "$SING_BOX_TAGS" \
   ./experimental/libbox
 
+# Both emulator jobs use this test executable, including on native cache hits.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android${ANDROID_API}-clang" \
+    CGO_ENABLED=1 GOOS=android GOARCH=amd64 go test -c -trimpath -buildvcs=false \
+    -ldflags "$LDFLAGS" -tags "$SING_BOX_TAGS" -o "$OUT/switches.test" ./protocol/torunix
+fi
 echo "Built $OUT/libbox.aar"

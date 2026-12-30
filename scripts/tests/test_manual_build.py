@@ -13,9 +13,70 @@ apk=runpy.run_path(str(ROOT/"scripts/check-apk.py"))
 class ManualBuildTests(unittest.TestCase):
     def setUp(self):
         self.jobs={key:{"result":"success","outputs":dict.fromkeys(ci["EXPECTED"].get(key,()),"success")} for key in ci["TITLES"]}
+        for job in ci["COLD"]:
+            self.jobs[job]["outputs"].update(cold_start="success",cold_ms="2345",mixed_start="success",mixed_ms="1234")
 
     def failures(self,strict=False,public=True):
         return ci["report"](self.jobs,strict,public)[1]
+
+    def test_switch_checks_required_even_offline(self):
+        for job in ("core-linux","core-windows","e2e","android35"):
+            for key in ("vpn_failover","vpn_gain","tor_bridge","tor_exit"):
+                outputs=self.jobs[job]["outputs"]
+                self.assertEqual("success",outputs.pop(key))
+                self.assertEqual([job+"/"+key],self.failures(False,False))
+                for state in ("failure","skipped"):
+                    outputs[key]=state
+                    self.assertEqual([job+"/"+key],self.failures(False,False))
+                outputs[key]="success"
+
+    def test_cold_start(self):
+        summary, failures = ci["report"](self.jobs,True,True)
+        self.assertEqual([],failures)
+        self.assertEqual(4,summary.count("1.234 с"))
+        for ms in ("", "0", "-1", "150001", "1|oops", "NaN"):
+            self.jobs["android35"]["outputs"]["mixed_ms"]=ms
+            self.assertEqual(["android35/mixed_start"],self.failures(True))
+            self.assertEqual([],self.failures(True,False))
+        self.jobs["android35"]["outputs"].update(mixed_start="failure",mixed_ms="1234")
+        self.assertEqual(["android35/mixed_start"],self.failures(True))
+        self.assertEqual([],self.failures(False))
+        summary,_ = ci["report"](self.jobs,True,True)
+        self.assertIn("1.234 с | Не подтверждён",summary)
+        self.assertEqual(4,summary.count("2.345 с"))
+        for job in ("e2e", "android35"):
+            self.jobs[job]["outputs"]["cold_start"]="failure"
+            self.assertIn(job+"/cold_start", self.failures(True))
+            self.assertEqual([], self.failures(True,False))
+            self.assertEqual([], self.failures(False))
+            self.jobs[job]["outputs"]["cold_start"]="success"
+        self.jobs["windows"]["outputs"]["cold_ms"]="0"
+        self.assertIn("windows/cold_start",self.failures(True))
+
+    def test_required_platform_checks_cannot_disappear(self):
+        self.assertEqual(ci["EXPECTED"]["e2e"],ci["EXPECTED"]["android35"])
+        for job,key in (("deb","routing_live"),("windows","routing_live"),
+                        ("core-windows","native_win"),("systemd","service_restart"),
+                        ("systemd","tun_restart"),("windows","tun_restart"),("bundle","android_rules")):
+            with self.subTest(job=job,key=key):
+                outputs=self.jobs[job]["outputs"]
+                original=outputs.pop(key)
+                self.assertIn(job+"/"+key,self.failures(False,False))
+                outputs[key]=original
+        for job in ("e2e","android35"):
+            for key in ("android_screen","android_handoff","android_preview","android_vpn"):
+                outputs=self.jobs[job]["outputs"]
+                outputs[key]="skipped"
+                self.assertIn(job+"/"+key,self.failures(True))
+                self.assertEqual([],self.failures(True,False))
+                outputs[key]="success"
+
+    def test_tunnel_restart_has_no_default_route(self):
+        script=runpy.run_path(str(ROOT/"scripts/check-tun-restart.py"))
+        cfg=script["configuration"](12345)
+        self.assertEqual(cfg["inbounds"][0]["route_address"],["192.0.2.124/32"])
+        self.assertEqual(cfg["route"]["rules"][0]["override_address"],"127.0.0.1")
+        self.assertEqual(cfg["route"]["rules"][0]["override_port"],12345)
 
     def test_optional_network_and_local_failures(self):
         self.jobs["windows"]["outputs"].update({"mixed_live":"failure","tray":"success"})
@@ -135,6 +196,8 @@ class AdditionalChecks(unittest.TestCase):
 
     def test_manual_gates(self):
         jobs={key:{"result":"success","outputs":dict.fromkeys(ci["EXPECTED"].get(key,()),"success")} for key in ci["TITLES"]}
+        for job in ci["COLD"]:
+            jobs[job]["outputs"].update(cold_start="success",cold_ms="2345",mixed_start="success",mixed_ms="1234")
         jobs["e2e"]["outputs"]["android_handoff"]="skipped"
         jobs["deb"]["outputs"]["feeds"]="failure"
         self.assertEqual([],ci["report"](jobs,True,False)[1])
@@ -175,3 +238,118 @@ run_probe(){ test "$mode" != bad; }
                 self.assertEqual((Path(tmp)/"results.txt").read_text().strip(),"android_handoff="+result)
                 self.assertEqual((Path(tmp)/"link").read_text().strip(),"wifi")
                 self.assertTrue((Path(tmp)/"restored").exists())
+
+
+class ColdStartTests(unittest.TestCase):
+    def setUp(self):
+        self.cold = runpy.run_path(str(ROOT / "scripts/cold-start.py"))
+
+    def test_empty_profile_and_single_test_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            starter = root / "whitelist-vless.txt"
+            for bundled in (False, True):
+                if bundled:
+                    starter.touch()
+                config = self.cold["desktop_config"](root, starter, 12345)
+                profile = config["outbounds"][-1]
+                self.assertEqual(profile["mode"], "auto")
+                self.assertEqual(profile["strategy"], "auto")
+                self.assertFalse(Path(profile["dir"]).exists())
+                self.assertEqual("starter" in profile, bundled)
+                self.assertEqual(config["inbounds"][0]["route_address"], ["192.0.2.123/32"])
+                self.assertEqual(config["route"]["rules"][0]["outbound"], "profiles")
+
+    def test_device_clock_and_route_required(self):
+        from unittest.mock import patch
+        def adb(*args):
+            if "clear" in args:
+                return "Success"
+            if args[0] == "shell" and args[1].startswith("cat /proc/uptime"):
+                return "80.25 12.0\nStarting"
+            if "-d" in args:
+                return "COLD_OK 83000"
+            if "run-as" in args:
+                return route
+            return ""
+        measure = self.cold["android"]
+        with patch.dict(measure.__globals__, {"adb": adb}):
+            route = '{"Protocol":"vless"}'
+            self.assertEqual(measure("probe.apk"), 2750)
+            route = '{"Protocol":"tor"}'
+            with self.assertRaises(RuntimeError):
+                measure("probe.apk")
+            route = '{"Protocol":""}'
+            with self.assertRaises(TimeoutError):
+                measure("probe.apk")
+
+    def test_normal_vpn_preserves_bridge_and_tor(self):
+        tun = dict(type="tun",tag="tun-in",auto_route=True,strict_route=True)
+        bridge = dict(type="socks",tag="bridge-in")
+        config = {"inbounds":[tun,bridge],
+                  "outbounds":[dict(tag="tor",type="tor-unix"),
+                               dict(tag="profiles",dir="empty",mode="auto",strategy="auto")],
+                  "route":{"rules":[{"inbound":["bridge-in"],"outbound":"direct"}]}}
+        self.assertEqual(self.cold["isolate"](config),Path("empty"))
+        self.assertEqual(tun["route_address"],["192.0.2.123/32"])
+        self.assertEqual(config["route"]["rules"][0]["inbound"],["tun-in"])
+        self.assertEqual(config["route"]["rules"][1]["inbound"],["bridge-in"])
+        self.assertEqual(config["outbounds"][0]["type"],"tor-unix")
+        self.assertFalse(tun["strict_route"])
+
+    def test_tor_must_confirm_before_deadline(self):
+        from unittest.mock import patch
+        wait = self.cold["wait_tor"]
+        with patch("time.monotonic", side_effect=[0,481]), patch("time.sleep"):
+            with self.assertRaises(TimeoutError):
+                wait(0, lambda: False, lambda: None)
+
+    def test_android_offline_clears_apps_and_requires_non_tor_https(self):
+        from unittest.mock import patch
+        import json
+        calls = []
+        def adb(*args):
+            calls.append(args)
+            if "clear" in args:
+                return "Success"
+            if args[0] == "push":
+                self.assertEqual(json.loads(Path(args[1]).read_text()), {"custom_bridges_only":True})
+            if args[0] == "shell" and args[1].startswith("cat /proc/uptime"):
+                return "80.25 12.0"
+            if "-d" in args:
+                return "COLD_OK 83000"
+            return files.get(args[-1], "")
+        files = {"files/settings/options.json":'{"custom_bridges_only":true}',
+                 "files/sing-box/profiles/route.json":'{"Protocol":"vless"}'}
+        measure = self.cold["android"]
+        with patch.dict(measure.__globals__, {"adb": adb}):
+            self.assertEqual(measure("probe.apk", offline=True), 2750)
+            self.assertEqual([a[-1] for a in calls if "clear" in a],
+                             ["app.plastun.debug","app.plastun.probe"])
+            self.assertLess(next(i for i,a in enumerate(calls) if a[0]=="push"),
+                            next(i for i,a in enumerate(calls) if "am start" in a[-1]))
+            for path, bad in (("files/sing-box/profiles/route.json",'{"Protocol":"tor"}'),
+                              ("files/sing-box/profiles/route.json",'{"Protocol":"direct"}'),
+                              ("files/settings/options.json","{}"),("files/settings","bridges.txt"),
+                              ("files/tor","s:0"),("files/tor","s:0.route"),
+                              ("files/sing-box/profiles","tor-verified.json")):
+                with self.subTest(path=path,bad=bad),patch.dict(files,{path:bad}):
+                    with self.assertRaises(RuntimeError):
+                        measure("probe.apk",offline=True)
+
+    def test_desktop_cold_requires_expected_route(self):
+        import json,time
+        from unittest.mock import Mock,patch
+        proc=Mock()
+        proc.poll.return_value=None
+        with tempfile.TemporaryDirectory() as tmp,patch("subprocess.run") as request:
+            route=Path(tmp)/"route.json"
+            request.return_value=Mock(returncode=0,stdout=b"test\nip=8.8.8.8\n")
+            for protocol in ("tor","direct","unknown"):
+                route.write_text(json.dumps({"Protocol":protocol}))
+                with self.assertRaises(RuntimeError):
+                    self.cold["first_https"](time.monotonic(),route,proc)
+            request.assert_not_called()
+            route.write_text('{"Protocol":"tor"}')
+            self.cold["first_https"](time.monotonic(),route,proc,allow_tor=True)
+            request.assert_called_once()

@@ -26,7 +26,18 @@ try {
     if (-not $second.WaitForExit(60000)) { throw "Second instance remained active" }
     if ($second.ExitCode -eq 0 -or $proc.HasExited) { throw "Unexpected duplicate instance result" }
     if (Test-Path (Join-Path $data "proxy-backup.json")) { throw "Second launch changed proxy" }
-    Write-Output "Packaged tray launch and duplicate instance check passed"
+    $command = python windows/check-tray.py --autostart $exe
+    if ($LASTEXITCODE -ne 0 -or $command -cne ('"' + $exe + '" --tray')) {
+        throw "Invalid registry command for the packaged EXE"
+    }
+    taskkill.exe /PID $proc.Id /T /F | Out-Null
+    if (-not $proc.WaitForExit(15000)) { throw "Tray process tree survived termination" }
+    # Leave the instance file in place to reproduce an interrupted session.
+    $proc = Start-Process -FilePath $exe -ArgumentList ($command.Substring($exe.Length + 3)) -PassThru
+    Start-Sleep 10
+    if ($proc.HasExited) { throw "Packaged autostart after forced exit failed" }
+    if (Test-Path (Join-Path $data "proxy-backup.json")) { throw "Autostart changed proxy" }
+    Write-Output "Packaged tray launch, duplicate rejection and autostart recovery passed"
 } finally {
     if ($null -ne $second -and -not $second.HasExited) { taskkill.exe /PID $second.Id /T /F | Out-Null }
     if (-not $proc.HasExited) { taskkill.exe /PID $proc.Id /T /F | Out-Null }

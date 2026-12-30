@@ -21,6 +21,35 @@ run_case(){
     adb logcat -b crash -d > "$out/$label-crash.txt" || true
   fi
 }
+if ! bash scripts/check-switches.sh android "$1"; then failed=1; fi
+if [[ ${PLASTUN_COLD_TEST:-false} == true ]]; then
+  adb install -r -g "$1"
+  if timeout 720 python3 scripts/cold-start.py android "$2"; then
+    record mixed_start success
+  else
+    record mixed_start failure
+    echo "::warning::Android VPN or Tor HTTPS failed"
+  fi
+  if timeout 150 bash scripts/android-screen-vpn.sh; then
+    record android_screen success
+  else
+    record android_screen failure
+    echo "::warning::No verified HTTPS through VPN while screen off"
+  fi
+  # The second pass clears both apps again before configuring the outage.
+  if timeout 270 python3 scripts/cold-start.py android-offline "$2"; then
+    record cold_start success
+  else
+    record cold_start failure
+    echo "::warning::Android first VPN HTTPS without Tor failed"
+  fi
+  adb uninstall "$pkg"
+  adb uninstall app.plastun.probe || true
+else
+  record android_screen skipped
+  record mixed_start skipped
+  record cold_start skipped
+fi
 adb install -r -g "$1"
 adb shell run-as "$pkg" mkdir -p files/settings shared_prefs
 printf '%s\n' '{"preview_enabled":false}' > /tmp/ci-profiles.json
@@ -31,7 +60,7 @@ adb shell run-as "$pkg" cp /data/local/tmp/ci-profiles.json files/settings/profi
 adb shell run-as "$pkg" cp /data/local/tmp/ci-release.xml shared_prefs/release-checks.xml
 run_case android_ui timeout 300 python3 scripts/check-android-ui.py "$1"
 adb shell am force-stop "$pkg"
-adb shell run-as "$pkg" rm -f files/settings/options.json shared_prefs/release-checks.xml
+adb shell run-as "$pkg" rm -f files/settings/options.json shared_prefs/release-checks.xml files/sing-box/profiles/countries.json
 adb shell run-as "$pkg" cp /data/local/tmp/ci-profiles.json files/settings/profiles.json
 run_case android_idle timeout 180 bash scripts/android-background.sh
 if [[ ${PLASTUN_PUBLIC_TEST:-false} == true ]]; then

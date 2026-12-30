@@ -56,6 +56,7 @@ class Status:
     exit_label: str = ""
     probe_count: int | None = None
     probe_minutes: int | None = None
+    route_ready: bool = False
 
 
 def command(*args, timeout=3):
@@ -76,11 +77,13 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
     state = values.get("ActiveState", "unavailable")
     invocation = values.get("InvocationID", "")
     journal = ("journalctl", *scope, "-u", unit, "--no-pager", "--quiet")
+    label = values.get("StatusText", "") if state == "active" else ""
+    mixed = label.startswith("Маршрут · ")
     progress = None
     detail = ""
     logs = ()
     try:
-        if read_progress and state in ("active", "activating") and re.fullmatch(r"[0-9a-fA-F]{32}", invocation):
+        if read_progress and not mixed and state in ("active", "activating") and re.fullmatch(r"[0-9a-fA-F]{32}", invocation):
             latest = command(*journal, f"--invocation={invocation}", "-o", "cat", "-n", "1", "--grep=Bootstrapped")
             match = re.search(r"Bootstrapped (\d{1,3})%[^:\n]*:\s*([^\n]+)", latest)
             if match:
@@ -118,15 +121,26 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
             updater = next((state for state in (requested, scheduled) if state in ("activating", "active")), requested)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             pass
-    label = values.get("StatusText", "")
     count = minutes = None
     match = re.search(r" \[probes=(3|5|10),([0-9]{1,4})\]$", label)
     if state == "active" and match:
         count, minutes = map(int, match.groups())
         label = label[:match.start()]
-    if label.startswith("Маршрут · "):progress=100 if " | IP " in label else 0
+    ready = False
+    if mixed:
+        ready = " | IP " in label
+        progress = 100 if ready else 0
+    elif label.startswith("Tor · "):
+        marker = re.search(r" \[ready=([01])\]$", label)
+        if marker:
+            ready = marker[1] == "1"
+            label = label[:marker.start()]
+            if ready:
+                progress = 100
+        else:
+            ready = progress == 100 and "нет связи" not in label
     return Status(state, progress, detail, logs, updater,
-                  label if state == "active" and label.startswith(("Tor · ","Маршрут · ")) else "", count, minutes)
+                  label if state == "active" and label.startswith(("Tor · ","Маршрут · ")) else "", count, minutes, ready)
 
 
 def change(action, mode, screen=None):
@@ -395,7 +409,7 @@ def terminal(screen, mode, profiles):
                 update = pending.result()
                 logs = update.logs if polled_logs else current.logs
                 current = Status(update.state, update.progress, update.detail, logs, update.updater, update.exit_label,
-                                 update.probe_count, update.probe_minutes)
+                                 update.probe_count, update.probe_minutes, update.route_ready)
                 pending = None
                 if notice in ("Читаю состояние службы…","Запрошено подключение","Запрошено отключение"):
                     notice = ""
@@ -420,7 +434,7 @@ def terminal(screen, mode, profiles):
             profiles.sync(SOURCE_CONFIG[mode],current.state in RUNNING or current.state=="unavailable" or notice=="Запрошено подключение",mode=="vpn")
             policy=profiles.policy
             selected="tor" if policy.get("strict_privacy") else policy.get("profile_mode")
-            banner=settings_ui.resources.MODE_LABELS.get(selected,"")+" "+policy.get("exit_country","").upper()
+            banner=settings_ui.resources.type_label(selected)+" "+policy.get("exit_country","").upper()
             offset = draw(screen, colors, mode, tab, current, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy)
             key = settings_ui.keypress(screen)
             if tab==0:
@@ -518,7 +532,7 @@ def main():
             def tick(self):
                 current=status("proxy")
                 self.children=current.state in RUNNING
-                self.exit_label=current.exit_label
+                self.exit_label=current.exit_label if current.route_ready else ""
             def start(self):change("start","proxy");self.tick()
             def stop(self):change("stop","proxy");self.tick()
             def change_exit(self):change_exit("proxy",[])

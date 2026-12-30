@@ -102,3 +102,35 @@ class LiveProbeTests(unittest.TestCase):
         with patch.dict(status.__globals__, command=lambda *args: reply):
             current = status("vpn")
         self.assertEqual(("Tor · IP", 10, 120), (current.exit_label, current.probe_count, current.probe_minutes))
+
+    def test_mixed_uses_live_status_and_ignores_old_service_text(self):
+        status = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plastun"))["status"]
+        for state,expected in (("active",100), ("inactive",None), ("failed",None)):
+            reply = f"ActiveState={state}\nInvocationID={'a'*32}\nStatusText=Маршрут · VLESS | IP уточняется…"
+            command = MagicMock(return_value=reply)
+            with patch.dict(status.__globals__, command=command):
+                current = status("vpn")
+            self.assertEqual(current.progress,expected)
+            self.assertEqual(bool(current.exit_label),state=="active")
+            if state=="active":
+                command.assert_called_once()
+
+    def test_service_readiness_is_independent_of_bootstrap(self):
+        status = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plastun"))["status"]
+        for ready in (0,1):
+            reply = f"ActiveState=active\nStatusText=Tor · Авто · IP [ready={ready}] [probes=5,15]"
+            with patch.dict(status.__globals__,command=lambda *args:reply):
+                current = status("vpn")
+            self.assertEqual(current.route_ready,bool(ready))
+            self.assertEqual(current.exit_label,"Tor · Авто · IP")
+            self.assertEqual((current.probe_count,current.probe_minutes),(5,15))
+
+    def test_status_notification_retried_only_until_published(self):
+        notify=MagicMock(side_effect=[OSError("busy"),None])
+        publish=run.publish_status
+        with patch.dict(publish.__globals__,notify_systemd=notify):
+            previous=publish("socket",None,"active")
+            self.assertIsNone(previous)
+            previous=publish("socket",previous,"active")
+            self.assertEqual(publish("socket",previous,"active"),"active")
+        self.assertEqual(notify.call_count,2)

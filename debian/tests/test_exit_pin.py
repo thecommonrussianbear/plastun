@@ -221,6 +221,26 @@ class ExitPinTests(unittest.TestCase):
             self.assertEqual([], run.test_exits(["01"*20], "probe", self.control, cancel, report, ""))
         self.assertEqual(PENDING, self.pin.current)
 
+    def test_measured_winner_changes_circuit(self):
+        old, new = "05"*20, "01"*20
+        pin=ExitPin(self.root,self.geo,"",False)
+        pin.install(self.control,old)
+        def measured(ids, report, baseline):
+            self.assertEqual(old,baseline)
+            self.assertIn(new,ids)
+            rows=[(old,[100]*3,100),(new,[duration]*3,100)]
+            return [sample[0] for sample in run.rank_samples(rows,baseline)]
+        pin.test=measured
+        for duration in (95,50):
+            self.calls.clear()
+            pin.tick(self.control,float("inf"))
+            pin.worker.join(3)
+            self.assertFalse(pin.busy)
+            self.assertEqual(new if duration==50 else old,pin.current)
+            expected=["GETINFO ns/all"]
+            if duration==50:expected+=["SETCONF ExitNodes=$"+new,"SIGNAL NEWNYM"]
+            self.assertEqual(expected,self.calls)
+
     def test_stability_and_switch_threshold(self):
         active = ("a", [100]*3, 100)
         close = ("b", [95]*3, 100)

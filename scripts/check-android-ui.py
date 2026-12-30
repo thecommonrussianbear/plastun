@@ -63,7 +63,28 @@ def open_app():
 def main():
     OUT.mkdir(exist_ok=True)
     open_app()
-    snapshot("mixed-home")
+    snapshot("vpn-home")
+    tap("Тип подключения · VPN",True)
+    find("Tor")
+    find("VPN")
+    tap("Tor")
+    assert settings("profiles")["mode"]=="tor"
+    tap("Страна · Авто",True)
+    tap("Название или код страны")
+    shell("input","text","au")
+    find("AU · Австралия")
+    tap("AU · Австралия")
+    assert settings("options")["exit_country"]=="au"
+    tap("Страна · AU",True)
+    tap("Авто")
+    tap("Тип подключения · Tor",True)
+    tap("VPN")
+    assert settings("profiles")["mode"]=="auto"
+    # Seed a deterministic measurement, independent of public server availability.
+    folder="files/sing-box/profiles"
+    shell("run-as",PKG,"mkdir","-p",folder)
+    subprocess.run(["adb","exec-in","run-as",PKG,"tee",folder+"/countries.json"],
+                   input=b'{"DE":{"vless":25},"AU":{"tor":80}}',check=True,timeout=15)
     tap("Страна · Авто",True)
     tap("Название или код страны")
     shell("input","text","de")
@@ -71,14 +92,24 @@ def main():
     snapshot("country-search")
     tap("DE · Германия")
     assert settings("options")["exit_country"]=="de"
-    tap("Тип подключения · Смешанный",True)
+    tap("Тип подключения · VPN",True)
+    find("VPN")
+    assert any(n.get("text")=="Tor" for n in ET.parse(OUT/"last-window.xml").iter("node"))
+    tap("VPN")
+    tap("НАСТР")
+    tap("Протокол VPN · По скорости",True)
     tap("VLESS")
+    tap("СЕТЬ")
     assert settings("profiles")["mode"]=="vless"
     snapshot("selected-route")
+    tap("Страна · DE",True)
+    find("DE · Германия")
+    assert not any(n.get("text","").startswith("AU ·") for n in ET.parse(OUT/"last-window.xml").iter("node"))
+    shell("input","keyevent","BACK")
     shell("am","force-stop",PKG)
     open_app()
     find("Страна · DE",True)
-    find("Тип подключения · VLESS",True)
+    find("Тип подключения · VPN",True)
     find("Подключить",True)
     assert settings("options")["exit_country"]=="de"
     assert settings("profiles")["mode"]=="vless"
@@ -87,7 +118,7 @@ def main():
     assert b"Success" in result,result
     open_app()
     find("Страна · DE",True)
-    find("Тип подключения · VLESS",True)
+    find("Тип подключения · VPN",True)
     assert settings("options")["exit_country"]=="de"
     assert settings("profiles")["mode"]=="vless"
     snapshot("after-reinstall")
@@ -99,7 +130,7 @@ def main():
         shell("am","force-stop",PKG)
         open_app()
         find("Страна · DE",True)
-        find("Тип подключения · VLESS",True)
+        find("Тип подключения · VPN",True)
         find("Подключить",True)
         snapshot("compact-large-text")
     finally:

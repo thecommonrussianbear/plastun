@@ -124,16 +124,17 @@ class BridgeHistory:
         if not isinstance(entries, dict):
             return {}
         return {key: value for key, value in entries.items() if isinstance(value, list)
-                and len(value) == 3 and all(type(n) is int and n >= 0 for n in value)
+                and len(value) in (3,4) and all(type(n) is int and n >= 0 for n in value)
                 and 0 <= self.now() - value[0] < BRIDGE_CHECKS["profile_timeout"]}
 
     def record(self, profile, bridge, elapsed):
         data = {key: self.fresh(entries) for key, entries in self.read().items()}
         entries = data.setdefault(profile, {})
         key = digest(bridge)
-        _, old_ms, streak = entries.get(key, (0, 0, 0))
+        prior=entries.get(key,(0,0,0))
+        _,old_ms,streak=prior[:3]
         if elapsed is None:
-            entries[key] = [int(self.now()), 0, 0]
+            entries[key] = [int(self.now()), 0, 0, 2 if len(prior)==4 else 1]
         else:
             ms = max(1, round(elapsed * 1000))
             entries[key] = [int(self.now()), (old_ms + ms) // 2 if streak else ms, min(streak + 1, 3)]
@@ -144,10 +145,15 @@ class BridgeHistory:
         except OSError:
             pass
 
+    def available(self,profile,bridges,personal=False):
+        entries=self.fresh(self.read().get(profile))
+        return [bridge for bridge in bridges if len(row:=entries.get(digest(bridge),()))!=4 or
+                (personal and row[3]<2)]
+
     def rank(self, profile, bridges):
         entries = self.fresh(self.read().get(profile))
         measured = [(bridge, row) for bridge in bridges if (row := entries.get(digest(bridge)))]
-        return [bridge for bridge, (_, _, streak) in sorted(measured, key=lambda item: (
+        return [bridge for bridge, (_, _, streak) in sorted((pair for pair in measured if len(pair[1])==3), key=lambda item: (
             -min(item[1][2], 2), item[1][1])) if streak]
 
     def next_candidate(self, profile, bridges):
@@ -248,11 +254,12 @@ class BridgeChecks:
     """Health and candidate checks run independently and carry their connection generation."""
 
     def __init__(self, path, policy, candidates, main_socks, probe, clock=time.monotonic, *,
-                 custom=(), refresh=None, reject_transport=None):
+                 custom=(), refresh=None, reject_transport=None, custom_path=None):
         self.history = BridgeHistory(path)
         self.policy = policy
         self.candidates = candidates if policy["adaptive_bridges"] else []
         self.custom = set(custom)
+        self.custom_path=custom_path
         self.refresh = refresh
         self.reject_transport = reject_transport
         self.promotion = None
@@ -342,10 +349,20 @@ class BridgeChecks:
             if result is not None and ready and result[:2] == (profile, self.epoch):
                 _, _, candidate, value = result
                 self.history.record(profile, candidate, value.elapsed if value else None)
-                if value and value.faster and self.failures == 0 and self.can_promote(now, active):
+                if (value is None and candidate in self.custom and
+                        not self.history.available(profile,[candidate],personal=True)):
+                    self.custom.discard(candidate)
+                    if self.custom_path:
+                        try:
+                            content=self.custom_path.read_bytes()
+                            kept=[line for line in content.decode().splitlines(keepends=True)
+                                  if line.strip().removeprefix("Bridge ").strip()!=candidate]
+                            if self.custom_path.read_bytes()==content:resources.save(self.custom_path,"".join(kept).encode())
+                        except (OSError,UnicodeError):pass
+                if value and value.faster and self.failures == 0 and self.can_promote(now, active,candidate):
                     if self.refresh is not None:
                         self.candidates = self.refresh()
-                    if candidate in self.candidates:
+                    if candidate in self.candidates or candidate in self.custom:
                         self.promotion = candidate
         if self.testing_exits:
             self.promotion = None
@@ -364,13 +381,15 @@ class BridgeChecks:
             if self.refresh is not None:
                 self.candidates = self.refresh()
             active_bridge = active[0] if len(active) == 1 else None
-            candidates = [bridge for bridge in self.candidates if bridge != active_bridge]
+            candidates = [bridge for bridge in [*self.candidates,*sorted(self.custom)] if bridge != active_bridge]
             candidate = self.history.next_candidate(profile, candidates)
             if candidate is not None:
-                main_socks = self.main_socks if self.can_promote(now, active) else None
+                main_socks = self.main_socks if self.can_promote(now, active,candidate) else None
                 probe_cancel = self.probe_cancel
                 def sample():
                     value = self.probe(candidate, probe_cancel, main_socks)
+                    if value is None and not probe_cancel.is_set() and not healthy(self.main_socks,probe_cancel,fresh=True):
+                        return None
                     return None if probe_cancel.is_set() else (profile, epoch, candidate, value)
                 self.probing = self.executor.submit(sample)
         return False
@@ -393,11 +412,11 @@ class BridgeChecks:
         if self.refresh is None:
             return
         known = {bridge for batch in batches for bridge in batch}
-        added = [bridge for bridge in self.refresh() if bridge not in known]
+        added = [bridge for bridge in self.history.available(self.profile,self.refresh()) if bridge not in known]
         batches.extend(added[index:index + 12] for index in range(0, len(added), 12))
 
-    def can_promote(self, now, active):
-        return (bool(active) and not self.activating and not self.custom.intersection(active)
+    def can_promote(self, now, active, candidate=None):
+        return (bool(active) and not self.activating and (not self.custom.intersection(active) or candidate in self.custom)
                 and now - self.promoted_at >= BRIDGE_CHECKS["promotion_cooldown"])
 
     def promoted(self):

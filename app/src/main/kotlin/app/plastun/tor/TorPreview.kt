@@ -11,7 +11,7 @@ import org.json.JSONObject
 internal object TorPreview {
     fun allowed(settings:JSONObject,strict:Boolean,whitelist:Boolean) =
         !strict && !whitelist && settings.optBoolean("preview_enabled",true) &&
-            settings.optString("mode","mixed") in setOf("mixed","tor")
+            settings.optString("mode","auto") in setOf("auto","tor")
 
     fun downloads(measure:(String,Int)->Long?):List<Long>{
         val size=SharedPolicy.BRIDGE_DOWNLOAD_BYTES

@@ -8,6 +8,8 @@ import org.json.JSONObject
 internal object ProxyProfiles {
     val modes = SharedPolicy.MODE_LABELS.keys.toList()
     val strategies = SharedPolicy.STRATEGY_LABELS.keys.toList()
+    fun typeLabel(mode:String)=if(mode=="tor")"Tor" else "VPN"
+    fun protocolLabel(mode:String)=if(mode=="auto")"По скорости" else modeLabel(mode)
     fun modeLabel(key:String) = SharedPolicy.MODE_LABELS[key.lowercase()] ?: key.uppercase()
     val links = Regex("^(vless|trojan|vmess|ss|hysteria2|hy2|tuic|http|https|socks|socks5)://.+")
     fun accepts(mode: String, protocol: String) = when (mode) {
@@ -19,7 +21,7 @@ internal object ProxyProfiles {
     }
     private val routeRule=Regex("(favorite|block|pin):([0-9a-f]{16}|tor)")
     private fun validate(value: JSONObject) {
-        require(value.optString("mode","mixed") in modes)
+        require(value.optString("mode","auto") in modes)
         require(value.optString("strategy","auto") in strategies)
         if (value.has("preview_enabled")) require(value.get("preview_enabled") is Boolean)
         if(value.has("interval")) require(value.get("interval") is Int && value.getInt("interval") in 5..1440)
@@ -44,6 +46,7 @@ internal object ProxyProfiles {
     fun load(dir: File): JSONObject {
         val file = File(dir,"profiles.json")
         val obj = if(file.exists()) JSONObject(file.readText()) else JSONObject()
+        if(obj.optString("mode")=="mixed")obj.put("mode","auto")
         validate(obj)
         return obj
     }
@@ -71,17 +74,41 @@ internal object ProxyProfiles {
         return added
     }
 
+    @Synchronized fun prunePersonal(settings:File,folder:File) {
+        val marker=File(folder,"removed-personal.json")
+        if(!marker.isFile)return
+        val evidence=marker.readText()
+        val gone=JSONObject(evidence)
+        val obj=load(settings)
+        val links=obj.optJSONArray("links")?:JSONArray()
+        val before=links.length()
+        for(i in before-1 downTo 0){
+            val link=links.getString(i).substringBefore("#").trim()
+            if(link.startsWith("sub+"))continue
+            val hash=java.security.MessageDigest.getInstance("SHA-256").digest(link.toByteArray())
+                .joinToString(""){"%02x".format(it)}
+            if(gone.optBoolean(hash))links.remove(i)
+        }
+        if(links.length()!=before)save(settings,obj)
+        if(marker.readText()==evidence)marker.delete()
+    }
+
     fun outbound(settings: File, dir: File, country: String, preview: Boolean): JSONObject? {
         val obj=load(settings)
-        val mode=obj.optString("mode","mixed")
+        val mode=obj.optString("mode","auto")
         if(mode=="tor" || preview && !obj.optBoolean("preview_enabled",true)) return null
         obj.remove("preview_enabled")
+        val rules=obj.optJSONArray("rules")
+        if(rules!=null)for(i in rules.length()-1 downTo 0)if(rules.optString(i)=="pin:tor")rules.remove(i)
         return obj.put("type","plastun-profiles").put("tag","profiles").put("dir",dir.absolutePath)
             .put("country",country.uppercase()).put("mode",mode).put("preview",preview).put("watch",preview)
     }
     fun apply(config: String, paths: Paths, country: String, strict: Boolean): String {
         if(strict) return config
         val extra=outbound(paths.settings,File(paths.singBox,"profiles"),country,false) ?: return config
+        if (extra.optString("mode") in setOf("mixed","auto","vless") && extra.optString("strategy") != "private") {
+            extra.put("starter", paths.resource(BundledResources.WHITELIST_VLESS).absolutePath)
+        }
         val root=JSONObject(config)
         root.getJSONArray("outbounds").put(extra)
         val route=root.getJSONObject("route")
@@ -101,11 +128,7 @@ internal object ProxyProfiles {
         val suffix=hash.take(16).joinToString(""){"%02x".format(it.toInt() and 255)}
         return File(dir,"public-lists-$suffix.zip")
     }
-    fun canSkipTor(profile: JSONObject, torApps: Boolean): Boolean {
-        if(torApps || profile.optString("mode","mixed")!="mixed") return false
-        val rules=profile.optJSONArray("rules") ?: return true
-        return (0 until rules.length()).none { rules.optString(it)=="pin:tor" }
-    }
+    fun needsTor(mode:String,torApps:Boolean)=mode=="tor" || torApps
     fun readZip(input: InputStream): List<String> {
         var remaining=96*1024*1024
         var count=0

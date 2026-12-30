@@ -52,21 +52,33 @@ def run(app,folder,binary,hidden=False):
         options("Тип подключения",[],resources.MODE_LABELS["tor"]).configure(state="disabled")
         def selected_mode():return "tor"
     else:
-        selected_mode=labelled("Тип подключения",resources.MODE_LABELS,cfg["profile_mode"])
+        mode_box=options("Тип подключения",[],resources.type_label(cfg["profile_mode"]))
+        protocol=tk.StringVar(value="auto" if cfg["profile_mode"]=="tor" else cfg["profile_mode"])
+        def selected_mode():return "tor" if mode_box.get()=="Tor" else protocol.get()
+        def change_type(event):
+            protocol.set("auto")
+            advanced.configure(state="disabled" if selected_mode()=="tor" else "normal")
+        mode_box.bind("<<ComboboxSelected>>",change_type)
+        def populate_modes():
+            code=country.get().split()[0].lower()
+            mode_box["values"]=[label for _,label in settings_ui.connection_types(current_stats(),"" if code=="авто" else code)]
+        mode_box.configure(postcommand=populate_modes)
     selected_strategy=labelled("Стратегия",resources.STRATEGY_LABELS,cfg["strategy"])
     country=options("Страна · поиск Ctrl+F",[],cfg["exit_country"].upper() or "Авто")
     systems={"proxy":"Системный прокси"}
     if hasattr(app,"mode") and os.getenv("PLASTUN_PACKAGE")!="flatpak":systems["vpn"]="VPN / TUN"
     network=labelled("Режим системы",systems,getattr(app,"mode","proxy"))
     minutes=options("Обновление списков, мин",[5,15,30,60,180,360,720,1440],str(cfg["refresh_minutes"]))
-    def current_countries():
+    def current_stats():
         stats={}
         if not cfg["strict_privacy"]:
             try:stats=json.loads((folder/"countries.json").read_text(encoding="utf-8"))
             except (ValueError,OSError):pass
             if not isinstance(stats,dict):stats={}
             settings_ui.merge_tor(stats,folder)
-        return settings_ui.countries(stats,selected_mode())
+        return stats
+    def current_countries():
+        return settings_ui.countries(current_stats(),selected_mode())
     def populate():
         country["values"]=[label for _,label in current_countries()]
     country.configure(postcommand=populate)
@@ -81,12 +93,11 @@ def run(app,folder,binary,hidden=False):
         choices=tk.Listbox(win,exportselection=False)
         choices.pack(fill="both",expand=True,padx=10,pady=8)
         visible=[]
-        order=[code for code,_ in current_countries()]
         def draw(*_):
             if not win.winfo_exists():return
             rows=dict(current_countries())
             text=query.get().casefold().strip()
-            filtered=[(key,rows[key]) for key in order if not text or key.startswith(text)
+            filtered=[(key,rows[key]) for key in rows if not text or key.startswith(text)
                       or text in ("Авто" if not key else settings_ui.EXIT_COUNTRY_NAMES[key.upper()]).casefold()]
             if filtered==visible:return
             index=choices.curselection()
@@ -127,6 +138,19 @@ def run(app,folder,binary,hidden=False):
         toggles[key]=tk.BooleanVar(value=cfg[key])
         ttk.Checkbutton(checks,text=label,variable=toggles[key]).grid(
             row=int(key=="automatic_updates"),column=int(key=="preview_enabled"),sticky="w")
+    if not cfg["strict_privacy"]:
+        def fill_protocols():
+            menu.delete(0,"end")
+            code=country.get().split()[0].lower()
+            choices=settings_ui.protocols(current_stats(),"" if code=="авто" else code)
+            for key,label in choices:
+                menu.add_radiobutton(label=label,value=key,variable=protocol)
+            if not choices:menu.add_command(label="Сначала выберите страну Авто",state="disabled")
+        advanced=ttk.Menubutton(checks,text="Дополнительно · Протокол VPN")
+        menu=tk.Menu(advanced,tearoff=False,postcommand=fill_protocols)
+        advanced.configure(menu=menu)
+        advanced.grid(row=1,column=1,sticky="w")
+        if selected_mode()=="tor":advanced.configure(state="disabled")
     def save():
         if hasattr(app,"mode") and app.children and network()!=app.mode:
             raise ValueError("Сначала отключите соединение")
@@ -283,6 +307,7 @@ def run(app,folder,binary,hidden=False):
                 last.result()
             active=bool(app.children)
             preview.sync(app.config,active)
+            if preview.policy.get("proxy_links") is not None:cfg["proxy_links"]=preview.policy["proxy_links"]
             progress=""
             if (current_policy().get("profile_mode") if active else selected_mode()) in ("mixed","tor") and not cfg["strict_privacy"]:
                 try:
@@ -295,8 +320,8 @@ def run(app,folder,binary,hidden=False):
             rotate_button.configure(state="normal" if active else "disabled")
             connect.configure(text="Отключить" if active else "Подключить")
             text=resources.profile_status(folder) if active and resources.profile_options(current_policy(),folder) else app.exit_label
-            ready=text and not text.startswith("Проверка")
-            state.set((("Подключено · "+text) if ready else "Проверка серверов…") if active else "Отключено")
+            ready=text and text!="Подключение…" and not text.startswith("Проверка")
+            state.set((("Подключено · "+text) if ready else "Подключение…") if active else "Отключено")
             if preview.url:
                 url=preview.url
                 preview.url=preview.message=""

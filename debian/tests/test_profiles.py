@@ -12,7 +12,11 @@ import resources
 class ProfileTests(unittest.TestCase):
     def test_default_and_strict(self):
         policy=resources.validate_settings({})
-        self.assertEqual("mixed",policy["profile_mode"])
+        self.assertEqual("auto",policy["profile_mode"])
+        self.assertFalse(resources.requires_tor(policy))
+        self.assertFalse(resources.tor_optional(policy))
+        self.assertEqual("auto",resources.validate_settings({"profile_mode":"mixed"})["profile_mode"])
+        policy["profile_mode"]="mixed"
         self.assertFalse(policy["fixed_exit"])
         self.assertTrue(resources.tor_optional(policy))
         policy["applications"]={"/bin/example":"tor"}
@@ -21,6 +25,48 @@ class ProfileTests(unittest.TestCase):
         self.assertIsNone(resources.profile_options(policy,Path(".")))
         self.assertIsNone(resources.profile_options(policy,Path("."),True))
         with self.assertRaises(ValueError):resources.public_archive(Path("."),policy)
+
+    def test_measured_pairs(self):
+        data={"AU":{"tor":70,"vless":0},"DE":{"vless":130},"NL":{"unknown":2}}
+        self.assertEqual(set(dict(settings_ui.countries(data,"vless"))),{"","de"})
+        self.assertEqual(settings_ui.connection_types({},""),[("auto","VPN"),("tor","Tor")])
+        self.assertEqual(settings_ui.connection_types(data,"au"),[("tor","Tor")])
+        self.assertEqual(settings_ui.connection_types(data,"de"),[("auto","VPN"),("tor","Tor")])
+        self.assertEqual(len(settings_ui.countries({},"tor")),1+len(settings_ui.EXIT_COUNTRY_NAMES))
+        speeds={"DE":{"vless":12,"_speed:vless":1300},"AU":{"trojan":91,"_speed:trojan":2400,"vless":45,"_speed:vless":950}}
+        rows=settings_ui.countries(speeds,"auto")
+        self.assertEqual(rows[1][0],"au")
+        self.assertIn("2,40 Мбит/с · TROJAN 91 мс",rows[1][1])
+        self.assertIn("vless",dict(settings_ui.protocols(data,"de")))
+        self.assertNotIn("tor",dict(settings_ui.protocols(data,"au")))
+        self.assertEqual(set(dict(settings_ui.mode_choices(data,"au"))),{"mixed","tor"})
+        self.assertEqual(set(dict(settings_ui.mode_choices({},""))),{"mixed"})
+        for protocol in settings_ui.PROTOCOLS:
+            stats={"AU":{protocol:42}}
+            self.assertIn(protocol,dict(settings_ui.mode_choices(stats,"au")))
+            self.assertNotIn(protocol,dict(settings_ui.mode_choices(stats,"de")))
+            self.assertEqual(settings_ui.countries(stats,protocol)[1][0],"au")
+            self.assertNotIn("manual",dict(settings_ui.mode_choices(stats,"au")))
+        data["AU"]["_manual:vless"]=20
+        self.assertIn("manual",dict(settings_ui.mode_choices(data,"au")))
+        self.assertNotIn("vless",dict(settings_ui.mode_choices(data,"au")))
+        data["AU"]["vless"]=20
+        self.assertIn("vless",dict(settings_ui.mode_choices(data,"AU")))
+        self.assertEqual(list(dict(settings_ui.countries(data,"vless"))),["","au","de"])
+
+    def test_confirmed_personal_cleanup(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            path=folder/"sources.json"
+            bad="trojan://pw@host:443"
+            keep="sub+https://example.org"
+            path.write_text(json.dumps({"proxy_links":[bad+"#label",keep]}))
+            marker=folder/"removed-personal.json"
+            marker.write_text(json.dumps({hashlib.sha256(bad.encode()).hexdigest():True}))
+            settings_ui.prune_personal(path,folder)
+            self.assertEqual([keep],resources.settings(path)["proxy_links"])
+            self.assertFalse(marker.exists())
 
     def test_ranking(self):
         items=settings_ui.countries({"DE":{"trojan":50,"socks":1},"NL":{"vless":38}},"mixed")
@@ -62,7 +108,7 @@ class ProfileTests(unittest.TestCase):
             settings_ui.write_value(path,"imported_links",[],["socks://example.org:1234"])
             policy=resources.settings(path)
             opts=resources.profile_options(policy,path.parent)
-            self.assertEqual(opts["mode"],"mixed")
+            self.assertEqual(opts["mode"],"auto")
             self.assertTrue(opts["links"] and opts["imported"])
 
     @patch("http.client.HTTPSConnection")
@@ -370,8 +416,18 @@ class ProfileTests(unittest.TestCase):
 
     def test_ignore_malformed_country_cache(self):
         rows=dict(settings_ui.countries({"DE":{"tor":None,"vless":-1},"NL":[],"FR":{"trojan":65}},"mixed"))
-        self.assertNotIn("TOR",rows["de"])
+        self.assertEqual(set(rows),{"","fr"})
         self.assertIn("TROJAN 65",rows["fr"])
+
+    def test_filter_country_in_terminal(self):
+        from unittest.mock import MagicMock
+        screen=MagicMock()
+        screen.getmaxyx.return_value=(14,60)
+        rows=settings_ui.countries({},"tor")
+        for word in ("AU","австрал"):
+            screen.get_wch.side_effect=[*word,"\n"]
+            index=settings_ui.choose(screen,"Страна",[text for code,text in rows],search=True)
+            self.assertEqual(rows[index][0],"au")
 
     def test_country_menu_refresh_keeps_selected_index(self):
         import curses
@@ -438,7 +494,7 @@ class ProfileTests(unittest.TestCase):
                 for key in "psve":
                     self.assertIn("только Tor",ui.handle(None,ord(key)))
             self.assertNotIn("напрямую",settings_ui.route_summary(ui.policy))
-            self.assertEqual("mixed",resources.settings(config)["profile_mode"])
+            self.assertEqual("auto",resources.settings(config)["profile_mode"])
 
     def test_unchanged_zip_does_not_rewrite_settings(self):
         with tempfile.TemporaryDirectory() as t:

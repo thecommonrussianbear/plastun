@@ -1,4 +1,5 @@
 """Exchange a random payload through paired local endpoints. No external hosts."""
+import os
 import json
 from pathlib import Path
 import secrets
@@ -71,6 +72,7 @@ def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
             import psutil
             monitor=psutil.Process(process.pid)
             started=time.monotonic()
+            peaks=(0,0)
             baseline=None
             rounds=0
         while True:
@@ -98,6 +100,7 @@ def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
                 rss=monitor.memory_info().rss
                 handles=monitor.num_handles() if sys.platform=="win32" else monitor.num_fds()
                 print(f"{label} {elapsed:.1f}s rounds={rounds} rss={rss} handles={handles}",flush=True)
+                peaks=max(peaks[0],rss),max(peaks[1],handles)
                 if baseline is None:
                     baseline=rss,handles
                 if rss>baseline[0]+128*1024*1024 or handles>baseline[1]+128:
@@ -107,6 +110,11 @@ def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
                 break
             time.sleep(1)
             stream=socket.create_connection(("127.0.0.1",local),timeout=12)
+        if seconds and os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
+                print(f"### Ядро · {sys.platform} · {seconds//60} мин",file=out)
+                print(f"Успешных обменов {rounds}, полезных данных {rounds*64} байт. "
+                      f"Максимум за время замеров — {peaks[0]/2**20:.1f} МиБ RSS и {peaks[1]} открытых дескрипторов.",file=out)
         print(label,"PASS")
     finally:
         if process.poll() is None:process.terminate()

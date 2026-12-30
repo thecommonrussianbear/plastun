@@ -12,6 +12,23 @@ from PIL import Image
 import tray_win
 
 
+def autostart_command(executable):
+    path = r"Software\Plastun-CI-" + uuid.uuid4().hex
+    try:
+        with patch.object(tray_win, "RUN", path), patch.object(sys, "executable", executable):
+            tray_win.startup(None, None)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                command, kind = winreg.QueryValueEx(key, "Plastun")
+            if kind != winreg.REG_SZ or command != subprocess.list2cmdline([executable, "--tray"]):
+                raise RuntimeError("Invalid autostart command")
+            print(command)
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+        except FileNotFoundError:
+            pass
+
+
 def main():
     path = r"Software\Plastun-CI-" + uuid.uuid4().hex
     events = queue.Queue()
@@ -46,4 +63,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--autostart":
+        autostart_command(sys.argv[2])
+    else:
+        main()

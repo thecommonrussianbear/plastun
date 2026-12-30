@@ -68,6 +68,10 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
     policy = policy or {}
     from resources import profile_options
     profile = profile_options(policy,state / "profiles")
+    if profile and profile["mode"] in ("mixed", "auto", "vless") and profile.get("strategy") != "private":
+        starter = Path(resources) / "whitelist-vless.txt"
+        if starter.is_file():
+            profile["starter"] = str(starter.resolve())
     main_route = "profiles" if profile else "tor"
     private = policy.get("strict_privacy", False)
     if private and proxy:
@@ -212,7 +216,12 @@ def bridge_plan(custom, bundled, options, history_path):
     ]
     options = {"whitelist": False, "anti_dpi": False, "adaptive_bridges": True, **options}
     profile = network_profile(options) if options["adaptive_bridges"] else None
-    ranked = BridgeHistory(history_path).rank(profile, fallback) if profile else []
+    history=BridgeHistory(history_path)
+    candidates=fallback
+    if profile:
+        own=history.available(profile,own,personal=True)
+        fallback=history.available(profile,fallback)
+    ranked = history.rank(profile, fallback) if profile else []
     ranked_set = set(ranked)
     # Keep custom and unmeasured batches in their established order. A proven
     # downloaded bridge can be used individually so Tor actually tries it first.
@@ -223,7 +232,7 @@ def bridge_plan(custom, bundled, options, history_path):
         return [[]], []
     if not batches:
         raise ValueError("No Tor bridges match the configured transport policy")
-    return batches, fallback
+    return batches, candidates
 
 
 def tor_config(runtime, state, bridges, lyrebird, geoip, updated=None, transport_proxy=None,
@@ -870,6 +879,17 @@ def notify_systemd(address, payload):
         connection.sendto(payload, address)
 
 
+def publish_status(address, previous, label):
+    """Retry failed status notifications without taking down a working tunnel."""
+    if not address or previous == label:
+        return previous
+    try:
+        notify_systemd(address, ("STATUS=" + label).encode())
+    except OSError:
+        return previous
+    return label
+
+
 def run():
     stopping = False
 
@@ -961,7 +981,7 @@ def run():
     own = set(bridge_lines(custom))
     refresh = downloaded_bridge_reader(updated, own, policy)
     checks = BridgeChecks(history_path, policy, candidates, f"socks5h://localhost{runtime / 'tor.sock'}", probe,
-                          custom=own, refresh=refresh,
+                          custom=own, refresh=refresh, custom_path=bridges if proxy else None,
                           reject_transport=(lambda: reject_vless_trial(vless_feed)) if vless_feed else None)
     recovery_updater = None
     configure_exit_tests(pin, checks, runtime, start_probe, render_probe)
@@ -1048,10 +1068,7 @@ def run():
             if optional and needs_tor and tor_child.poll() is not None:
                 needs_tor = False
             if not needs_tor:
-                label = resources.profile_status(profile_dir)
-                if notify_socket and label != published:
-                    notify_systemd(notify_socket, ("STATUS=Маршрут · " + label).encode())
-                    published = label
+                published = publish_status(notify_socket, published, "Маршрут · " + resources.profile_status(profile_dir))
                 time.sleep(1)
                 continue
             now = time.monotonic()
@@ -1064,19 +1081,16 @@ def run():
                 revision = 0
             ready = progress >= 100 and checks.profile and checks.outage is None and not checks.failures
             ready = ready and (not pin.fixed or pin.current != PENDING)
-            label = monitor.tick((checks.epoch, revision, pin.current, routes.active) if ready and not profile_dir else None, now)
-            label = ("Фикс. · " if pin.fixed else "Авто · ") + (label or pin.error or "нет связи · N сменить")
-            if pin.error and pin.error not in label:
-                label += " | " + pin.error
-            label += f" [probes={pin.count},{pin.interval_seconds // 60}]"
             if profile_dir:
-                label = resources.profile_status(profile_dir)
-            if notify_socket and label != published:
-                try:
-                    notify_systemd(notify_socket, (("STATUS=Маршрут · " if profile_dir else "STATUS=Tor · ") + (label or "ожидание")).encode())
-                    published = label
-                except OSError:
-                    pass
+                label = "Маршрут · " + resources.profile_status(profile_dir)
+            else:
+                route = (checks.epoch, revision, pin.current, routes.active) if ready else None
+                label = monitor.tick(route, now)
+                label = "Tor · " + ("Фикс. · " if pin.fixed else "Авто · ") + (label or pin.error or "нет связи · N сменить")
+                if pin.error and pin.error not in label:
+                    label += " | " + pin.error
+                label += f" [ready={int(bool(ready))}] [probes={pin.count},{pin.interval_seconds // 60}]"
+            published = publish_status(notify_socket, published, label)
             if unhealthy and checks.needs_reset():
                 if optional:
                     needs_tor = False

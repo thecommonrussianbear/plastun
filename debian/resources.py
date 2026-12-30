@@ -118,6 +118,9 @@ def settings(path):
 
 DEFAULTS = {**DEFAULTS, "automatic_updates":True}
 from shared_policy import MODE_LABELS, STRATEGY_LABELS
+def type_label(mode):
+    return "Tor" if mode=="tor" else "VPN"
+
 MODES = tuple(MODE_LABELS)
 STRATEGIES = tuple(STRATEGY_LABELS)
 PROFILE_KEYS = {"profile_mode","strategy","preview_enabled","proxy_links","imported_links","route_rules","refresh_minutes","automatic_updates"}
@@ -133,7 +136,7 @@ def requires_tor(policy):
 
 
 def tor_preview_allowed(policy):
-    return (policy.get("profile_mode") in ("tor","mixed") and policy.get("preview_enabled",True)
+    return (policy.get("profile_mode") in ("tor","auto") and policy.get("preview_enabled",True)
             and not policy.get("strict_privacy") and not policy.get("whitelist"))
 
 
@@ -144,17 +147,19 @@ def profile_options(policy,folder,preview=False):
     return dict(type="plastun-profiles",tag="profiles",dir=str(folder.resolve()),mode=mode,
                 country=policy.get("exit_country","").upper(),strategy=policy.get("strategy","auto"),
                 links=policy.get("proxy_links",[]),imported=policy.get("imported_links",[]),
-                rules=policy.get("route_rules",[]),interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
+                rules=[r for r in policy.get("route_rules",[]) if r!="pin:tor"],interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
 
 
 def profile_status(folder):
     try:
         row=json.loads((folder/"route.json").read_text(encoding="utf-8"))
         if not row.get("Protocol"):
-            return "Проверка серверов…"
+            return "Подключение…"
+        if not row.get("IP"):
+            return f"{row['Protocol'].upper()} | IP уточняется…"
         return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}"
     except (OSError,ValueError,KeyError,AttributeError):
-        return "Проверка серверов…"
+        return "Подключение…"
 
 
 def public_archive(directory,policy):
@@ -198,7 +203,8 @@ def merge_import(existing,path):
 
 
 def validate_profiles(value):
-    if value.setdefault("profile_mode","mixed") not in MODES or value.setdefault("strategy","auto") not in STRATEGIES:
+    if value.get("profile_mode")=="mixed":value["profile_mode"]="auto"
+    if value.setdefault("profile_mode","auto") not in MODES or value.setdefault("strategy","auto") not in STRATEGIES:
         raise ValueError("Неверный режим")
     if type(value.setdefault("refresh_minutes",60)) is not int or not 5<=value["refresh_minutes"]<=1440:
         raise ValueError("Введите 5–1440 минут")

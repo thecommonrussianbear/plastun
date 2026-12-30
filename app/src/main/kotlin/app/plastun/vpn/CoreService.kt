@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import app.plastun.BuildConfig
 import app.plastun.tor.ExitRotation
 import app.plastun.tor.ExitPin
+import app.plastun.tor.TorSwitch
 import app.plastun.ComponentInfo
 import app.plastun.MainActivity
 import app.plastun.R
@@ -112,7 +113,6 @@ class CoreService : VpnService() {
     )
 
     @Volatile private var profileMode = "tor"
-    @Volatile private var optionalTor = false
     private val privateRouting get() = connectOptions?.strictPrivacy == true
 
     /** Settings applied at the start of the current Tor connection. */
@@ -188,13 +188,7 @@ class CoreService : VpnService() {
     }
 
     private suspend fun activateExit(selection: ExitPin, id: String, fallback: Boolean): Boolean {
-        if (phase.finishing || !tor.pinExit(id)) return false
-        try {
-            selection.save(id, fallback)
-        } catch (e: IOException) {
-            tor.pinExit(selection.current)
-            throw e
-        }
+        if (phase.finishing || !TorSwitch.activate(selection,id,fallback,tor::pinExit)) return false
         clearExit()
         return true
     }
@@ -490,12 +484,10 @@ class CoreService : VpnService() {
 
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
                 val profile = if (privateRouting) null else app.plastun.core.ProxyProfiles.load(paths.settings)
-                profileMode = profile?.optString("mode","mixed") ?: "tor"
+                profileMode = profile?.optString("mode","auto") ?: "tor"
                 val torApps = appRules.packages(AppRules.Mode.TOR).isNotEmpty()
-                optionalTor = profile != null && app.plastun.core.ProxyProfiles.canSkipTor(profile,torApps)
-                var needsTor = profileMode == "tor" || profileMode == "mixed" || torApps
+                val needsTor = app.plastun.core.ProxyProfiles.needsTor(profileMode,torApps)
                 whitelist = if (needsTor && whitelistMode) loadWhitelist() else emptyList()
-                if (optionalTor && whitelistMode && whitelist.isEmpty()) needsTor = false
                 if (needsTor && whitelistMode) {
                     check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
                     publishWhitelistFeed(whitelist)
@@ -503,7 +495,6 @@ class CoreService : VpnService() {
                 monitor.start()
                 withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
                 val batches = if (needsTor) loadBridgeBatches(snapshot) else emptyList()
-                if (optionalTor && batches.isEmpty()) needsTor=false
                 check(!needsTor || batches.isNotEmpty()) {
                     when {
                         snapshot.customBridgesOnly -> "включено «только свои мосты», но своих мостов нет"
@@ -547,7 +538,7 @@ class CoreService : VpnService() {
                 onNetworkChanged()
 
                 if (profileMode != "tor") launch { profileLoop() }
-                if (needsTor) try {
+                if (needsTor) {
                     paths.torSocks.delete()
                     routeFile.delete()
                     paths.torDaemonLog.delete()
@@ -582,10 +573,6 @@ class CoreService : VpnService() {
                     launch { bridgeWatchdog() }
                     launch { bridgeHealthLoop(transports, exitCountry) }
                     launch(Dispatchers.IO) { routeLoop() }
-                } catch (failure: Exception) {
-                    if (!optionalTor || failure is kotlinx.coroutines.CancellationException || phase.finishing) throw failure
-                    tor.logError("MIXED: keeping proxy routes after Tor failure")
-                    runCatching { lyrebird?.stop() }
                 }
                 launch { resourceLoop() }
                 launch { speedLoop() }
@@ -717,6 +704,7 @@ class CoreService : VpnService() {
 
     private val probeHistory by lazy { BridgeProbeHistory(paths.settings.resolve("bridge-probe-history.json")) }
     private var probeCandidates: List<Bridge> = emptyList()
+    private var personalCandidates: Set<Bridge> = emptySet()
 
     private fun bridgeProfile(): String? {
         if (monitor.currentNetwork == null || monitor.captivePortal) return null
@@ -833,12 +821,22 @@ class CoreService : VpnService() {
                 measurement = null
                 if (job.isCancelled || !adaptiveBridges || failures != 0) continue
                 val (candidate, sample) = job.await()
+                if(sample==null && !BridgeProbe.healthy(paths.torSocks,fresh=true,stillCurrent=stillCurrent))continue
                 bridgeLock.withLock {
                     if (!stillCurrent() || candidate !in probeCandidates ||
                         bridgeBatches.getOrNull(batchIndex) != activeBatch) return@withLock
+                    if(sample==null && (recovery.recovering || !tor.state.value.ready))return@withLock
                     probeHistory.record(profile, candidate, sample?.elapsedMs)
+                    if(sample==null && probeHistory.available(profile,listOf(candidate),true).isEmpty()){
+                        val custom=CustomBridges(paths)
+                        val text=custom.text()
+                        val kept=text.lines().filterNot{Bridge.parse(it)==candidate}
+                        if(kept.size!=text.lines().size && custom.text()==text){
+                            runCatching{custom.save(kept.joinToString("\n"))}.onSuccess{probeCandidates=probeCandidates-candidate}
+                        }
+                    }
                     if (sample?.faster == true && activeBatch != null &&
-                        batchIndex >= customBatchCount && promoteBridge(candidate)) {
+                        (batchIndex >= customBatchCount || candidate in personalCandidates) && promoteBridge(candidate)) {
                         probation = listOf(candidate) to activeBatch
                         nextPromotion = SystemClock.elapsedRealtime() + SharedPolicy.BRIDGE_PROMOTION_COOLDOWN * 1000L
                     }
@@ -855,12 +853,12 @@ class CoreService : VpnService() {
                 val candidate = probeHistory.next(profile, candidates) ?: continue
                 measurement = scope.async {
                     val sample = try {
-                        probe.measure(candidate, transports, paths.torSocks.takeIf { mayPromote }, stillCurrent)
+                        probe.measure(candidate, transports, paths.torSocks.takeIf { mayPromote || (candidate in personalCandidates && now >= nextPromotion) }, stillCurrent)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         tor.logError("bridge probe unavailable: ${e.javaClass.simpleName}")
-                        null
+                        throw CancellationException("bridge probe unavailable")
                     }
                     candidate to sample
                 }
@@ -883,12 +881,10 @@ class CoreService : VpnService() {
 
     /** The previous set is the first fallback if the newly selected bridge stops working. */
     private suspend fun promoteBridge(candidate: Bridge): Boolean {
-        val chosen = listOf(candidate)
-        if (bridgeBatches.getOrNull(batchIndex) == chosen || !tor.setBridges(chosen)) return false
-        val before = bridgeBatches.take(batchIndex).filterNot { it == chosen }
-        val after = bridgeBatches.drop(batchIndex).filterNot { it == chosen }
-        bridgeBatches = before + listOf(chosen) + after
-        batchIndex = before.size
+        val (updated,index)=TorSwitch.promote(bridgeBatches,batchIndex,candidate,tor::setBridges) ?: return false
+        bridgeBatches=updated
+        batchIndex=index
+        customBatchCount=bridgeBatches.takeWhile { it.isNotEmpty() && it.all { b -> b in personalCandidates } }.size
         status.update { it.copy(detail = batchLabel(batchIndex, bridgeBatches.size)) }
         tor.note("checking the candidate on the live route; fresh circuits requested: ${tor.newIdentity()}")
         return true
@@ -916,20 +912,23 @@ class CoreService : VpnService() {
      */
     private fun loadBridgeBatches(snapshot: Options.Snapshot = options.snapshot()): List<List<Bridge>> {
         fun usable(b: Bridge) = (!privateRouting && whitelist.isEmpty()) || !b.isVanilla
-        val own = CustomBridges(paths).bridges().filter(::usable)
+        val personal = CustomBridges(paths).bridges().filter(::usable)
+        val profile=if(snapshot.adaptiveBridges)bridgeProfile() else null
+        val own=probeHistory.available(profile,personal,true)
         // Explicit user order always wins over learned statistics.
+        personalCandidates=own.toSet()
         val ownBatches = BridgeSelector.batches(own)
         customBatchCount = ownBatches.size
         if (snapshot.customBridgesOnly) {
-            probeCandidates = emptyList()
+            probeCandidates = own
             return ownBatches
         }
         val downloaded = Bridge.parseAll(paths.resource(BundledResources.BRIDGES).readText())
             .filter { usable(it) && it !in own }
-        probeCandidates = downloaded
+        probeCandidates = (own+downloaded).distinct()
         val ranked = if (snapshot.adaptiveBridges) probeHistory.ranked(bridgeProfile(), downloaded) else emptyList()
         val rankedSet = ranked.toSet()
-        val remaining = BridgeSelector.batches(downloaded.filterNot { it in rankedSet })
+        val remaining = BridgeSelector.batches(probeHistory.available(profile,downloaded).filterNot { it in rankedSet })
         val downloadedBatches = bridgeStats.prioritize(remaining, snapshot.adaptiveBridges)
         return ownBatches + ranked.map { listOf(it) } + downloadedBatches
     }
@@ -1164,7 +1163,6 @@ class CoreService : VpnService() {
     private var restartAfterExit = false
 
     private fun onTorDied() {
-        if (optionalTor) { tor.logError("MIXED: Tor unavailable"); return }
         val now = System.currentTimeMillis()
         if (now - options.lastAutoRestart < AUTO_RESTART_MIN_MS) {
             // It died again right after a restart: do not loop, show the error.
@@ -1203,16 +1201,18 @@ class CoreService : VpnService() {
         val power = getSystemService(android.os.PowerManager::class.java)
         while (phase.vpnUp) {
             val label = withContext(Dispatchers.IO) {
+                runCatching{app.plastun.core.ProxyProfiles.prunePersonal(paths.settings,requireNotNull(file.parentFile))}
                 runCatching {
                     val r = org.json.JSONObject(file.readText())
                     require(r.getString("Protocol").isNotEmpty())
-                    "${r.getString("Protocol").uppercase()} · ${r.getString("Country")} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
+                    if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
+                    else "${r.getString("Protocol").uppercase()} · ${r.getString("Country")} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
                 }.getOrDefault("")
             }
             if (label.isNotEmpty() && phase == CorePhase.CONNECTING) dispatch(CoreEvent.TorReady)
             if (label.isEmpty() && phase == CorePhase.CONNECTED) dispatch(CoreEvent.TorLost)
-            status.update { it.copy(torSummary=label.ifEmpty { "Проверка серверов…" },torBootstrap=if (label.isEmpty()) 0 else 100) }
-            delay(if (power.isInteractive || phase != CorePhase.CONNECTED) 1000L else 5000L)
+            status.update { it.copy(torSummary=label.ifEmpty { "Подключение…" },torBootstrap=if (label.isEmpty()) 0 else 100) }
+            delay(if (phase == CorePhase.CONNECTING) 200L else if (power.isInteractive) 1000L else 5000L)
         }
     }
 

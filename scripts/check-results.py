@@ -8,37 +8,53 @@ TITLES={
     "android35":"Android 15 · API 35",
     "version":"Исходники и совместимость", "apk":"Android ARM", "deb":"Linux DEB и AppImage",
     "windows":"Windows x64", "linux-packages":"RPM и Flatpak", "systemd":"Linux · служба systemd",
-    "e2e-apks":"Android x86_64", "e2e":"Эмулятор Android", "bundle":"Общий архив сборок"
+    "e2e-apks":"Android x86_64", "e2e":"Android 14 · API 34", "bundle":"Общий архив сборок"
 }
+SWITCHES=("vpn_failover","vpn_gain","tor_bridge","tor_exit")
 LABELS={
+    "vpn_failover":"VPN · обрыв и переход на самый быстрый резерв в выбранной стране",
+    "vpn_gain":"VPN · сохранение при +9,9%, смена при +10% и выбор страны",
+    "tor_bridge":"Tor · смена моста и сохранение резерва",
+    "tor_exit":"Tor · смена выходной ноды по измерениям",
+    "android_rules":"Правила Android · DNS, IPv4/IPv6 и UDP на ядре Linux",
+    "native_win":"Go vet, тесты ядра и рейтинг 20 000 серверов",
+    "service_restart":"systemd · запуск, блокировки и восстановление после аварии",
+    "tun_restart":"TUN · обмен данными, аварийное завершение и повторный запуск",
+    "routing_live":"Передача пакетов · DNS, IPv4/IPv6, блокировка UDP и восстановление",
+    "android_screen":"HTTPS через VPN с выключенным экраном",
     "resources":"Доступность источников", "signatures":"Состав APK и подписи", "signed":"Ключ релизной подписи",
     "feeds":"Доступность и содержимое публичных списков",
     "endurance":"Длительная работа ядра, память и открытые дескрипторы",
     "android_handoff":"Переход Wi-Fi → мобильная сеть → Wi-Fi с VPN",
     "combinations":"Все режимы и стратегии в TUN и прокси",
-    "native":"Go vet, тесты и гонки", "desktop":"Окно, поиск страны, выбор и смена маршрута",
+    "native":"Go vet, тесты, гонки и рейтинг 20 000 серверов", "desktop":"Окно, поиск страны, выбор и смена маршрута",
     "tor_preview":"Страны Tor до подключения", "mixed_live":"Внешний HTTPS через MIXED",
     "quic":"20 локальных пар клиент–сервер", "transports":"Конфигурации транспортов",
     "tray":"Меню и автозапуск", "duplicate":"Запуск EXE и отказ второго экземпляра",
-    "recovery":"Восстановление прокси", "scale":"Импорт 10 000 адресов", "flatpak":"Запуск Flatpak",
+    "recovery":"Восстановление прокси", "scale":"Импорт 20 000 адресов", "flatpak":"Запуск Flatpak",
     "android_ui":"Поиск страны и сохранение настроек", "android_idle":"Сон, пробуждение и планировщик",
     "android_preview":"Предварительная проверка Tor", "android_vpn":"VPN, маршрутизация и восстановление"
 }
 STATE={"success":"Пройдено","failure":"Ошибка","skipped":"Пропущено","cancelled":"Отменено",
        "true":"Есть","false":"Нет","":"Нет результата"}
-ADVISORY={"feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview"}
+ADVISORY={"android_screen","feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview"}
 
 
+ANDROID = SWITCHES + ("android_ui", "android_idle", "android_preview", "android_handoff", "android_vpn", "android_screen")
 EXPECTED = {
-    "core-linux": ("native",),
+    "core-linux": ("native",)+SWITCHES, "core-windows": ("native_win",)+SWITCHES,
+    "systemd": ("service_restart","tun_restart"), "bundle": ("android_rules",),
     "soak-linux": ("endurance",), "soak-windows": ("endurance",),
     "apk": ("signatures", "resources"),
-    "deb": ("combinations", "feeds", "scale", "desktop", "quic", "transports", "tor_preview", "resources", "mixed_live"),
-    "windows": ("combinations", "feeds", "scale", "desktop", "quic", "transports", "tray", "duplicate", "recovery", "tor_preview", "mixed_live"),
+    "deb": ("routing_live", "combinations", "feeds", "scale", "desktop", "quic", "transports", "tor_preview", "resources", "mixed_live"),
+    "windows": ("routing_live","tun_restart","combinations", "feeds", "scale", "desktop", "quic", "transports", "tray", "duplicate", "recovery", "tor_preview", "mixed_live"),
     "linux-packages": ("flatpak",),
-    "e2e": ("android_ui", "android_idle", "android_preview", "android_handoff", "android_vpn"),
-    "android35": ("android_ui", "android_idle"),
+    "e2e": ANDROID, "android35": ANDROID,
 }
+
+
+COLD = {"systemd": "Linux · TUN", "windows": "Windows · TUN",
+        "e2e": "Android 14 · VPN", "android35": "Android 15 · VPN"}
 
 
 def report(jobs, strict, public):
@@ -65,7 +81,29 @@ def report(jobs, strict, public):
             if key=="android_vpn" and not public:required=False
             if required and status!="success" and (not advisory or strict):
                 failed.append(job+"/"+key)
-    summary+=["","Внешние пробы Tor и MIXED "+("включены." if public else "выключены."),
+    summary += ["", "Переключения проверяются на заданных измерениях и отказах. Ответы Tor имитируются. Android выполняет сценарии на эмуляторах.", "", "## Первый запуск VPN с пустым кэшем", "",
+                "| Платформа | VPN · первый HTTPS | HTTPS через Tor | Без Tor · первый HTTPS |",
+                "|---|---:|---|---:|"]
+    for job, title in COLD.items():
+        outputs = jobs.get(job, {}).get("outputs") or {}
+        def timing(key):
+            if not public:
+                return "Пропущено"
+            ms = str(outputs.get(key+"_ms", ""))
+            valid = ms.isascii() and ms.isdigit() and len(ms) <= 6 and 0 < int(ms) <= 150000
+            ok = outputs.get(key+"_start") == "success"
+            if strict and not (valid and ok):
+                failed.append(job+"/"+key+"_start")
+            if valid and (ok or key == "mixed"):
+                return f"{int(ms)/1000:.3f} с"
+            return "Нет замера"
+        normal = timing("mixed")
+        tor = "Пропущено" if not public else (
+            "Подтверждён" if outputs.get("mixed_start") == "success" else "Не подтверждён")
+        offline = timing("cold")
+        summary.append(f"| {title} | {normal} | {tor} | {offline} |")
+    summary += ["", "Первый HTTPS через VPN — до 150 с. Tor стартует без прогрева, проверяется в отдельном сеансе до 480 с с момента подключения. Установка не входит в замер."]
+    summary+=["","Внешние пробы Tor и VPN "+("включены." if public else "выключены."),
               "Строгая проверка дополнительных результатов "+("включена." if strict else "выключена."),
               "Тесты на эмуляторе и виртуальных машинах не подтверждают работу на каждом физическом устройстве или в каждой сети."]
     if failed:summary+=["","Обязательные проверки без успешного результата — "+", ".join(failed)]
