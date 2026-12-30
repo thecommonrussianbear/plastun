@@ -20,8 +20,8 @@ class ManualBuildTests(unittest.TestCase):
         return ci["report"](self.jobs,strict,public)[1]
 
     def test_switch_checks_required_even_offline(self):
-        for job in ("core-linux","core-windows","e2e","android35"):
-            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_gain","tor_bridge","tor_exit"):
+        for job in ("core-linux","core-windows","e2e","android35","android37"):
+            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit"):
                 outputs=self.jobs[job]["outputs"]
                 self.assertEqual("success",outputs.pop(key))
                 self.assertEqual([job+"/"+key],self.failures(False,False))
@@ -33,7 +33,7 @@ class ManualBuildTests(unittest.TestCase):
     def test_cold_start(self):
         summary, failures = ci["report"](self.jobs,True,True)
         self.assertEqual([],failures)
-        self.assertEqual(4,summary.count("1.234 с"))
+        self.assertEqual(5,summary.count("1.234 с"))
         for ms in ("", "0", "-1", "150001", "1|oops", "NaN"):
             self.jobs["android35"]["outputs"]["mixed_ms"]=ms
             self.assertEqual(["android35/mixed_start"],self.failures(True))
@@ -43,8 +43,8 @@ class ManualBuildTests(unittest.TestCase):
         self.assertEqual([],self.failures(False))
         summary,_ = ci["report"](self.jobs,True,True)
         self.assertIn("1.234 с | Не подтверждён",summary)
-        self.assertEqual(4,summary.count("2.345 с"))
-        for job in ("e2e", "android35"):
+        self.assertEqual(5,summary.count("2.345 с"))
+        for job in ("e2e", "android35", "android37"):
             self.jobs[job]["outputs"]["cold_start"]="failure"
             self.assertIn(job+"/cold_start", self.failures(True))
             self.assertEqual([], self.failures(True,False))
@@ -63,8 +63,8 @@ class ManualBuildTests(unittest.TestCase):
                 original=outputs.pop(key)
                 self.assertIn(job+"/"+key,self.failures(False,False))
                 outputs[key]=original
-        for job in ("e2e","android35"):
-            for key in ("android_screen","android_handoff","android_preview","android_vpn"):
+        for job in ("e2e","android35","android37"):
+            for key in ("android_endurance","android_screen","android_handoff","android_preview","android_vpn"):
                 outputs=self.jobs[job]["outputs"]
                 outputs[key]="skipped"
                 self.assertIn(job+"/"+key,self.failures(True))
@@ -118,6 +118,8 @@ class ManualBuildTests(unittest.TestCase):
         self.assertEqual(y.count("scripts/check-matrix.py"),2)
         self.assertEqual(y.count("scripts/check-bundle.py"),1)
         self.assertIn("api-level: 35",y)
+        self.assertIn("api-level: 37",y)
+        self.assertEqual(ci["EXPECTED"]["e2e"],ci["EXPECTED"]["android37"])
         self.assertIn("sha256sum --strict -c SHA256SUMS.release",y)
         self.jobs["android35"]["outputs"].update({"android_idle":"failure"})
         self.jobs["windows"]["outputs"].update({"combinations":"skipped"})

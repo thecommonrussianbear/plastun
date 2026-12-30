@@ -179,6 +179,8 @@ def profile_progress(folder, connected=False):
             counts=progress_text(data)
             if connected:
                 return f" · Обход №{data.get('Pass',1)} · {counts}" if total else ""
+            if data.get("Loading") and checked == total:
+                return "Загрузка списков VPN…" if not total else counts+" · Загрузка списков VPN…"
             if not total:
                 return "Нет серверов VPN. Обновите списки или добавьте сервер."
             if checked==total:
@@ -193,6 +195,8 @@ def profile_status(folder):
     try:
         row=json.loads((folder/"route.json").read_text(encoding="utf-8"))
         if not row.get("Protocol"):
+            if row.get("Recovering"):
+                return "Восстановление соединения"+profile_progress(folder,True)
             return profile_progress(folder)
         if not row.get("IP"):
             return f"{row['Protocol'].upper()} | IP уточняется…" + profile_progress(folder,True)

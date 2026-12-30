@@ -309,9 +309,6 @@ private fun HomeScreen(status: CoreStatus) {
                         val label = status.exitLabel.ifEmpty { "проверяем…" }
                         Text("Выход Tor (${if (status.fixedExit) "фикс." else "авто"}) · $label", style = MaterialTheme.typography.bodyMedium)
                     }
-                    if (status.phase == CorePhase.CONNECTING) {
-                        Text("> российские сайты уже работают, проверяем маршрут", style = MaterialTheme.typography.bodySmall)
-                    }
                     if (status.detail.isNotEmpty() && !status.connected) {
                         Text("> ${status.detail}", style = MaterialTheme.typography.bodySmall)
                     }

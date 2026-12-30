@@ -1200,12 +1200,13 @@ class CoreService : VpnService() {
         val file = java.io.File(paths.singBox,"profiles/route.json")
         val power = getSystemService(android.os.PowerManager::class.java)
         var readErrors = 0
+        var restoring = false
         while (phase.vpnUp) {
             val snapshot = withContext(Dispatchers.IO) {
                 runCatching{app.plastun.core.ProxyProfiles.prunePersonal(paths.settings,requireNotNull(file.parentFile))}
                 runCatching {
                     val r = org.json.JSONObject(file.readText())
-                    if (r.getString("Protocol").isEmpty()) return@runCatching ""
+                    if (r.getString("Protocol").isEmpty()) return@runCatching if (r.optBoolean("Recovering")) "RECOVERING" else ""
                     if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
                     else "${r.getString("Protocol").uppercase()} · ${r.optString("Country").ifBlank { "Страна не определена" }} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
                 }.getOrNull()
@@ -1217,7 +1218,9 @@ class CoreService : VpnService() {
                 }
                 tor.note("VPN: не удалось прочитать состояние маршрута")
             } else readErrors = 0
-            val label = snapshot.orEmpty()
+            if (snapshot == "RECOVERING" || phase == CorePhase.CONNECTED && snapshot.isNullOrEmpty()) restoring = true
+            val label = snapshot.orEmpty().takeUnless { it == "RECOVERING" }.orEmpty()
+            if (label.isNotEmpty()) restoring = false
             val progress = withContext(Dispatchers.IO) {
                 runCatching {
                     val data = org.json.JSONObject(java.io.File(file.parentFile, "progress.json").readText())
@@ -1227,6 +1230,7 @@ class CoreService : VpnService() {
                     when {
                         label.isNotEmpty() && total > 0 -> "$label\nОбход №${data.optInt("Pass",1)} · $counts"
                         label.isNotEmpty() -> label
+                        data.optBoolean("Loading") && checked == total -> if (total == 0) "Загрузка списков VPN…" else "$counts · Загрузка списков VPN…"
                         total == 0 -> "Нет серверов VPN. Обновите списки или добавьте сервер."
                         checked >= total -> "Подходящий VPN не найден. Повторяем проверку…\n$counts"
                         else -> counts
@@ -1238,7 +1242,8 @@ class CoreService : VpnService() {
                 if (snapshot != null) tor.note("VPN: потерян активный маршрут, поиск замены. Туннель остаётся включён.")
                 dispatch(CoreEvent.VpnLost)
             }
-            status.update { it.copy(torSummary=progress,torBootstrap=if (label.isEmpty()) 0 else 100) }
+            val summary = if (restoring) "Восстановление соединения\n$progress" else progress
+            status.update { it.copy(torSummary=summary,torBootstrap=if (label.isEmpty()) 0 else 100) }
             delay(if (phase == CorePhase.CONNECTING) 200L else if (power.isInteractive) 1000L else 5000L)
         }
     }

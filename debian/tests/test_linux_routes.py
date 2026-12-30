@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import socket
 from tempfile import TemporaryDirectory
 import unittest
@@ -61,6 +62,8 @@ class RouteTests(unittest.TestCase):
             try:
                 s = socket.socket(socket.AF_UNIX)
             except PermissionError:
+                if os.getenv("GITHUB_ACTIONS") == "true":
+                    raise
                 self.skipTest("AF_UNIX blocked by sandbox")
             self.addCleanup(s.close)
             s.settimeout(1)

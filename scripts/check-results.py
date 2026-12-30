@@ -5,18 +5,20 @@ import os
 TITLES={
     "core-linux":"Ядро Linux", "core-windows":"Ядро Windows",
     "soak-linux":"Нагрузка Linux", "soak-windows":"Нагрузка Windows",
-    "android35":"Android 15 · API 35",
+    "android35":"Android 15 · API 35", "android37":"Android 17 · API 37",
     "version":"Исходники и совместимость", "apk":"Android ARM", "deb":"Linux DEB и AppImage",
     "windows":"Windows x64", "linux-packages":"RPM и Flatpak", "systemd":"Linux · служба systemd",
     "e2e-apks":"Android x86_64", "e2e":"Android 14 · API 34", "bundle":"Общий архив сборок"
 }
-SWITCHES=("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_gain","tor_bridge","tor_exit")
+SWITCHES=("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit")
 LABELS={
     "vpn_failover":"VPN · обрыв и переход на самый быстрый резерв в выбранной стране",
     "vpn_reconnect":"VPN · восстановление передачи данных с готовым резервом и без него",
     "vpn_sweep":"VPN · непрерывный обход при смене сервера",
     "vpn_countries":"VPN · страны по мере проверки",
     "vpn_geo_outage":"VPN · отказ геосервисов, локальный GeoIP и ограничение страны",
+    "vpn_dead_prefix":"VPN · 100 недоступных серверов перед рабочим",
+    "vpn_real_traffic":"VPN · VLESS и HTTPS, массовые EOF и восстановление",
     "vpn_gain":"VPN · сохранение при +9,9%, смена при +10% и выбор страны",
     "tor_bridge":"Tor · смена моста и сохранение резерва",
     "tor_exit":"Tor · смена выходной ноды по измерениям",
@@ -25,6 +27,7 @@ LABELS={
     "service_restart":"systemd · запуск, блокировки и восстановление после аварии",
     "tun_restart":"TUN · обмен данными, аварийное завершение и повторный запуск",
     "routing_live":"Передача пакетов · DNS, IPv4/IPv6, блокировка UDP и восстановление",
+    "android_endurance":"VPN в фоне · процесс, память, обход и повторный HTTPS",
     "android_screen":"HTTPS через VPN с выключенным экраном",
     "resources":"Доступность источников", "signatures":"Состав APK и подписи", "signed":"Ключ релизной подписи",
     "feeds":"Доступность и содержимое публичных списков",
@@ -41,10 +44,10 @@ LABELS={
 }
 STATE={"success":"Пройдено","failure":"Ошибка","skipped":"Пропущено","cancelled":"Отменено",
        "true":"Есть","false":"Нет","":"Нет результата"}
-ADVISORY={"android_screen","feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview"}
+ADVISORY={"android_endurance","android_screen","feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview"}
 
 
-ANDROID = SWITCHES + ("android_ui", "android_idle", "android_preview", "android_handoff", "android_vpn", "android_screen")
+ANDROID = SWITCHES + ("android_ui", "android_idle", "android_preview", "android_handoff", "android_vpn", "android_screen", "android_endurance")
 EXPECTED = {
     "core-linux": ("native",)+SWITCHES, "core-windows": ("native_win",)+SWITCHES,
     "systemd": ("service_restart","tun_restart"), "bundle": ("android_rules",),
@@ -53,12 +56,12 @@ EXPECTED = {
     "deb": ("routing_live", "combinations", "feeds", "scale", "desktop", "quic", "transports", "tor_preview", "resources", "mixed_live"),
     "windows": ("routing_live","tun_restart","combinations", "feeds", "scale", "desktop", "quic", "transports", "tray", "duplicate", "recovery", "tor_preview", "mixed_live"),
     "linux-packages": ("flatpak",),
-    "e2e": ANDROID, "android35": ANDROID,
+    "e2e": ANDROID, "android35": ANDROID, "android37": ANDROID,
 }
 
 
 COLD = {"systemd": "Linux · TUN", "windows": "Windows · TUN",
-        "e2e": "Android 14 · VPN", "android35": "Android 15 · VPN"}
+        "e2e": "Android 14 · VPN", "android35": "Android 15 · VPN", "android37": "Android 17 · VPN"}
 
 
 def report(jobs, strict, public):

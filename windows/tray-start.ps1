@@ -36,6 +36,10 @@ try {
     $proc = Start-Process -FilePath $exe -ArgumentList ($command.Substring($exe.Length + 3)) -PassThru
     Start-Sleep 10
     if ($proc.HasExited) { throw "Packaged autostart after forced exit failed" }
+    # A stale lock file alone is not proof of a working instance.
+    $second = Start-Process -FilePath $exe -ArgumentList "--tray" -PassThru
+    if (-not $second.WaitForExit(60000)) { throw "Duplicate after recovery remained active" }
+    if ($second.ExitCode -eq 0 -or $proc.HasExited) { throw "Autostart lost instance ownership" }
     if (Test-Path (Join-Path $data "proxy-backup.json")) { throw "Autostart changed proxy" }
     Write-Output "Packaged tray launch, duplicate rejection and autostart recovery passed"
 } finally {

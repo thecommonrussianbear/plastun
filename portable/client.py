@@ -601,6 +601,7 @@ def terminal(screen, app,profiles):
             ready=" | IP " in route if using else app.progress>=100
             status="○ Отключено"
             if app.children:status="● Подключено" if ready else "Подключение…"
+            if route.startswith("Восстановление соединения"):status="Восстановление соединения"
             system="Системный прокси" if app.mode=="proxy" else "VPN / TUN"
             put(6,status+"   "+system,colors[2] if app.children and ready else colors[0])
             if using:

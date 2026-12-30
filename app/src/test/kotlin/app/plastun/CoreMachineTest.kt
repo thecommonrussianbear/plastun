@@ -19,6 +19,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreMachineTest {
+    @Test fun routeRecoveryKeepsTunnel(){
+        val status=CoreStatus(CONNECTING,profileMode="auto",torSummary="Восстановление соединения")
+        assertTrue(status.phase.vpnUp)
+        assertFalse(status.connected)
+        assertEquals("ВОССТАНОВЛЕНИЕ",StatusView.of(status).title)
+    }
     private val stop = CoreEvent.Stop("test")
     private val fail = CoreEvent.Fail("boom")
     private val events = listOf(

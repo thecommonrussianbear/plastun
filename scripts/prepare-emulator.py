@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 
 API = os.environ.get("PLASTUN_API", "34")
-if API not in ("34", "35"):
+if API not in ("34", "35", "37"):
     raise ValueError("Unsupported emulator API")
 IMAGE = f"system-images;android-{API};google_apis;x86_64"
 

@@ -63,6 +63,8 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual("Проверено 0/9 · Работают 0 · Стран 0 · Ошибок 0",show(9))
             self.assertIn("Нет серверов",show(0))
             self.assertEqual("Подключение…",show(0,200))
+            (root/"progress.json").write_text(json.dumps(dict(At=time.time(),Checked=0,Total=0,Loading=True)))
+            self.assertEqual("Загрузка списков VPN…", resources.profile_status(root))
 
     def test_sweep_unknown_country(self):
         data=dict(Checked=8,Total=1612,Working=3,Countries=2,Failed=5,Unknown=1)
@@ -76,6 +78,12 @@ class ProfileTests(unittest.TestCase):
                 opts=resources.profile_options({"profile_mode":"auto"},root/"profiles",preview,packaged=root/"bundle")
                 self.assertEqual(Path(opts["geoip"]),local)
                 self.assertEqual(Path(opts["geoip6"]),root/"bundle/tor/geoip6")
+
+    def test_recovery_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"route.json").write_text('{"Protocol":"","Recovering":true}')
+            self.assertEqual("Восстановление соединения",resources.profile_status(root))
 
     def test_connected_sweep_progress(self):
         import time

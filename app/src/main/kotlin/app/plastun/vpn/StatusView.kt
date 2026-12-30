@@ -27,7 +27,8 @@ data class StatusView(
             CorePhase.IDLE, CorePhase.STOPPED -> StatusView("ОТКЛЮЧЕНО", Lamp.OFF, Action.CONNECT, "Подключить", "Выкл", "Отключено")
             CorePhase.STARTING -> StatusView("ЗАПУСК", Lamp.BUSY, Action.STOP, "Отменить", "Запуск", "Запуск…")
             CorePhase.CONNECTING -> if(s.profileMode!="tor") StatusView(
-                "ПОДКЛЮЧЕНИЕ",Lamp.BUSY,Action.STOP,"Отменить","VPN","Подключение…"
+                if(s.torSummary.startsWith("Восстановление соединения")) "ВОССТАНОВЛЕНИЕ" else "ПОДКЛЮЧЕНИЕ",
+                Lamp.BUSY,Action.STOP,"Отменить","VPN",s.torSummary.ifBlank { "Подключение…" }
             ) else StatusView(
                 "TOR ${s.torBootstrap}%", Lamp.BUSY, Action.STOP, "Отменить", "Tor ${s.torBootstrap}%",
                 "Tor ${s.torBootstrap}%: ${s.torSummary}".trimEnd(':', ' '),

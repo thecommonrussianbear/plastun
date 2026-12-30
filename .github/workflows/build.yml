@@ -16,7 +16,7 @@ on:
         type: boolean
         default: true
       soak_minutes:
-        description: "Непрерывная локальная проверка ядра на Linux и Windows, минут"
+        description: "Непрерывная локальная проверка ядра на Linux, Windows и Android, минут"
         type: choice
         default: '15'
         options: ['180', '60', '15', '1']
@@ -229,6 +229,8 @@ jobs:
       vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.switches.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_dead_prefix: ${{ steps.switches.outputs.vpn_dead_prefix || 'skipped' }}
+      vpn_real_traffic: ${{ steps.switches.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -443,6 +445,8 @@ jobs:
       vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.switches.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_dead_prefix: ${{ steps.switches.outputs.vpn_dead_prefix || 'skipped' }}
+      vpn_real_traffic: ${{ steps.switches.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.switches.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.switches.outputs.tor_exit || 'skipped' }}
@@ -778,7 +782,7 @@ jobs:
 
   checks-summary:
     if: always()
-    needs: [core-linux, core-windows, soak-linux, soak-windows, version, apk, deb, windows, systemd, linux-packages, e2e-apks, e2e, android35, bundle]
+    needs: [core-linux, core-windows, soak-linux, soak-windows, version, apk, deb, windows, systemd, linux-packages, e2e-apks, e2e, android35, android37, bundle]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -921,7 +925,7 @@ jobs:
   e2e:
     needs: e2e-apks
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 330
     outputs:
       cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
       cold_ms: ${{ steps.device.outputs.cold_ms }}
@@ -932,9 +936,12 @@ jobs:
       vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
+      vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
+      android_endurance: ${{ steps.device.outputs.android_endurance || 'skipped' }}
       android_screen: ${{ steps.device.outputs.android_screen || 'skipped' }}
       android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
       android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
@@ -983,6 +990,7 @@ jobs:
 
       - name: Emulator test
         env:
+          PLASTUN_SOAK: ${{ inputs.soak_minutes }}
           PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
         uses: reactivecircus/android-emulator-runner@v2
@@ -1000,7 +1008,7 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1012,7 +1020,7 @@ jobs:
   android35:
     needs: e2e-apks
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 330
     outputs:
       cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
       cold_ms: ${{ steps.device.outputs.cold_ms }}
@@ -1023,9 +1031,12 @@ jobs:
       vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
+      vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
       tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
       tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
+      android_endurance: ${{ steps.device.outputs.android_endurance || 'skipped' }}
       android_screen: ${{ steps.device.outputs.android_screen || 'skipped' }}
       android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
       android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
@@ -1073,6 +1084,7 @@ jobs:
 
       - name: Emulator test
         env:
+          PLASTUN_SOAK: ${{ inputs.soak_minutes }}
           PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
         uses: reactivecircus/android-emulator-runner@v2
@@ -1090,11 +1102,105 @@ jobs:
         if: always()
         run: |
           if test -f e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: e2e-logs-api35
+          path: e2e-out/
+
+  android37:
+    needs: e2e-apks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    outputs:
+      cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
+      cold_ms: ${{ steps.device.outputs.cold_ms }}
+      mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
+      mixed_ms: ${{ steps.device.outputs.mixed_ms }}
+      vpn_failover: ${{ steps.device.outputs.vpn_failover || 'skipped' }}
+      vpn_reconnect: ${{ steps.device.outputs.vpn_reconnect || 'skipped' }}
+      vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
+      vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
+      vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
+      vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
+      vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
+      tor_bridge: ${{ steps.device.outputs.tor_bridge || 'skipped' }}
+      tor_exit: ${{ steps.device.outputs.tor_exit || 'skipped' }}
+      android_endurance: ${{ steps.device.outputs.android_endurance || 'skipped' }}
+      android_screen: ${{ steps.device.outputs.android_screen || 'skipped' }}
+      android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
+      android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
+      android_preview: ${{ steps.device.outputs.android_preview || 'skipped' }}
+      android_handoff: ${{ steps.device.outputs.android_handoff || 'skipped' }}
+      android_vpn: ${{ steps.device.outputs.android_vpn || 'skipped' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-apks
+          path: e2e-apks
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Resolve Android SDK path
+        id: sdk-path
+        run: echo "image=${ANDROID_HOME:?}/system-images/android-37/google_apis/x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Android system image
+        id: emulator-image
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-37-google_apis-x86_64-v1
+
+      - name: Prepare emulator SDK with retries
+        timeout-minutes: 15
+        run: |
+          PLASTUN_API=37 python3 scripts/prepare-emulator.py
+
+      - name: Save verified Android system image
+        if: steps.emulator-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-37-google_apis-x86_64-v1
+
+      - name: Emulator test
+        env:
+          PLASTUN_SOAK: ${{ inputs.soak_minutes }}
+          PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
+          PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 37
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+
+      - name: Capture individual Android outcomes even after a failure
+        id: device
+        if: always()
+        run: |
+          if test -f e2e-out/results.txt; then
+            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-logs-api37
           path: e2e-out/

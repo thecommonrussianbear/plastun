@@ -71,9 +71,17 @@ check(){
 
 check vpn_failover vpn TestFailureUsesFastestRemainingInCountry
 check vpn_reconnect vpn TestVPNReconnectTraffic
-check vpn_sweep vpn TestVPNSweepContinuity
+sweep(){
+  vpn TestVPNSweepContinuity && vpn TestDelayedSubscription
+}
+traffic(){
+  vpn TestVPNRealTraffic && vpn TestIndependentStreamFailures && vpn TestFirstConfirmedFailure
+}
+check vpn_sweep sweep
 check vpn_countries vpn TestVPNIncrementalCountries
 check vpn_geo_outage vpn TestVPNGeoOutage
+check vpn_dead_prefix vpn TestVPNDeadPrefix
+check vpn_real_traffic traffic
 check vpn_gain vpn TestAutomaticSpeedSwitch
 check tor_bridge tor tor_bridge \
   test_bridge_health.BridgeHealthTests.test_speed_comparison_uses_three_paired_rounds \
