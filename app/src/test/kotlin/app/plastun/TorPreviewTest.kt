@@ -1,0 +1,150 @@
+package app.plastun
+import app.plastun.tor.TorPreview
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.file.Files
+import java.io.File
+
+class TorPreviewTest {
+    @Test fun recheckFastestRecentExitOnConnect(){
+        val dir=Files.createTempDirectory("fastest").toFile()
+        try {
+            val rows=JSONObject()
+            val ids=listOf("a","b","c","d")
+            ids.zip(listOf(1000,10,0,100)).forEach { (id,t) ->
+                val at=System.currentTimeMillis()-if(id=="b")1900000L else 0L
+                rows.put(id,JSONObject().put("code","DE").put("ms",50).put("at",at)
+                    .put("times",org.json.JSONArray(listOf(t,t,t))))
+            }
+            File(dir,"tor-samples.json").writeText(rows.toString())
+            File(dir,"tor-pass.json").writeText(JSONObject().put("done",JSONObject().put("d","DE")).toString())
+            val calls=mutableListOf<String>()
+            TorPreview.sweep(dir,mapOf("DE" to ids),{true},{},0L,first=true,
+                deep={_,_->listOf(200L,200L,200L)}){id->calls.add(id);"DE" to 45L}
+            assertEquals(listOf("d"),calls)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun downloadBackupNeverMixesOrigins(){
+        val visits=mutableListOf<String>()
+        val samples=TorPreview.downloads { url,_ ->
+            visits.add(url)
+            if(visits.size==1)null else 12L
+        }
+        assertEquals(listOf(12L,12L,12L),samples)
+        assertEquals(4,visits.size)
+        assertEquals(1,visits.drop(1).distinct().size)
+        assertNotEquals(visits.first(),visits.last())
+        var count=0
+        assertTrue(TorPreview.downloads { _,_-> if(++count==1) 8L else null }.isEmpty())
+        assertEquals(2,count)
+    }
+
+    @Test fun backupLocation(){
+        fun reply(ip:String)=JSONObject().put("ip",ip).put("cc","nl").toString().toByteArray()
+        assertEquals("NL",TorPreview.location(reply("8.8.8.8")))
+        for(ip in listOf("localhost","127.0.0.1","fc00::1","100.64.0.1","192.168.0.1"))
+            assertNull(TorPreview.location(reply(ip)))
+    }
+
+    @Test fun searchableLiveDirectory(){
+        val data=JSONObject().put("DE",JSONObject().put("tor",4).put("http",2))
+            .put("NL",JSONObject().put("vless",15))
+        val rows=app.plastun.ui.countryChoices(data,"mixed")
+        assertEquals("",rows.first().code)
+        assertEquals("de",rows[1].code)
+        assertTrue(rows[1].matches("ГЕРМ"))
+        assertTrue(rows[1].matches(" De "))
+        assertTrue(rows[1].label().contains("TOR 4 мс"))
+        assertFalse(rows[1].label().contains("HTTP"))
+        assertEquals("nl",app.plastun.ui.countryChoices(data,"auto")[1].code)
+    }
+
+    @Test fun privacyAndModes(){
+        val data=JSONObject()
+        assertTrue(TorPreview.allowed(data,false,false))
+        assertFalse(TorPreview.allowed(data,true,false))
+        assertFalse(TorPreview.allowed(data,false,true))
+        assertFalse(TorPreview.allowed(data.put("mode","vless"),false,false))
+        assertTrue(TorPreview.allowed(data.put("mode","tor"),false,false))
+        assertFalse(TorPreview.allowed(data.put("preview_enabled",false),false,false))
+    }
+    @Test fun measuredCountryOnly(){
+        assertEquals("NL",TorPreview.location("ip=1.1.1.1\nloc=NL\n".toByteArray()))
+        assertNull(TorPreview.location("loc=not-a-country".toByteArray()))
+    }
+    @Test fun preservesOtherProtocolsAndLiveTor(){
+        val dir=Files.createTempDirectory("tor-preview").toFile()
+        try{
+            val file=File(dir,"tor-countries.json")
+            file.writeText("""{"DE":150,"NL":135}""")
+            val output=JSONObject("""{"DE":{"vless":27},"NL":{"tor":90}}""")
+            TorPreview.merge(dir,output)
+            assertEquals(150,output.getJSONObject("DE").getInt("tor"))
+            assertEquals(27,output.getJSONObject("DE").getInt("vless"))
+            assertEquals(90,output.getJSONObject("NL").getInt("tor"))
+            assertTrue(file.setLastModified(1000))
+            val expired=JSONObject()
+            TorPreview.merge(dir,expired)
+            assertEquals(0,expired.length())
+        }finally{dir.deleteRecursively()}
+    }
+
+    @Test fun sweepIncludesEveryRelayAndLateWinner(){
+        val dir=Files.createTempDirectory("tor-scan").toFile()
+        try{
+            val codes=listOf("AT","AU","BE","BG","BR","CA","CH","CZ","DE","DK","ES","FI","FR","GB","GR","HU","IT","JP","NL","NO","PL","PT","SE","US","ZA")
+            val groups=codes.associateWith{listOf(it+"1",it+"2")}
+            val calls=mutableListOf<String>()
+            val result=TorPreview.sweep(dir,groups,{true},{},0L){id->
+                calls.add(id)
+                if(id=="BG1")null else id.take(2) to if(id=="ZA2")5L else 100L
+            }
+            assertEquals(codes.size*2,calls.size)
+            assertEquals(codes.map{it+"1"},calls.take(codes.size))
+            assertEquals("ZA2",result.first())
+            assertFalse("BG1" in result)
+            val next=mutableListOf<String>()
+            TorPreview.sweep(dir,groups,{true},{},0L){id->next.add(id);null}
+            assertEquals(groups.values.flatten().toSet(),next.toSet())
+        }finally{dir.deleteRecursively()}
+    }
+    @Test fun cancelledSweepResumesWithUnvisitedCountries(){
+        val dir=Files.createTempDirectory("tor-resume").toFile()
+        try {
+            val groups=listOf("AT","DE","ZA").associateWith{listOf(it)}
+            var calls=0
+            TorPreview.sweep(dir,groups,{calls<2},{},0L){calls++;it to 10L}
+            val order=mutableListOf<String>()
+            TorPreview.sweep(dir,groups,{true},{},0L){order.add(it);it to 10L}
+            assertEquals(listOf("DE","ZA"),order)
+        }finally{dir.deleteRecursively()}
+    }
+
+    @Test fun everyWorkingExitGetsDownloadsAndSurvivesAnOutage(){
+        val dir=Files.createTempDirectory("tor-deep").toFile()
+        try{
+            val ids=(1..61).map{it.toString().padStart(3,'0')}
+            val calls=mutableListOf<String>()
+            fun scan(group:List<String>,fails:Set<String>){
+                TorPreview.sweep(dir,mapOf("DE" to group),{true},{},0L,deep={id,_->
+                    calls.add(id)
+                    if(calls.size==2)assertTrue(File(dir,"tor-live.json").isFile)
+                    listOf(10L,15L,20L)
+                }){id->if(id in fails)null else "DE" to 40L}
+            }
+            fun stored()=JSONObject(File(dir,"tor-samples.json").readText()).has(ids.first())
+            scan(ids,emptySet())
+            assertEquals(ids,calls)
+            scan(ids.drop(1),emptySet())
+            assertTrue(stored())
+            scan(ids,ids.toSet())
+            assertTrue(stored())
+            scan(ids,setOf(ids.first()))
+            assertTrue(stored())
+            scan(ids,setOf(ids.first()))
+            assertFalse(stored())
+        }finally{dir.deleteRecursively()}
+    }
+}

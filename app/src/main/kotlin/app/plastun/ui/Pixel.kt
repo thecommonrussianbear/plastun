@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -95,12 +96,12 @@ fun PixelButton(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(height)
+                .heightIn(min = height)
                 .offset(shift, shift)
                 .background(fill)
                 .border(2.dp, color)
                 .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

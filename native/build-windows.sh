@@ -13,6 +13,7 @@ git clone --depth 1 --branch "$SING_BOX_VERSION" https://github.com/SagerNet/sin
 patches="$root/patches/sing-box"
 install -D "$patches/protocol/torunix/outbound.go" "$work/sing-box/protocol/torunix/outbound.go"
 install -D "$patches/protocol/torunix/bridge_pool.go" "$work/sing-box/protocol/torunix/bridge_pool.go"
+cp "$patches"/protocol/torunix/profiles*.go "$work/sing-box/protocol/torunix/"
 git -C "$work/sing-box" apply "$patches/registry.patch"
 (
   cd "$work/sing-box"

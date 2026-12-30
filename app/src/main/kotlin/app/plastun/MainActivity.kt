@@ -24,6 +24,16 @@ class MainActivity : ComponentActivity() {
         setContent { PlastunTheme { PlastunApp() } }
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.plastun.core.ReleaseChecks.visible = true
+        app.plastun.core.ReleaseChecks.start(this)
+    }
+    override fun onStop() {
+        app.plastun.core.ReleaseChecks.visible = false
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleTestIntent(intent)

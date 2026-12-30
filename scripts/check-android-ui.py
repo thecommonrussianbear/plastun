@@ -1,0 +1,114 @@
+"""Drive the installed debug app on a fresh CI emulator without a public route."""
+import json
+import sys
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+PKG="app.plastun.debug"
+OUT=Path("e2e-out")
+
+
+def adb(*args):
+    return subprocess.check_output(["adb", *map(str,args)],timeout=25)
+
+
+def shell(*args):
+    return adb("shell",*args).decode().strip()
+
+
+def settings(name):
+    return json.loads(adb("exec-out","run-as",PKG,"cat","files/settings/"+name+".json"))
+
+
+def snapshot(name):
+    data=adb("exec-out","screencap","-p")
+    assert data.startswith(b"\x89PNG") and len(data)>1024
+    (OUT/(name+".png")).write_bytes(data)
+
+
+def find(prefix,scroll=False):
+    needle=prefix.casefold()
+    for attempt in range(8):
+        shell("uiautomator","dump","/data/local/tmp/plastun-ui.xml")
+        data=adb("exec-out","cat","/data/local/tmp/plastun-ui.xml")
+        nodes=ET.fromstring(data)
+        (OUT/"last-window.xml").write_bytes(data)
+        for node in nodes.iter("node"):
+            text=node.get("text","").casefold()
+            search = prefix=="Название или код страны" and node.get("class")=="android.widget.EditText"
+            if not search and not text.startswith(needle):continue
+            x,y,right,bottom=map(int,re.findall(r"\d+",node.get("bounds")))
+            if x<right and y<bottom:return ((x+right)//2,(y+bottom)//2)
+        if scroll and attempt>=1:
+            w,h=map(int,re.findall(r"(\d+)x(\d+)",shell("wm","size"))[-1])
+            shell("input","swipe",w//2,h*7//10,w//2,h*4//10,350)
+        time.sleep(.5)
+    raise AssertionError("Control not found: "+prefix)
+
+
+def tap(text,scroll=False):
+    shell("input","tap",*find(text,scroll))
+    time.sleep(.7)
+
+
+def open_app():
+    result=shell("am","start","-W","-n",PKG+"/app.plastun.MainActivity")
+    assert "Status: ok" in result,result
+    time.sleep(2)
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    open_app()
+    snapshot("mixed-home")
+    tap("Страна · Авто",True)
+    tap("Название или код страны")
+    shell("input","text","de")
+    find("DE · Германия")
+    snapshot("country-search")
+    tap("DE · Германия")
+    assert settings("options")["exit_country"]=="de"
+    tap("Тип подключения · Смешанный",True)
+    tap("VLESS")
+    assert settings("profiles")["mode"]=="vless"
+    snapshot("selected-route")
+    shell("am","force-stop",PKG)
+    open_app()
+    find("Страна · DE",True)
+    find("Тип подключения · VLESS",True)
+    find("Подключить",True)
+    assert settings("options")["exit_country"]=="de"
+    assert settings("profiles")["mode"]=="vless"
+    shell("am","force-stop",PKG)
+    result=adb("install","-r",sys.argv[1])
+    assert b"Success" in result,result
+    open_app()
+    find("Страна · DE",True)
+    find("Тип подключения · VLESS",True)
+    assert settings("options")["exit_country"]=="de"
+    assert settings("profiles")["mode"]=="vless"
+    snapshot("after-reinstall")
+    original=shell("settings","get","system","font_scale")
+    try:
+        shell("wm","size","720x1280")
+        shell("wm","density","320")
+        shell("settings","put","system","font_scale","1.3")
+        shell("am","force-stop",PKG)
+        open_app()
+        find("Страна · DE",True)
+        find("Тип подключения · VLESS",True)
+        find("Подключить",True)
+        snapshot("compact-large-text")
+    finally:
+        shell("wm","size","reset")
+        shell("wm","density","reset")
+        if original=="null":shell("settings","delete","system","font_scale")
+        else:shell("settings","put","system","font_scale",original)
+    print("Country filter, independent mode, Connect and persistence passed")
+
+
+if __name__=="__main__":
+    main()

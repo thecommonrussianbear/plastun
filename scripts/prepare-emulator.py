@@ -8,7 +8,10 @@ import time
 import xml.etree.ElementTree as ET
 
 
-IMAGE = "system-images;android-34;google_apis;x86_64"
+API = os.environ.get("PLASTUN_API", "34")
+if API not in ("34", "35"):
+    raise ValueError("Unsupported emulator API")
+IMAGE = f"system-images;android-{API};google_apis;x86_64"
 
 
 def installed(root, package, files):
@@ -52,7 +55,7 @@ def main():
     # own setup has no large downloads left. sdkmanager validates the archives.
     install(root, manager, {
         "platform-tools": ["adb"],
-        "platforms;android-34": ["android.jar"],
+        f"platforms;android-{API}": ["android.jar"],
         "build-tools;37.0.0": ["aapt2"],
         "emulator": ["emulator"],
     })

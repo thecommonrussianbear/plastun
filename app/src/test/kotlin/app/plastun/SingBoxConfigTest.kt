@@ -25,6 +25,27 @@ class SingBoxConfigTest {
     private val config = JSONObject(json)
 
     @Test
+    fun strictRulesForBothAddressFamilies() {
+        for(ipv6 in listOf(false,true)) for(exception in listOf(false,true)) {
+            val domains=if(exception) listOf("direct.example") else emptyList()
+            val strict=JSONObject(SingBoxConfig.build(params.copy(strictPrivacy=true,ipv6=ipv6,
+                directDomains=domains,allowLan=true,strictUdp=false)))
+            val route=strict.getJSONObject("route")
+            assertEquals("tor",route.getString("final"))
+            val rules=route.getJSONArray("rules")
+            val entries=(0 until rules.length()).map(rules::getJSONObject)
+            val direct=entries.filter{it.optString("outbound")=="direct"}
+            assertEquals(if(exception) 1 else 0,direct.size)
+            if(exception)assertEquals("direct.example",direct.single().getJSONArray("domain_suffix").getString(0))
+            assertTrue(entries.any{it.optBoolean("ip_is_private") && it.optString("action")=="reject"})
+            assertTrue(entries.any{it.optString("network")=="udp" && it.optString("action")=="reject"})
+            assertTrue(entries.any{it.optString("outbound")=="tor" && it.optJSONArray("ip_cidr")?.toString()?.contains(":")==true})
+            val dns=strict.getJSONObject("dns").getJSONArray("rules")
+            assertEquals("dns-tor",dns.getJSONObject(dns.length()-1).getString("server"))
+        }
+    }
+
+    @Test
     fun `strict routing uses Tor DNS and blocks UDP before explicit direct domains`() {
         val strict = JSONObject(SingBoxConfig.build(
             params.copy(strictPrivacy = true, directDomains = listOf("direct.example")),

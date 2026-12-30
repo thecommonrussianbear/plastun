@@ -12,14 +12,14 @@ class ExitRotationTest {
         val first = display.begin(0)!!
         assertNull(display.begin(1))
         assertEquals("192.0.2.1 · DE", display.complete(first, 100, "192.0.2.1", "de"))
-        assertNull(display.begin(300099))
-        val old = display.begin(300100)!!
+        assertNull(display.begin(60099))
+        val old = display.begin(60100)!!
         display.invalidate()
-        assertNull(display.complete(old, 300101, "192.0.2.2", "fr"))
-        val fresh = display.begin(300102)!!
-        assertEquals("IP и страна неизвестны", display.complete(fresh, 300103, null, null))
-        assertNull(display.begin(360102))
-        assertNotNull(display.begin(360103))
+        assertNull(display.complete(old, 60101, "192.0.2.2", "fr"))
+        val fresh = display.begin(60102)!!
+        assertEquals("IP и страна неизвестны", display.complete(fresh, 60103, null, null))
+        assertNull(display.begin(90102))
+        assertNotNull(display.begin(90103))
     }
 
     @Test fun validatesTorAndNumericAddresses() {

@@ -9,12 +9,22 @@ import resources
 from resources import PROBE_COUNT, PROBE_MINUTES
 from shared_policy import EXIT_COUNTRY_NAMES
 
+TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ")
+RESOURCE_FILES = (
+    ("Мосты Tor", "bridges.txt"),
+    ("Серверы VLESS", "whitelist-vless.txt"),
+    ("Российские IP", "geoip-ru.srs"),
+    ("Российские домены", "geosite-category-ru.srs"),
+    ("Домены, доступные из РФ", "geosite-ru-available-only-inside.srs"),
+    ("Tor GeoIP IPv4", "tor/geoip"),
+    ("Tor GeoIP IPv6", "tor/geoip6"),
+)
+
 ROWS = {
     "mode": "Подключение",
     "fixed_exit": "Выход Tor",
-    "exit_country": "Страна выхода",
+    "exit_country": "Страна",
     PROBE_MINUTES: "Интервал авто, мин",
-    PROBE_COUNT: "Проверять нод",
     "bridges": "Личные мосты",
     "custom_only": "Только свои мосты",
     "obfuscated_only": "Только маскируемые",
@@ -28,14 +38,14 @@ ROWS = {
     "direct_domains": "Прямые домены",
     "applications": "Приложения TUN",
     "mirrors": "Зеркала ресурсов",
+    "automatic_updates":"Автопроверка обновлений",
 }
 TOGGLES = set(ROWS) & resources.DEFAULTS.keys()
 ACTIONS = {"tor": "Tor", "direct": "Напрямую", "block": "Блок"}
 ENTER = (10, 13, curses.KEY_ENTER)
-HOTKEYS = {"i": PROBE_MINUTES, "c": PROBE_COUNT, "b": "bridges", "o": "obfuscated_only"}
+HOTKEYS = {"i": PROBE_MINUTES, "b": "bridges", "o": "obfuscated_only"}
 HINTS = {
     PROBE_MINUTES: "1–1440 мин · только авторежим",
-    PROBE_COUNT: "3, 5 или 10 · со следующей проверки",
     "exit_country": "Код страны, напр. DE · пусто = авто",
     "fixed_exit": "Авто может менять IP при улучшении",
     "allow_direct_resource_bootstrap": "Разрешить загрузку ресурсов до Tor",
@@ -57,20 +67,28 @@ def read_values(path):
 
 
 def write_value(path, key, previous, value):
-    if key not in ROWS or key in ("mode", PROBE_COUNT, PROBE_MINUTES):
+    write_values(path, {key:previous}, {key:value})
+
+
+def write_values(path, previous, changes):
+    if not changes:return
+    if any((key not in ROWS and key not in resources.PROFILE_KEYS) or key in ("mode", PROBE_COUNT, PROBE_MINUTES)
+           for key in changes) or ("bridges" in changes and len(changes)!=1):
         raise ValueError("Недопустимое поле")
-    target = path.with_name("bridges.txt") if key == "bridges" else path
+    target = path.with_name("bridges.txt") if "bridges" in changes else path
     original = target.read_bytes() if target.exists() else None
-    if read_values(path)[key] != previous:
+    current = read_values(path)
+    if any(current[key]!=previous[key] for key in changes):
         raise ValueError("Поле изменилось. Откройте настройки заново")
-    if key == "bridges":
+    if "bridges" in changes:
+        value = changes["bridges"]
         if not isinstance(value, list) or not all(isinstance(line, str) and
                 not any(c in line for c in "\r\n\0") for line in value):
             raise ValueError("Некорректные строки мостов")
         content = "".join(line + "\n" for line in value).encode()
     else:
         data = json.loads(original.decode("utf-8")) if original is not None else {}
-        data[key] = value
+        data.update(changes)
         content = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
         resources.validate_settings(json.loads(content))
     if (target.read_bytes() if target.exists() else None) != original:
@@ -165,7 +183,7 @@ class SettingsPage:
             return f"{prefix}  {item}"
         value = self.values.get(key)
         if key == "mode":
-            label = "TUN" if self.mode == "vpn" else "System Proxy"
+            label = "TUN" if self.mode == "vpn" else "Системный прокси"
         elif value is None:
             label = "sudo" if self.locked else "—"
         elif key == "fixed_exit":
@@ -363,7 +381,7 @@ class SettingsPage:
             self.index = (self.index + step) % len(rows)
             self.message = ""
             return True
-        if not self.section and key in map(ord, "iIcCoObB"):
+        if not self.section and key in map(ord, "iIoObB"):
             self.index = rows.index(HOTKEYS[chr(key).lower()])
             key = 10
         value = rows[self.index]
@@ -422,18 +440,441 @@ class SettingsPage:
         return True
 
 
+def notify_import(folder,policy,*,system=False):
+    if not resources.profile_options(policy,folder) or policy["profile_mode"]=="manual" or policy["strategy"]=="private":
+        return
+    content=json.dumps(policy["imported_links"],ensure_ascii=False).encode()
+    if not system:
+        resources.save(folder/"import-next.json",content)
+        return
+    # Service runs as a dynamic user, while the settings helper runs as root.
+    # Publish only within the opened directory and never follow a replacement link.
+    import os,secrets
+    directory=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        owner=os.fstat(directory)
+        name=".import-"+secrets.token_hex(16)
+        fd=os.open(name,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600,dir_fd=directory)
+        try:
+            with os.fdopen(fd,"wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fchown(stream.fileno(),owner.st_uid,owner.st_gid)
+            os.replace(name,"import-next.json",src_dir_fd=directory,dst_dir_fd=directory)
+        finally:
+            try:os.unlink(name,dir_fd=directory)
+            except FileNotFoundError:pass
+    finally:
+        os.close(directory)
+
+
+def tor_progress(folder):
+    try:
+        state=json.loads((folder/"tor-pass.json").read_text(encoding="utf-8"))
+        return f" · выходы Tor {int(state['checked'])}/{int(state['total'])}"
+    except (OSError,ValueError,TypeError,KeyError):
+        return ""
+
+
+def merge_tor(stats,folder):
+    import time
+    path=folder/"tor-countries.json"
+    try:
+        if not 0<=time.time()-path.stat().st_mtime<1800:return stats
+        for code,ms in json.loads(path.read_text(encoding="utf-8")).items():
+            if code in EXIT_COUNTRY_NAMES and type(ms)==int and ms>0:
+                stats.setdefault(code,{}).setdefault("tor",ms)
+    except (OSError,ValueError,AttributeError):pass
+    return stats
+
+
+def read_report(folder):
+    try:
+        data=json.loads((folder/"routes.json").read_text(encoding="utf-8"))
+        if not isinstance(data,dict):return {}
+        if not isinstance(data.get("Sources"),dict):data["Sources"]={}
+        rows=data.get("Servers")
+        keys=("ID","Country","Protocol","IP")
+        data["Servers"]=[row for row in rows if isinstance(row,dict)
+                         and all(isinstance(row.get(k),str) for k in keys)
+                         and row["ID"] and type(row.get("MS")) is int] if isinstance(rows,list) else []
+        return data
+    except (ValueError,OSError):
+        return {}
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["--system"]:
         raise SystemExit(2)
     try:
         request = json.load(sys.stdin)
         config = Path("/etc/plastun/sources.json")
-        if request == []:
-            print(json.dumps(read_values(config)))
+        running=Path("/run/plastun").exists()
+        folder=Path("/var/lib/plastun/profiles")
+        def start_preview(policy,restart=False):
+            if running:return
+            eligible=resources.profile_options(policy,folder,True) or resources.tor_preview_allowed(policy)
+            action=("restart" if restart else "reload-or-restart") if eligible else "stop"
+            subprocess.run(["/usr/bin/systemctl","--no-block",action,"plastun-preview.service"],
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+        if request==["preview"]:
+            values=read_values(config)
+            start_preview(values)
+            print(json.dumps({k:values[k] for k in ("profile_mode","strict_privacy","automatic_updates","exit_country")}))
+        elif request==["refresh"]:
+            if not folder.is_dir() or not resources.profile_options(read_values(config),folder):
+                raise ValueError("Подключитесь в режиме прокси или MIXED")
+            # Never follow a service-provided link from a privileged process.
+            import os
+            fd=os.open(folder,os.O_NOFOLLOW|os.O_DIRECTORY|os.O_RDONLY)
+            try:
+                try:os.close(os.open("refresh",os.O_EXCL|os.O_CREAT|os.O_WRONLY,0o600,dir_fd=fd))
+                except FileExistsError:pass
+            finally:os.close(fd)
+            print("true")
+        elif request == []:
+            values=read_values(config)
+            start_preview(values)
+            if not values["strict_privacy"]:
+                values["_routes.json"]=read_report(folder)
+                try:values["_countries.json"]=json.loads((folder/"countries.json").read_text(encoding="utf-8"))
+                except (OSError,ValueError):pass
+                values["_progress"]=tor_progress(folder)
+                values["_countries.json"]=merge_tor(values.get("_countries.json",{}),folder)
+            print(json.dumps(values))
+        elif request==["export"]:
+            import base64
+            archive=resources.public_archive(folder,read_values(config))
+            print(json.dumps(base64.b64encode(archive.read_bytes()).decode()))
         elif isinstance(request, list) and len(request) == 3:
             write_value(config, *request)
+            if running and request[0]=="imported_links" and folder.is_dir():notify_import(folder,read_values(config),system=True)
+            if request[0] in resources.PROFILE_KEYS or request[0] in ("strict_privacy","exit_country"):
+                start_preview(read_values(config),True)
             print("true")
         else:
             raise SystemExit(2)
     except (ValueError, OSError, TypeError) as error:
         raise SystemExit(str(error)) from None
+
+
+def version_parts(value,*,release=False):
+    import re
+    part=r"(0|[1-9][0-9]{0,8})"
+    number=r"\.".join([part]*3)
+    pattern="v"+number if release else number+r"([-~]dev)?"
+    match=re.fullmatch(pattern,value) if isinstance(value,str) else None
+    if not match:raise ValueError("Неверный номер версии")
+    return tuple(int(match[i]) for i in (1,2,3))+(int(release or not match[4]),)
+
+
+def latest():
+    import http.client
+    version = "0.1.0-dev"
+    repo = "thecommonrussianbear/plastun"
+    conn = http.client.HTTPSConnection("api.github.com", timeout=8)
+    try:
+        conn.request("GET", "/repos/"+repo+"/releases/latest",headers={"User-Agent":"Plastun"})
+        response=conn.getresponse()
+        if response.status!=200:
+            raise ValueError("HTTP "+str(response.status))
+        raw=response.read(1048577)
+        if len(raw)>1048576:
+            raise ValueError("Ответ слишком большой")
+        info=json.loads(raw)
+        if not isinstance(info,dict) or info.get("draft") is not False or info.get("prerelease") is not False:
+            raise ValueError("Неверный релиз")
+        tag=info.get("tag_name")
+        newer=version_parts(tag,release=True)>version_parts(version)
+        return "https://github.com/"+repo+"/releases/tag/"+tag if newer else ""
+    finally:
+        conn.close()
+
+
+def route_summary(policy):
+    if policy.get("strict_privacy"):
+        return "Строгий режим · Tor · блок UDP и LAN"
+    return "Россия → напрямую · Остальной TCP → маршрут"
+
+
+def network_keys(active,width):
+    action="Отключить" if active else "Подключить"
+    for text in (f"[Enter] {action}  [N] Сменить сервер  [C] Страна  [P] Тип подключения  [S] Рейтинг  [?] Помощь",
+                 f"Enter {action} · N Сменить · C Страна · P Тип · S Рейтинг · ? Помощь",
+                 f"Enter {action}  C Страна  P Тип  ?"):
+        if len(text)<=width:return text
+    return "Enter  C  P  ?"
+
+
+def choose(screen,title,items,refresh=None,*,initial=0):
+    if not items:
+        return None
+    screen.timeout(2000 if refresh else -1)
+    pos=initial if 0<=initial<len(items) else 0
+    try:
+        while True:
+            h,w=screen.getmaxyx()
+            count=max(1,h-2)
+            screen.erase()
+            screen.addnstr(0,0,title+" · Enter / Esc",max(1,w-1))
+            start=pos//count*count
+            for n,row in enumerate(items[start:start+count]):
+                screen.addnstr(n+1,0,row,max(1,w-1),curses.A_REVERSE if start+n==pos else 0)
+            key=screen.getch()
+            if key==-1 and refresh:
+                title,items=refresh()
+                if not items:return None
+                pos=min(pos,len(items)-1)
+                continue
+            if key in (27,ord("q")): return None
+            if key in (10,13,curses.KEY_ENTER): return pos
+            pos=(pos+{curses.KEY_UP:-1,curses.KEY_DOWN:1,curses.KEY_NPAGE:count,curses.KEY_PPAGE:-count}.get(key,0))%len(items)
+    finally:
+        screen.timeout(200)
+
+
+def countries(stats,mode):
+    result=[]
+    for code,name in EXIT_COUNTRY_NAMES.items():
+        values=stats.get(code,{}) if isinstance(stats,dict) else {}
+        if not isinstance(values,dict):values={}
+        def accepts(p):
+            return {"mixed":p not in ("http","socks"),"auto":p not in ("http","socks","tor"),
+                    "manual":p!="tor","proxy":p not in ("tor","vless")}.get(mode,p==mode)
+        pairs=sorted((ms,p.upper()) for p,ms in values.items() if type(ms) is int and ms>0 and accepts(p.lower()))
+        result.append((pairs[0][0] if pairs else float("inf"),code.lower(),code+" "+name+" "+" ".join(f"{p} {ms} мс" for ms,p in pairs)))
+    return [("","Авто")]+[(key,label) for _,key,label in sorted(result)]
+
+
+def input_line(screen,hidden=False):
+    """Read a URI or Unicode path without the curses getstr size limit."""
+    chars=[]
+    screen.timeout(-1)
+    try:
+        while True:
+            width=max(1,screen.getmaxyx()[1]-2)
+            screen.move(1,0)
+            screen.clrtoeol()
+            text=("•"*min(width,len(chars)) if hidden else "".join(chars[-width:]))
+            screen.addnstr(1,0,text,width)
+            key=screen.get_wch()
+            if key in ("\n","\r",curses.KEY_ENTER):return "".join(chars).strip()
+            if key=="\x1b":return ""
+            if key in ("\x7f","\b",curses.KEY_BACKSPACE):
+                if chars:chars.pop()
+            elif isinstance(key,str) and key.isprintable():
+                if len(chars)>=16384:raise ValueError("Слишком длинная строка")
+                chars.append(key)
+    finally:
+        screen.timeout(200)
+
+
+def change_rule(rules, ident, action):
+    if action not in ("pin","favorite","block","reset"):
+        raise ValueError("Неизвестное действие")
+    kept=[r for r in rules if not r.endswith(":"+ident) and not(action=="pin" and r.startswith("pin:"))]
+    if action!="reset":kept.append(action+":"+ident)
+    return kept
+
+
+class Profiles:
+    preview=None
+    signature=None
+    due=0
+    checking=False
+    url=""
+    message=""
+    tor_cancel=None
+    tor_worker=None
+    tor_due=0
+    def __init__(self,binary,folder,tor_callback=None):
+        self.tor_callback=tor_callback
+        self.binary=binary
+        self.folder=folder
+
+    def close(self):
+        if self.tor_cancel:
+            self.tor_cancel.set()
+            self.tor_due=0
+        if self.preview:
+            if self.preview.poll() is None:
+                self.preview.terminate()
+                try: self.preview.wait(2)
+                except subprocess.TimeoutExpired:
+                    self.preview.kill()
+                    self.preview.wait()
+            self.preview=None
+
+    def check(self,manual=False):
+        import threading,time
+        if self.checking:return
+        self.checking=True
+        self.due=time.monotonic()+86400
+        def task():
+            try:
+                self.url=latest()
+                self.message="Обновление "+self.url.split("/")[-1]+" [F8] Открыть [F9] Позже" if self.url else ""
+            except Exception:
+                self.message="Не удалось проверить обновления" if manual else ""
+            finally:
+                if manual and not self.message:self.message="Установлена актуальная версия"
+                self.checking=False
+        threading.Thread(target=task,daemon=True).start()
+
+    def sync(self,path,active,system=False):
+        import time,threading
+        self.path,self.system,self.active=path,system,active
+        if self.preview and self.preview.poll() is not None:
+            self.close()
+            self.retry=time.monotonic()+60
+        if getattr(self,"retry",None) and time.monotonic()>=self.retry:
+            self.retry=None
+            self.signature=None
+        sig=(path,active,None if system or not path.exists() else path.stat().st_mtime_ns)
+        if sig!=self.signature:
+            self.close()
+            self.retry=None
+            self.policy={} if system else resources.settings(path)
+            self.signature=sig
+            if system:
+                self.next_authorized_check=0
+            item=resources.profile_options(self.policy,self.folder,True)
+            if item and not active and self.binary.is_file():
+                self.folder.mkdir(parents=True,exist_ok=True)
+                (self.folder/"done").unlink(missing_ok=True)
+                cfg={"log":{"disabled":True},"outbounds":[{"type":"direct","tag":"direct"},item]}
+                child=subprocess.Popen([str(self.binary),"run","-c","stdin"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                self.preview=child
+                def send():
+                    try:
+                        with child.stdin as stream:stream.write(json.dumps(cfg).encode())
+                    except OSError:pass
+                threading.Thread(target=send,daemon=True).start()
+        if (not system and not active and self.binary.is_file() and resources.tor_preview_allowed(self.policy)
+                and time.monotonic()>=self.tor_due and not (self.tor_worker and self.tor_worker.is_alive())):
+            policy=self.policy
+            self.tor_due=time.monotonic()+(1500 if policy.get("strategy")=="eco" else 900)
+            self.tor_cancel=cancel=threading.Event()
+            def probe():
+                try:
+                    if self.tor_callback:self.tor_callback(policy,self.folder,cancel)
+                    else:
+                        import runpy
+                        runpy.run_path(str(self.binary.parent/"run"))["tor_preview"](policy,self.folder,path.with_name("bridges.txt"),cancel)
+                except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):pass
+            self.tor_worker=threading.Thread(target=probe,daemon=True)
+            self.tor_worker.start()
+        if system and time.monotonic()>=self.next_authorized_check:
+            self.next_authorized_check=time.monotonic()+60
+            try:
+                result=subprocess.run(["/usr/bin/sudo","-n","/usr/bin/python3","/usr/lib/plastun/settings_ui.py","--system"],
+                    input='["preview"]',text=True,capture_output=True,timeout=3,check=True)
+                self.policy=json.loads(result.stdout)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                self.policy={}
+        if time.monotonic()>=self.due and self.policy.get("automatic_updates") and not self.policy["strict_privacy"]:self.check()
+
+    def handle(self,screen,key):
+        if key in (curses.KEY_F8,curses.KEY_F9) and self.url:
+            if key==curses.KEY_F8:
+                import webbrowser
+                webbrowser.open(self.url)
+            self.url=self.message=""
+            return " "
+        k=chr(key).lower() if 0<=key<128 else "-"
+        if k=="?":
+            choose(screen,"Сеть",[
+                "Enter   Подключить или отключить",
+                "N       Сменить сервер",
+                "C / P   Страна / тип подключения",
+                "T / S   Стратегия / рейтинг",
+                "V       Источники",
+                "I / E   Импорт / экспорт ZIP",
+                "L / X   Добавить / удалить личный сервер",
+                "R / F   Обновить списки / интервал",
+                "B       Проверка до подключения",
+                "M       Режим системы",
+                "F8 / F9 Открыть обновление / отложить",
+                "1–4     Разделы",
+                "Q       Выход из приложения"])
+            return " "
+        if k=="r" and not self.system:
+            if not resources.profile_options(self.policy,self.folder):return "В этом режиме нет списка прокси"
+            self.folder.mkdir(parents=True,exist_ok=True)
+            (self.folder/"refresh").touch()
+            return "Обновление списков запрошено"
+        if k not in "cptslxiebvfr":return ""
+        try:
+            if k=="r":
+                system_settings(screen,["refresh"])
+                return "Обновление списков запрошено"
+            val=system_settings(screen,[]) if self.system else read_values(self.path)
+            if val.get("strict_privacy") and k in "psve":
+                return "Строгий режим · только Tor"
+            def read(name):
+                if val.get("strict_privacy"):return {}
+                if self.system:return val.get("_"+name,{})
+                if name=="routes.json":return read_report(self.folder)
+                try:stats=json.loads((self.folder/name).read_text(encoding="utf-8"))
+                except (OSError,ValueError):stats={}
+                return merge_tor(stats,self.folder) if name=="countries.json" else stats
+            def save(field,new):
+                if self.system:system_settings(screen,[field,val[field],new])
+                else:
+                    write_value(self.path,field,val[field],new)
+                    if field=="imported_links" and self.active:notify_import(self.folder,read_values(self.path))
+                return "Сохранено · применяется при подключении"
+            if k=="f":
+                minutes=[5,15,30,60,180,360,720,1440]
+                i=choose(screen,"Обновление списков",[f"{x} мин" for x in minutes],initial=minutes.index(val["refresh_minutes"]) if val["refresh_minutes"] in minutes else 0)
+                if i is not None:return save("refresh_minutes",minutes[i])
+            elif k in "cpt":
+                field={"c":"exit_country","p":"profile_mode","t":"strategy"}[k]
+                items=countries(read("countries.json"),val["profile_mode"]) if k=="c" else list((resources.MODE_LABELS if k=="p" else resources.STRATEGY_LABELS).items())
+                title={"c":"Страна","p":"Тип подключения","t":"Стратегия"}[k]
+                if k=="c" and val["profile_mode"] in ("mixed","tor") and not val["strict_privacy"]:
+                    title+=val.get("_progress","") if self.system else tor_progress(self.folder)
+                refresh=None
+                if k=="c" and not self.system and not val["strict_privacy"]:
+                    def refresh():
+                        live=dict(countries(read("countries.json"),val["profile_mode"]))
+                        extra=tor_progress(self.folder) if val["profile_mode"] in ("mixed","tor") else ""
+                        return "Страна"+extra,[live.get(code,label) for code,label in items]
+                initial=next((n for n,(code,_) in enumerate(items) if code==val[field]),0)
+                i=choose(screen,title,[x[1] for x in items],refresh,initial=initial)
+                if i is not None:return save(field,items[i][0])
+            elif k=="b":return save("preview_enabled",not val["preview_enabled"])
+            elif k=="x":
+                if choose(screen,"Удалить последний личный сервер?",["Нет","Да"])==1:return save("proxy_links",val["proxy_links"][:-1])
+            elif k in "lie":
+                screen.erase()
+                screen.addstr(0,0,"Личная ссылка (скрыта)" if k=="l" else "Импорт ZIP · путь к архиву" if k=="i" else "Экспорт ZIP · путь к новому архиву")
+                text=input_line(screen,k=="l")
+                if not text:return " "
+                if k=="l":return save("proxy_links",list(dict.fromkeys(val["proxy_links"]+[text])))
+                path=Path(text).expanduser()
+                if k=="i":
+                    merged=resources.merge_import(val["imported_links"],path)
+                    if merged==val["imported_links"]:return "Все серверы уже в списке"
+                    return save("imported_links",merged)
+                import base64
+                data=base64.b64decode(system_settings(screen,["export"])) if self.system else resources.public_archive(self.folder,val).read_bytes()
+                with path.open("xb") as out:out.write(data)
+                return "ZIP сохранён"
+            else:
+                stats=read("routes.json")
+                if k=="v":
+                    choose(screen,"Источники",[f"{s} · {v}" for s,v in (stats.get("Sources") or {}).items()] or ["Нет результатов проверки"])
+                else:
+                    rows=stats.get("Servers") or []
+                    i=choose(screen,"Рейтинг и источники",["Сбросить правила"]+[f"{r['Country']} {r['Protocol'].upper()} {r['MS']} мс {r['IP']}"+(f" · {r['SpeedKbps']} кбит/с · {r.get('Stability',0)}%" if r.get("SpeedKbps") else "") for r in rows])
+                    if i==0:return save("route_rules",[])
+                    if i:
+                        ident=rows[i-1]["ID"]
+                        j=choose(screen,"Сервер",["Закрепить","Избранное","Блокировать","Сбросить"])
+                        if j is not None:
+                            action=("pin","favorite","block","reset")[j]
+                            return save("route_rules",change_rule(val["route_rules"],ident,action))
+            return " "
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError,curses.error) as e:return str(e)

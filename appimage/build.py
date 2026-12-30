@@ -1,6 +1,7 @@
 """Build an AppImage from the Debian components and the shared portable client."""
 
 import argparse
+import os
 import hashlib
 from pathlib import Path
 import re
@@ -65,6 +66,7 @@ def main():
     shutil.copytree(unpacked / "usr/share/doc/plastun", binary / "licenses", dirs_exist_ok=True)
     data = BUILD / "resources"
     shutil.copytree(unpacked / "usr/share/plastun", data)
+    os.environ["PLASTUN_VERSION_NAME"]=args.version
     subprocess.run([sys.executable, ROOT / "scripts/stage-desktop.py",
                     "--portable", "--core", BUILD], check=True)
     subprocess.run([

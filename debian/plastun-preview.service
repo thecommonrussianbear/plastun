@@ -1,0 +1,21 @@
+[Unit]
+Description=Plastun country and protocol checks before VPN connection
+ConditionPathExists=!/run/plastun
+
+[Service]
+Type=exec
+LoadCredential=bridges.txt:/etc/plastun/bridges.txt
+LoadCredential=sources.json:/etc/plastun/sources.json
+DynamicUser=yes
+User=plastun
+StateDirectory=plastun
+StateDirectoryMode=0700
+ExecStart=/usr/lib/plastun/run --preview
+ExecReload=/bin/kill -CONT $MAINPID
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+UMask=0077

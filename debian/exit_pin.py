@@ -20,7 +20,7 @@ def fingerprint(value):
     return value
 
 
-def candidates(status, geoip, country, previous):
+def candidates(status, geoip, country, previous, locations=None):
     """Tor GETINFO ns/all has r,s records. Match its IPv4 addresses locally."""
     exits = {}
     ranks = {}
@@ -67,12 +67,18 @@ def candidates(status, geoip, country, previous):
                 if ip >= start and re.fullmatch("[a-z]{2}", code) and (
                         code == country if country else code not in DEFAULT_EXCLUDED_EXIT_COUNTRIES):
                     result.extend(exits[ip])
+                    if locations is not None:
+                        locations.update((relay,code.upper()) for relay in exits[ip])
     secrets.SystemRandom().shuffle(result)
     return sorted(result, key=ranks.__getitem__, reverse=True)
 
 
 class ExitPin:
     def __init__(self, state, geoip, country, fixed=DEFAULTS["fixed_exit"]):
+        self.scan_pending = False
+        self.scan = {}
+        self.locations = {}
+        self.scan_folder = state / "profiles"
         self.fixed = fixed
         self.lock = Lock()
         self.stopped = False
@@ -99,12 +105,21 @@ class ExitPin:
     def choices(self, control):
         with control() as command:
             status = command("GETINFO ns/all")
-        return candidates(status, self.geoip, self.country, self.current)
+        self.locations={}
+        return candidates(status, self.geoip, self.country, self.current,self.locations)
 
     def tested(self, control, report, compare=False):
         self.fallback = False
         verify = compare and self.needs_check
-        pool = [] if verify else self.choices(control)[:self.count]
+        self.scan={}
+        choices=[] if verify else self.choices(control)
+        if compare:self.scan_pending=False
+        if compare and not self.fixed:
+            for relay in choices:
+                if relay in self.locations:
+                    self.scan.setdefault(self.locations[relay],[]).append(relay)
+        pool=list(choices)
+        self.manual=not compare or self.fixed
         if not pool and not verify:
             return []
         if self.test is None:
@@ -159,7 +174,7 @@ class ExitPin:
     def schedule_next(self):
         with self.schedule_lock:
             self.last_finished = time.monotonic()
-            self.next_try = self.last_finished + (60 if self.current == PENDING or self.needs_check else self.interval_seconds)
+            self.next_try = self.last_finished + (15 if self.scan_pending and not self.fixed else 60 if self.current == PENDING or self.needs_check else self.interval_seconds)
 
     def update_option(self, key, value):
         resources.validate_probe_option(key, value)

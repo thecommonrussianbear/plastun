@@ -60,6 +60,7 @@ type poolServer struct {
 }
 
 func RegisterBridgePool(registry *outbound.Registry) {
+	outbound.Register[ProfileOptions](registry, "plastun-profiles", newProfiles)
 	outbound.Register[BridgePoolOptions](registry, bridgePoolType, newBridgePool)
 }
 

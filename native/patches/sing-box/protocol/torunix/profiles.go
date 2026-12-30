@@ -1,0 +1,1012 @@
+package torunix
+
+import (
+	"archive/zip"
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type ProfileOptions struct {
+	Dir      string   `json:"dir"`
+	Mode     string   `json:"mode"`
+	Country  string   `json:"country,omitempty"`
+	Strategy string   `json:"strategy,omitempty"`
+	Links    []string `json:"links,omitempty"`
+	Imported []string `json:"imported,omitempty"`
+	Rules    []string `json:"rules,omitempty"`
+	Watch    bool     `json:"watch,omitempty"`
+	Preview  bool     `json:"preview,omitempty"`
+	Interval int      `json:"interval,omitempty"`
+}
+type result struct {
+	ID, Protocol, Country, IP, Source string
+	SpeedKbps, Stability              int64
+	MS, Score                         int64
+}
+type candidate struct {
+	previousMS int64
+	qualityAt  time.Time
+	users      atomic.Int64
+	retired    atomic.Bool
+	once       sync.Once
+	result
+	raw     string
+	options fields
+	private bool
+	origins []string
+	live    adapter.Outbound
+	scope   *adapter.Scope
+}
+type profiles struct {
+	outbound.Adapter
+	ctx         context.Context
+	router      adapter.Router
+	logger      log.ContextLogger
+	cfg         ProfileOptions
+	direct, tor adapter.Outbound
+	mu          sync.RWMutex
+	active      *candidate
+	failures    atomic.Int32
+	retained    map[string]string
+	secret      map[string]bool
+	cache       map[string][]string
+	last        string
+	exportReady bool
+	previous    map[string]int64
+}
+
+var feeds = []string{
+	"https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/verified.txt",
+	"https://raw.githubusercontent.com/mrdevmohamed/v2ray-configs/main/All_Configs_Sub.txt",
+	"https://raw.githubusercontent.com/CaptchaQ/vless-servers/main/working_all.txt",
+	"https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
+	"https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
+	"https://nyrokume.github.io/vless-hub/sub/all.txt",
+}
+
+func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag string, c ProfileOptions) (adapter.Outbound, error) {
+	if c.Dir == "" || c.Mode == "" {
+		return nil, os.ErrInvalid
+	}
+	deps := []string{"direct"}
+	if !c.Preview && c.Mode == "mixed" {
+		deps = append(deps, "tor")
+	}
+	return &profiles{Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
+}
+func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
+	if stage != adapter.StartStateStarted {
+		return nil
+	}
+	manager := service.FromContext[adapter.OutboundManager](g.ctx)
+	g.direct, _ = manager.Outbound("direct")
+	g.tor, _ = manager.Outbound("tor")
+	if g.direct == nil {
+		return os.ErrInvalid
+	}
+	if err := os.MkdirAll(g.cfg.Dir, 0700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(s.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); g.rank(ctx, g.probe) }()
+	s.Add(func() error { cancel(); <-done; return nil })
+	return nil
+}
+func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksaddr) (net.Conn, error) {
+	g.mu.RLock()
+	c := g.active
+	if c != nil {
+		c.users.Add(1)
+	}
+	g.mu.RUnlock()
+	if c == nil {
+		return nil, errors.New("no verified route")
+	}
+	conn, err := c.live.DialContext(ctx, network, d)
+	g.mu.RLock()
+	if g.active == c {
+		if err != nil && ctx.Err() == nil {
+			g.failures.Add(1)
+		} else if err == nil {
+			g.failures.Store(0)
+		}
+	}
+	g.mu.RUnlock()
+	if err != nil {
+		c.release()
+		return nil, err
+	}
+	return &poolConn{Conn: conn, release: c.release}, nil
+}
+func (g *profiles) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, os.ErrInvalid
+}
+func (g *profiles) path(name string) string { return filepath.Join(g.cfg.Dir, name) }
+func atomicWrite(path string, write func(io.Writer) error) {
+	f, e := os.CreateTemp(filepath.Dir(path), ".profile-*")
+	if e != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	err := write(f)
+	if f.Close() == nil && err == nil {
+		os.Rename(f.Name(), path)
+	}
+}
+func saveData(path string, v any) {
+	atomicWrite(path, func(w io.Writer) error { return json.NewEncoder(w).Encode(v) })
+}
+func readData(path string, v any) {
+	if f, e := os.Open(path); e == nil {
+		defer f.Close()
+		json.NewDecoder(io.LimitReader(f, 160<<20)).Decode(v)
+	}
+}
+func get(ctx context.Context, d adapter.Outbound, target string, limit int64) string {
+	req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
+	if e != nil || req.URL.Scheme != "https" {
+		return ""
+	}
+	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return d.DialContext(ctx, "tcp", M.ParseSocksaddr(address))
+	}}
+	defer tr.CloseIdleConnections()
+	res, e := tr.RoundTrip(req)
+	if e != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return ""
+	}
+	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if e != nil || int64(len(b)) > limit {
+		return ""
+	}
+	return string(b)
+}
+func safeIP(a netip.Addr) bool {
+	a = a.Unmap()
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a) && !netip.MustParsePrefix("198.18.0.0/15").Contains(a)
+}
+func (g *profiles) activate(ctx context.Context, c *candidate) bool {
+	if c.live != nil {
+		return true
+	}
+	p := c.options
+	if !c.private || c.Source == "subscription" {
+		host := p["server"].(string)
+		a, e := netip.ParseAddr(host)
+		if e != nil {
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil || len(ips) == 0 {
+				return false
+			}
+			a = ips[0]
+		}
+		if !safeIP(a) {
+			return false
+		}
+		p["server"] = a.String()
+	}
+	registry := service.FromContext[adapter.OutboundRegistry](g.ctx)
+	opts, ok := registry.CreateOptions(c.Protocol)
+	if !ok {
+		return false
+	}
+	b, _ := json.Marshal(p)
+	if json.Unmarshal(b, opts) != nil {
+		return false
+	}
+	ob, err := registry.CreateOutbound(g.ctx, g.router, g.logger, "profile-"+c.ID, c.Protocol, opts)
+	if err != nil {
+		return false
+	}
+	s := adapter.NewScope(g.ctx, g.logger)
+	if obj, ok := ob.(adapter.Lifecycle); ok {
+		for _, stage := range adapter.ListStartStages {
+			if s.Start(c.ID, obj, stage) != nil {
+				s.Close()
+				return false
+			}
+		}
+	}
+	c.live = ob
+	c.scope = s
+	return true
+}
+func (c *candidate) release() {
+	if c.users.Add(-1) == 0 && c.retired.Load() {
+		c.close()
+	}
+}
+func (c *candidate) close() {
+	if c == nil {
+		return
+	}
+	c.retired.Store(true)
+	if c.users.Load() == 0 {
+		c.once.Do(func() {
+			if c.scope != nil {
+				c.scope.Close()
+			}
+		})
+	}
+}
+
+const traceURL = "https://www.cloudflare.com/cdn-cgi/trace"
+const backupTraceURL = "https://api.myip.com/"
+
+func traceResult(body string) (string, string) {
+	var ip, loc string
+	if strings.HasPrefix(strings.TrimSpace(body), "{") {
+		var value struct{ IP, CC string }
+		if json.Unmarshal([]byte(body), &value) != nil {
+			return "", ""
+		}
+		ip, loc = value.IP, value.CC
+	} else {
+		for _, line := range strings.Split(body, "\n") {
+			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch key {
+			case "ip":
+				ip = value
+			case "loc":
+				loc = value
+			}
+		}
+	}
+	a, err := netip.ParseAddr(ip)
+	loc = strings.ToUpper(loc)
+	if err != nil || !safeIP(a.Unmap()) || len(loc) != 2 || loc[0] < 'A' || loc[0] > 'Z' || loc[1] < 'A' || loc[1] > 'Z' || loc == "XX" || loc == "ZZ" {
+		return "", ""
+	}
+	return ip, loc
+}
+
+func routeTrace(ctx context.Context, fetch func(context.Context, string) string) (string, string, int64) {
+	for _, target := range []string{traceURL, backupTraceURL} {
+		if ctx.Err() != nil {
+			break
+		}
+		at := time.Now()
+		request, cancel := context.WithTimeout(ctx, 4*time.Second)
+		ip, loc := traceResult(fetch(request, target))
+		cancel()
+		if ip != "" {
+			return ip, loc, max(time.Since(at).Milliseconds(), int64(1))
+		}
+	}
+	return "", "", 0
+}
+
+func (g *profiles) probe(ctx context.Context, c *candidate) bool {
+	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	if !g.activate(ctx, c) {
+		return false
+	}
+	ip, loc, ms := routeTrace(ctx, func(t context.Context, url string) string { return get(t, c.live, url, 8192) })
+	if ip == "" {
+		return false
+	}
+	c.IP = ip
+	c.Country = loc
+	c.MS = ms
+	c.Score = ms
+	if g.cfg.Strategy == "auto" || g.cfg.Strategy == "" {
+		if past := c.previousMS; past > 0 {
+			c.Score = (ms*3 + past) / 4
+		}
+	}
+	if time.Since(c.qualityAt) >= 5*time.Minute {
+		c.qualityAt = time.Now()
+		var times []int64
+		size := int64(16384)
+		target := "https://speed.cloudflare.com/__down?bytes=16384"
+		for i := 0; i < 3 && ctx.Err() == nil; i++ {
+			t := time.Now()
+			sample := get(ctx, c.live, target, size)
+			if i == 0 && int64(len(sample)) != size && ctx.Err() == nil && g.cfg.Strategy != "eco" {
+				target = "https://raw.githubusercontent.com/thecommonrussianbear/plastun/150d00c2a9be9ce6ac9f6d456b1bd3b8dd4f7f98/docs/screenshots/android.png"
+				size = 57609
+				t = time.Now()
+				sample = get(ctx, c.live, target, size)
+			}
+			if int64(len(sample)) != size {
+				break
+			}
+			times = append(times, max(int64(1), time.Since(t).Milliseconds()))
+		}
+		if len(times) == 3 {
+			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+			c.SpeedKbps = size * 8 / times[1]
+			c.Stability = 100 * times[0] / times[2]
+		}
+	}
+	if c.SpeedKbps > 0 {
+		penalty := 131072/c.SpeedKbps + 100 - c.Stability
+		switch g.cfg.Strategy {
+		case "speed":
+			c.Score = (ms + 3*penalty) / 4
+		case "", "auto":
+			c.Score = (3*c.Score + penalty) / 4
+		}
+	} else if g.cfg.Strategy == "speed" {
+		c.Score += 9000
+	}
+	for _, r := range g.cfg.Rules {
+		if r == "favorite:"+c.ID {
+			c.Score = c.Score * 4 / 5
+		}
+	}
+	return true
+}
+func (g *profiles) allowed(k string) bool {
+	switch g.cfg.Mode {
+	case "mixed", "auto":
+		return k != "socks" && k != "http"
+	case "manual":
+		return true
+	case "proxy":
+		return k != "vless" && k != "tor"
+	}
+	return g.cfg.Mode == k
+}
+func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
+	var pool []*candidate
+	seen := map[string]*candidate{}
+	add := func(raw, src string, private bool) {
+		raw = canonical(raw)
+		if raw == "" || len(raw) > 16384 {
+			return
+		}
+		kind, p := parseServer(raw)
+		if p == nil {
+			return
+		}
+		b, _ := json.Marshal(p)
+		key := idOf(kind + string(b))
+		id := key[:16]
+		if private {
+			g.secret[key] = true
+			delete(g.retained, id)
+		}
+		if !g.allowed(kind) {
+			return
+		}
+		if prior := seen[id]; prior != nil {
+			if src != "cache" && src != prior.Source {
+				for _, s := range prior.origins {
+					if s == src {
+						return
+					}
+				}
+				prior.origins = append(prior.origins, src)
+			}
+			return
+		}
+		for _, r := range g.cfg.Rules {
+			if r == "block:"+id {
+				return
+			}
+		}
+		c := &candidate{result: result{ID: id, Protocol: kind, Source: src}, options: p, raw: raw, private: private}
+		seen[id] = c
+		pool = append(pool, c)
+	}
+	if g.cfg.Mode == "mixed" && g.tor != nil && !g.cfg.Preview {
+		pool = append(pool, &candidate{result: result{Protocol: "tor", ID: "tor", Source: "Tor"}, live: g.tor, private: true})
+	}
+	var sources []string
+	for _, s := range g.cfg.Links {
+		if strings.HasPrefix(s, "sub+https://") {
+			sources = append(sources, s[4:])
+			continue
+		}
+		add(s, "personal", true)
+	}
+	if g.cfg.Mode == "manual" {
+		g.exportReady = false
+		return pool[:min(1, len(pool))]
+	}
+	personal := len(sources)
+	g.exportReady = true
+	if g.cfg.Strategy != "private" {
+		sources = append(sources, feeds...)
+	}
+	if refresh {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, link := range sources {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				t, cancel := context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+				body := strings.TrimSpace(get(t, g.direct, link, 4<<20))
+				if !strings.Contains(body, "://") {
+					body = decode64(body)
+				}
+				lines := strings.Split(body, "\n")
+				for _, line := range lines {
+					if len(line) > 16384 {
+						continue
+					}
+					if _, parsed := parseServer(canonical(line)); parsed != nil {
+						mu.Lock()
+						g.cache[idOf(link)] = lines
+						mu.Unlock()
+						break
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for i, s := range sources {
+		if i < personal && len(g.cache[idOf(s)]) == 0 {
+			g.exportReady = false
+		}
+		src := "subscription"
+		if i >= personal {
+			u, _ := url.Parse(s)
+			src = strings.Split(u.Path, "/")[1]
+			if u.Hostname() == "nyrokume.github.io" {
+				src = "Nyrokume"
+			}
+		}
+		for _, line := range g.cache[idOf(s)] {
+			add(line, src, i < personal)
+		}
+	}
+	if g.cfg.Strategy != "private" {
+		for _, line := range g.cfg.Imported {
+			add(line, "import", false)
+		}
+		for _, line := range g.retained {
+			add(line, "cache", false)
+		}
+	}
+	return pool
+}
+func (g *profiles) archive() string {
+	if len(g.cfg.Links) == 0 {
+		return g.path("public-lists.zip")
+	}
+	return g.path("public-lists-" + idOf(strings.Join(g.cfg.Links, "\n"))[:32] + ".zip")
+}
+func (g *profiles) export() {
+	var lines []string
+	size := 0
+	for _, s := range g.retained {
+		kind, p := parseServer(s)
+		b, _ := json.Marshal(p)
+		if p != nil && !g.secret[idOf(kind+string(b))] {
+			size += len(s) + 1
+			lines = append(lines, s)
+		}
+	}
+	if len(lines) == 0 || size > 64<<20 {
+		os.Remove(g.archive())
+		return
+	}
+	sort.Strings(lines)
+	atomicWrite(g.archive(), func(w io.Writer) error {
+		z := zip.NewWriter(w)
+		f, e := z.Create("all.txt")
+		if e != nil {
+			return e
+		}
+		buf := bufio.NewWriter(f)
+		for _, line := range lines {
+			if _, e = buf.WriteString(line + "\n"); e != nil {
+				return e
+			}
+		}
+		if e = buf.Flush(); e != nil {
+			return e
+		}
+		return z.Close()
+	})
+}
+func (g *profiles) selectRoute(c *candidate) {
+	g.mu.Lock()
+	old := g.active
+	g.active = c
+	g.mu.Unlock()
+	if old != c {
+		g.failures.Store(0)
+	}
+	var info result
+	if c != nil {
+		info = c.result
+	}
+	data, _ := json.Marshal(info)
+	if string(data) != g.last {
+		saveData(g.path("route.json"), info)
+		g.last = string(data)
+	}
+}
+func (g *profiles) eligible(c *candidate) bool {
+	if g.cfg.Country != "" && !strings.EqualFold(c.Country, g.cfg.Country) {
+		return false
+	}
+	for _, r := range g.cfg.Rules {
+		if strings.HasPrefix(r, "pin:") && r != "pin:"+c.ID || r == "block:"+c.ID {
+			return false
+		}
+	}
+	return true
+}
+
+// The desktop UI atomically publishes the merged list after committing settings.
+// Claim it before reading so an overlapping import remains queued.
+func (g *profiles) takeImports() bool {
+	if g.cfg.Preview || g.cfg.Mode == "manual" || g.cfg.Strategy == "private" {
+		return false
+	}
+	path := g.path("import-next.json")
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	claimed := path + ".reading"
+	if os.Rename(path, claimed) != nil {
+		return false
+	}
+	defer os.Remove(claimed)
+	f, err := os.Open(claimed)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var links []string
+	if json.NewDecoder(io.LimitReader(f, 160<<20)).Decode(&links) != nil || len(links) == 0 {
+		return false
+	}
+	// The notification can predate this process. Never roll back a newer config.
+	seen := make(map[string]bool, len(g.cfg.Imported))
+	for _, link := range g.cfg.Imported {
+		seen[link] = true
+	}
+	for _, link := range links {
+		if !seen[link] {
+			g.cfg.Imported = append(g.cfg.Imported, link)
+			seen[link] = true
+		}
+	}
+	return true
+}
+
+// Merge only the new measurements into the already published ranking.
+// The old prefix wins ties, so equally good routes do not jump in the UI.
+func mergeReports(rows []result, prefix int) {
+	if prefix == len(rows) {
+		return
+	}
+	added := append([]result(nil), rows[prefix:]...)
+	sort.SliceStable(added, func(i, j int) bool { return added[i].Score < added[j].Score })
+	i, j := prefix-1, len(added)-1
+	for pos := len(rows) - 1; j >= 0; pos-- {
+		if i >= 0 && rows[i].Score > added[j].Score {
+			rows[pos] = rows[i]
+			i--
+		} else {
+			rows[pos] = added[j]
+			j--
+		}
+	}
+}
+func reportInterval(n int) time.Duration {
+	return time.Duration(1+min(9, n/500)) * time.Second
+}
+
+// A cold start without network must not postpone discovery for a full interval.
+func (g *profiles) refreshDelay() time.Duration {
+	minutes := g.cfg.Interval
+	if minutes < 5 {
+		minutes = 60
+	}
+	if g.cfg.Mode != "manual" && len(g.cache) == 0 && (g.cfg.Strategy != "private" || !g.exportReady) {
+		if g.cfg.Strategy == "eco" {
+			return 3 * time.Minute
+		}
+		return time.Minute
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func (g *profiles) rank(ctx context.Context, measure func(context.Context, *candidate) bool) {
+	readData(g.path("scores.json"), &g.previous)
+	if g.previous == nil {
+		g.previous = map[string]int64{}
+	}
+	readData(g.path("verified.json"), &g.retained)
+	if g.retained == nil {
+		g.retained = map[string]string{}
+	}
+	readData(g.path("private-ids.json"), &g.secret)
+	if g.secret == nil {
+		g.secret = map[string]bool{}
+	}
+	g.cache = map[string][]string{}
+	preview := g.cfg.Preview
+	if !preview {
+		os.Remove(g.path("next"))
+		os.Remove(g.archive())
+		g.selectRoute(nil)
+	}
+	var top []*candidate
+	defer func() {
+		if !preview {
+			g.selectRoute(nil)
+		}
+		for _, c := range top {
+			c.close()
+		}
+	}()
+	var refreshAt, checkAt, healthAt, torAt time.Time
+	load := func(refresh bool) []*candidate {
+		pool := g.load(ctx, refresh)
+		if refresh {
+			refreshAt = time.Now().Add(g.refreshDelay())
+		}
+		if ctx.Err() == nil && !g.exportReady {
+			os.Remove(g.archive())
+		}
+		return pool
+	}
+	var avoid string
+	var lastSwitch time.Time
+	misses := map[string]int{}
+	var savedMisses map[string]int
+	readData(g.path("misses.json"), &savedMisses)
+	for id, count := range savedMisses {
+		if count == 1 && g.retained[id] != "" {
+			misses[id] = 1
+		}
+	}
+	parallel := 4
+	period := 20 * time.Second
+	interval := 2 * time.Minute
+	if preview {
+		parallel = 2
+		interval = 4 * time.Minute
+	}
+	if g.cfg.Strategy == "eco" {
+		parallel = 2
+		if preview {
+			parallel = 1
+		}
+		period = 120 * time.Second
+		interval = 10 * time.Minute
+	}
+	choose := func() {
+		sort.SliceStable(top, func(i, j int) bool { return top[i].Score < top[j].Score })
+		for _, c := range top {
+			if c.ID == avoid && len(top) > 1 {
+				continue
+			}
+			if g.active == nil || g.active.ID == avoid || (c.Score*110 < g.active.Score*100 && (time.Since(lastSwitch) >= 30*time.Second || c.Score*2 < g.active.Score)) {
+				if g.active != nil && g.active != c {
+					lastSwitch = time.Now()
+				}
+				healthAt = time.Now().Add(period)
+				g.selectRoute(c)
+			}
+			break
+		}
+		for len(top) > 6 {
+			i := len(top) - 1
+			if top[i] == g.active {
+				i--
+			}
+			top[i].close()
+			top = append(top[:i], top[i+1:]...)
+		}
+	}
+	health := func() {
+		if preview {
+			return
+		}
+		if os.Remove(g.path("next")) == nil {
+			if g.active != nil {
+				avoid = g.active.ID
+			}
+			choose()
+			if len(top) < 2 {
+				checkAt = time.Time{}
+			}
+		}
+		if g.active == nil || time.Now().Before(healthAt) && g.failures.Load() < 3 {
+			return
+		}
+		healthAt = time.Now().Add(period)
+		old := g.active
+		if !measure(ctx, old) || !g.eligible(old) {
+			g.selectRoute(nil)
+			for i, c := range top {
+				if c == old {
+					top = append(top[:i], top[i+1:]...)
+					break
+				}
+			}
+			old.close()
+			checkAt = time.Time{}
+		} else {
+			g.failures.Store(0)
+			g.selectRoute(old)
+		}
+		choose()
+	}
+	for ctx.Err() == nil {
+		now := time.Now()
+		if os.Remove(g.path("refresh")) == nil {
+			refreshAt = time.Time{}
+		}
+		if g.takeImports() {
+			checkAt = time.Time{}
+		}
+		if now.Before(checkAt) && now.Before(refreshAt) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+				health()
+			}
+			continue
+		}
+		pool := load(!now.Before(refreshAt))
+		if ctx.Err() != nil {
+			return
+		}
+		old := g.active
+		for _, c := range top {
+			if c != old {
+				c.close()
+			}
+		}
+		top = nil
+		if old != nil {
+			top = append(top, old)
+		}
+		score := func(c *candidate) int64 {
+			if old != nil && old.ID == c.ID {
+				return -2
+			}
+			if c.Protocol == "tor" {
+				return -1
+			}
+			if s := g.previous[c.ID]; s > 0 {
+				return s
+			}
+			return 1 << 60
+		}
+		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
+		rows := []result{}
+		saveData(g.path("progress.json"), fields{"Checked": 0, "Total": len(pool), "Working": 0, "At": time.Now().Unix()})
+		countries := map[string]map[string]int64{}
+		counts := map[string]int{}
+		var persist time.Time
+		var failed []string
+		publicOK := false
+		var published, progressAt time.Time
+		sortedRows, reported := 0, -1
+		publish := func(checked int) {
+			published = time.Now()
+			if checked == reported && sortedRows == len(rows) && checked < len(pool) {
+				return
+			}
+			mergeReports(rows, sortedRows)
+			sortedRows = len(rows)
+			reported = checked
+			saveData(g.path("routes.json"), fields{"Servers": rows, "Sources": counts, "Checked": checked, "Total": len(pool), "Working": len(rows), "At": time.Now().Unix()})
+		}
+		saveProgress := func(checked int) {
+			publish(checked)
+			saveData(g.path("private-ids.json"), g.secret)
+			saveData(g.path("verified.json"), g.retained)
+			saveData(g.path("misses.json"), misses)
+			saveData(g.path("scores.json"), g.previous)
+			if g.exportReady {
+				g.export()
+			}
+		}
+		for start := 0; start < len(pool); {
+			if start > 0 && (preview || g.cfg.Strategy == "eco") {
+				pause := 100 * time.Millisecond
+				if g.cfg.Strategy == "eco" {
+					pause = time.Second
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(pause):
+				}
+			}
+			end := min(len(pool), start+parallel)
+			batch := pool[start:end]
+			type outcome struct {
+				c  *candidate
+				ok bool
+			}
+			ready := make(chan outcome, len(batch))
+			for _, c := range batch {
+				c.previousMS = g.previous[c.ID]
+				go func(c *candidate) { ready <- outcome{c, measure(ctx, c)} }(c)
+			}
+			for i := range batch {
+				r := <-ready
+				c := r.c
+				// A manual rotation may have changed the active route mid-sweep.
+				// Keep the live instance if it already owns this identity.
+				current := g.active
+				same := current != nil && current.ID == c.ID
+				if !r.ok || ctx.Err() != nil {
+					if ctx.Err() == nil {
+						if !c.private {
+							failed = append(failed, c.ID)
+						}
+						delete(g.previous, c.ID)
+						if same {
+							healthAt = time.Time{}
+						}
+					}
+					c.close()
+					continue
+				}
+				g.previous[c.ID] = c.MS
+				rows = append(rows, c.result)
+				counts[c.Source]++
+				for _, src := range c.origins {
+					counts[src]++
+				}
+				if !c.private {
+					publicOK = true
+					delete(misses, c.ID)
+					g.retained[c.ID] = c.raw
+				}
+				if countries[c.Country] == nil {
+					countries[c.Country] = map[string]int64{}
+				}
+				m := countries[c.Country]
+				if m[c.Protocol] == 0 || m[c.Protocol] > c.MS {
+					m[c.Protocol] = c.MS
+				}
+				if time.Since(published) >= reportInterval(len(rows)) {
+					publish(start + i + 1)
+					saveData(g.path("countries.json"), countries)
+				}
+				if preview || !g.eligible(c) {
+					if same {
+						healthAt = time.Time{}
+					}
+					c.close()
+					continue
+				}
+				if same {
+					current.result = c.result
+					current.qualityAt = c.qualityAt
+					g.selectRoute(current)
+					c.close()
+					continue
+				}
+				for j, existing := range top {
+					if existing.ID == c.ID {
+						existing.close()
+						top = append(top[:j], top[j+1:]...)
+						break
+					}
+				}
+				top = append(top, c)
+				if g.active == nil || c.Score*110 < g.active.Score*100 {
+					choose()
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !preview {
+				if g.tor != nil && g.cfg.Mode == "mixed" && time.Now().After(torAt) {
+					torAt = time.Now().Add(period)
+					found := false
+					for _, e := range top {
+						if e.ID == "tor" {
+							found = true
+						}
+					}
+					if !found && start > 0 {
+						c := &candidate{result: result{ID: "tor", Protocol: "tor", Source: "Tor"}, live: g.tor, private: true}
+						if measure(ctx, c) && g.eligible(c) {
+							top = append(top, c)
+						}
+					}
+				}
+				choose()
+				health()
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			// At the end of a pass the outer loop owns the next refresh.
+			refresh := end < len(pool) && (os.Remove(g.path("refresh")) == nil || !time.Now().Before(refreshAt))
+			if g.takeImports() || refresh {
+				// Insert new candidates before the untested tail without restarting the pass.
+				seen := map[string]bool{}
+				for _, c := range pool {
+					seen[c.ID] = true
+				}
+				var extra []*candidate
+				for _, c := range load(refresh) {
+					if !seen[c.ID] {
+						extra = append(extra, c)
+					}
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if len(extra) > 0 {
+					pool = append(pool[:end], append(extra, pool[end:]...)...)
+				}
+			}
+			if end < len(pool) && (len(rows) > 0 || end >= 64) && time.Now().After(persist) {
+				saveProgress(end)
+				persist = time.Now().Add(2 * time.Minute)
+			}
+			if end == len(pool) || time.Since(progressAt) >= time.Second {
+				saveData(g.path("progress.json"), fields{"Checked": end, "Total": len(pool), "Working": len(rows), "At": time.Now().Unix()})
+				progressAt = time.Now()
+			}
+			start = end
+		}
+		// An outage is not evidence that every cached endpoint expired.
+		// Only retire after two independent failed sweeps with a working public peer.
+		if publicOK {
+			for _, id := range failed {
+				if _, stored := g.retained[id]; !stored {
+					continue
+				}
+				misses[id]++
+				if misses[id] >= 2 {
+					delete(g.retained, id)
+					delete(misses, id)
+				}
+			}
+		}
+		saveData(g.path("countries.json"), countries)
+		saveProgress(len(pool))
+		if preview && !g.cfg.Watch {
+			saveData(g.path("done"), true)
+			return
+		}
+		avoid = ""
+		checkAt = time.Now().Add(interval)
+		if len(rows) == 0 {
+			checkAt = time.Now().Add(20 * time.Second)
+			if preview || g.cfg.Strategy == "eco" {
+				checkAt = time.Now().Add(90 * time.Second)
+			}
+		}
+	}
+}

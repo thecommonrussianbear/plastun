@@ -2,13 +2,14 @@
 """Stage the desktop files that are common to DEB, AppImage and Windows."""
 
 import argparse
+import os
 import json
 from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CORE = ("run", "settings_ui.py", "exit_pin.py", "resources.py", "bridge_health.py", "shared_policy.py", "vless.py")
+CORE = ("dashboard.py","run", "settings_ui.py", "exit_pin.py", "resources.py", "bridge_health.py", "shared_policy.py", "vless.py")
 
 
 def stage_core(destination, portable):
@@ -16,7 +17,11 @@ def stage_core(destination, portable):
     for name in CORE:
         filename = "core.py" if portable and name == "run" else name
         shutil.copy(ROOT / "debian" / name, destination / filename)
+    ui=destination/"settings_ui.py"
+    if os.getenv("PLASTUN_VERSION_NAME"):
+        ui.write_text(ui.read_text(encoding="utf-8").replace('"0.1.0-dev"',repr(os.environ["PLASTUN_VERSION_NAME"])),encoding="utf-8")
     if portable:
+        shutil.copy(ROOT / "windows/tray_win.py", destination)
         shutil.copy(ROOT / "portable/client.py", destination / "plastun.py")
         shutil.copy(ROOT / "portable/platform_linux.py", destination)
         shutil.copy(ROOT / "windows/platform_win.py", destination)

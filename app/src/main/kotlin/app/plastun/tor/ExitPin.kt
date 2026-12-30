@@ -64,7 +64,7 @@ internal class ExitPin(folder: File, country: String, private val geoip: File, v
         }
     }
 
-    fun choices(consensus: String): List<String> {
+    fun choices(consensus: String, locations:MutableMap<String,String>?=null): List<String> {
         data class Rank(val stable: Boolean, val fast: Boolean, var bandwidth: Long = 0)
         val ranks = mutableMapOf<String, Rank>()
         var eligible: Rank? = null
@@ -121,7 +121,10 @@ internal class ExitPin(folder: File, country: String, private val geoip: File, v
                     val code = line.substringAfterLast(',').trim().lowercase()
                     if (key >= start && code in SharedPolicy.EXIT_COUNTRY_CODES &&
                         (if (region.isEmpty()) code !in SharedPolicy.DEFAULT_EXCLUDED_EXIT_COUNTRIES else code == region)
-                    ) pool.addAll(ids)
+                    ) {
+                        pool.addAll(ids)
+                        if(locations!=null)ids.forEach {locations[it]=code.uppercase()}
+                    }
                 }
             }
         }

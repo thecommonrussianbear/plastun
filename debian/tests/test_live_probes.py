@@ -44,14 +44,14 @@ class LiveProbeTests(unittest.TestCase):
         self.pin.tick(None, 200)
         self.assertFalse(self.pin.busy)
 
-    def test_update_during_round_affects_next_pool(self):
+    def test_legacy_count_cannot_truncate_pool(self):
         self.pin.choices = lambda _: list(range(12))
         def sample(ids, report, baseline):
             self.pin.update_option(resources.PROBE_COUNT, 3)
             return ids
         self.pin.test = sample
-        self.assertEqual(5, len(self.pin.tested(None, None)))
-        self.assertEqual(3, len(self.pin.tested(None, None)))
+        self.assertEqual(12, len(self.pin.tested(None, None)))
+        self.assertEqual(12, len(self.pin.tested(None, None)))
 
     def test_preserve_other_fields_and_reject_invalid(self):
         path = self.root / "sources.json"
@@ -88,12 +88,12 @@ class LiveProbeTests(unittest.TestCase):
         ui = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plastun"))
         screen = MagicMock()
         screen.getmaxyx.return_value = (18, 60)
-        screen.get_wch.side_effect = map(ord, "4i12\nc3\ni9\x1bq")
+        screen.get_wch.side_effect = map(ord, "4i12\ni9\x1bq")
         status = ui["Status"]("active")
         with patch.dict(ui["interface"].__globals__, palette=lambda: (0,)*5,
                         status=lambda *args: status, set_probe_option=(save := MagicMock(return_value="ok"))):
             ui["interface"](screen, "proxy")
-        self.assertEqual([(resources.PROBE_MINUTES, 12), (resources.PROBE_COUNT, 3)],
+        self.assertEqual([(resources.PROBE_MINUTES, 12)],
                          [call.args[2:4] for call in save.call_args_list])
 
     def test_debian_status_separates_probe_values(self):

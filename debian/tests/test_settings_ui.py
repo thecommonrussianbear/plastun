@@ -44,12 +44,7 @@ class DesktopSettingsTests(unittest.TestCase):
                             for c in screen.addnstr.call_args_list))
         self.page.feed(27)
         self.assertFalse(self.path.exists())
-        self.page.feed(ord("c"))
-        self.enter("4")
-        self.assertIsNotNone(self.page.text)
-        self.assertFalse(self.path.exists())
-        self.enter("11\x7f0")
-        self.assertEqual(10, resources.settings(self.path)[resources.PROBE_COUNT])
+        self.assertNotIn(resources.PROBE_COUNT, ROWS)
 
     def test_mouse_and_keyboard_navigation(self):
         screen = MagicMock()

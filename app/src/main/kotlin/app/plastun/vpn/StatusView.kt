@@ -26,11 +26,15 @@ data class StatusView(
         fun of(s: CoreStatus): StatusView = when (s.phase) {
             CorePhase.IDLE, CorePhase.STOPPED -> StatusView("ОТКЛЮЧЕНО", Lamp.OFF, Action.CONNECT, "Подключить", "Выкл", "Отключено")
             CorePhase.STARTING -> StatusView("ЗАПУСК", Lamp.BUSY, Action.STOP, "Отменить", "Запуск", "Запуск…")
-            CorePhase.CONNECTING -> StatusView(
+            CorePhase.CONNECTING -> if(s.profileMode!="tor") StatusView(
+                "ПРОВЕРКА МАРШРУТА",Lamp.BUSY,Action.STOP,"Отменить",s.profileMode.uppercase(),"Проверка серверов…"
+            ) else StatusView(
                 "TOR ${s.torBootstrap}%", Lamp.BUSY, Action.STOP, "Отменить", "Tor ${s.torBootstrap}%",
                 "Tor ${s.torBootstrap}%: ${s.torSummary}".trimEnd(':', ' '),
             )
-            CorePhase.CONNECTED -> StatusView("ПОДКЛЮЧЕНО", Lamp.OK, Action.STOP, "Отключить", "Tor", "Подключено")
+            CorePhase.CONNECTED -> if(s.profileMode!="tor") StatusView(
+                "ПОДКЛЮЧЕНО",Lamp.OK,Action.STOP,"Отключить",s.torSummary.substringBefore(" мс").take(35),s.torSummary
+            ) else StatusView("ПОДКЛЮЧЕНО", Lamp.OK, Action.STOP, "Отключить", "Tor", "Подключено")
             CorePhase.STOPPING -> StatusView("ОСТАНОВКА", Lamp.BUSY, Action.NONE, "Отключение…", "Остановка", "Отключение…")
             CorePhase.FAILED -> StatusView(
                 "ОШИБКА", Lamp.ERROR, Action.CONNECT, "Подключить", "Ошибка", "Ошибка: ${s.error.orEmpty()}",

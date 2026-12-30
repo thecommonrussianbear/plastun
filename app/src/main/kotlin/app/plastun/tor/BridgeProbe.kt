@@ -44,13 +44,15 @@ internal class BridgeProbe(
     suspend fun exits(
         bridges: List<Bridge>, transports: Map<String, String>, ids: List<String>, baseline: String?,
         stillCurrent: () -> Boolean, report: (String) -> Unit,
+        groups:Map<String,List<String>> = emptyMap(), eco:Boolean=false, pending:(Boolean)->Unit={},
     ): List<String>? = isolated(bridges, transports, stillCurrent, initial = null) { socks, control ->
+        val targets=if(groups.isEmpty())ids else listOfNotNull(baseline)
         val samples = mutableListOf<ExitSample>()
         var leader = ""
-        for ((index, id) in ids.withIndex()) {
+        for ((index, id) in targets.withIndex()) {
             if (!stillCurrent()) return@isolated emptyList<String>()
             val region = exitCountry.uppercase().ifEmpty { "все страны" }
-            val prefix = "Проверка нод · $region · ${index + 1}/${ids.size}"
+            val prefix = "Проверка нод · $region · ${index + 1}/${targets.size}"
             report(prefix + leader)
             if (!select(control, id)) continue
             val identity = java.util.UUID.randomUUID().toString()
@@ -65,28 +67,86 @@ internal class BridgeProbe(
                 return (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
             }
             val latency = timed(SharedPolicy.BRIDGE_HEALTH_URLS.first(), 0) ?: continue
-            val times = mutableListOf<Long>()
-            for (attempt in 1..3) {
-                val elapsed = timed(SharedPolicy.BRIDGE_DOWNLOAD_URL, SharedPolicy.BRIDGE_DOWNLOAD_BYTES) ?: break
-                times.add(elapsed)
-            }
+            val times = TorPreview.downloads(::timed)
             if (times.size == 3) {
                 samples.add(ExitSample(id, latency, times))
                 val best = ExitSample.rank(samples, null).first()
                 val speed = SharedPolicy.BRIDGE_DOWNLOAD_BYTES * 0.008 / best.median
                 leader = " · лидер ${"%.2f".format(speed)} Мбит/с · ${best.latency} мс"
                 report(prefix + leader)
+                if(groups.isEmpty() && baseline==null)break
             }
+        }
+        if(groups.isNotEmpty() && stillCurrent()){
+            scan(socks,control,groups,eco,stillCurrent,report,120000L,pending,samples,baseline==null)
         }
         if (stillCurrent()) ExitSample.rank(samples, baseline).map { it.id } else emptyList()
     }
 
-    private fun select(control: File, id: String): Boolean = try {
+    private fun consensus(control:File):String=LocalSocket().use { socket ->
+        socket.connect(LocalSocketAddress(control.absolutePath,LocalSocketAddress.Namespace.FILESYSTEM))
+        socket.soTimeout=8000
+        val reader=socket.inputStream.bufferedReader(Charsets.US_ASCII)
+        socket.outputStream.write("AUTHENTICATE\r\nGETINFO ns/all\r\n".toByteArray())
+        check(reader.readLine()=="250 OK" && reader.readLine()?.startsWith("250+ns/all=")==true)
+        val text=StringBuilder()
+        while(true){
+            val line=reader.readLine()?:throw IOException("Tor consensus incomplete")
+            if(line==".")break
+            require(text.length<32*1024*1024)
+            text.appendLine(line)
+        }
+        check(reader.readLine()=="250 OK")
+        text.toString()
+    }
+
+    suspend fun countries(bridges:List<Bridge>,transports:Map<String,String>,eco:Boolean,
+                          current:()->Boolean):Boolean =
+        isolated(bridges,transports,current,preview=true){socks,control->
+            val locations=mutableMapOf<String,String>()
+            val directory=ExitPin(Paths(context).settings,exitCountry,geoip,false)
+            val groups=directory.choices(consensus(control),locations).groupBy{locations.getValue(it)}
+            scan(socks,control,groups,eco,current,{}).isNotEmpty()
+        } ?: false
+
+    private fun scan(socks:File,control:File,groups:Map<String,List<String>>,eco:Boolean,
+                     current:()->Boolean,report:(String)->Unit,budget:Long=0L,pending:(Boolean)->Unit={},
+                     samples:MutableList<ExitSample> = mutableListOf(),first:Boolean=false):List<String> {
+        var identity=""
+        return TorPreview.sweep(File(Paths(context).singBox,"profiles"),groups,current,report,if(eco)1000L else 150L,budget,pending,
+            first=first,deep={id,ms->
+                val times=TorPreview.downloads { url,size ->
+                    if(!current())return@downloads null
+                    val start=SystemClock.elapsedRealtime()
+                    val bytes=runCatching { Libbox.plastunFetchWithIdentity(
+                        url,socks.absolutePath,10,size.toLong(),identity)
+                    }.getOrNull()?:return@downloads null
+                    if(bytes.size!=size)return@downloads null
+                    (SystemClock.elapsedRealtime()-start).coerceAtLeast(1)
+                }
+                if(times.size==3)samples.add(ExitSample(id,ms,times))
+                times
+            }){id->
+            if(!select(control,id,false))return@sweep null
+            identity=java.util.UUID.randomUUID().toString()
+            TorPreview.traceUrls.firstNotNullOfOrNull { url ->
+                if(!current())return@sweep null
+                val start=SystemClock.elapsedRealtime()
+                val bytes=runCatching{Libbox.plastunFetchWithIdentity(
+                    url,socks.absolutePath,5,8192L,identity
+                )}.getOrNull() ?: return@firstNotNullOfOrNull null
+                TorPreview.location(bytes)?.let { it to (SystemClock.elapsedRealtime()-start).coerceAtLeast(1) }
+            }
+        }
+
+    }
+
+    private fun select(control: File, id: String, renew:Boolean=true): Boolean = try {
         LocalSocket().use { socket ->
             socket.connect(LocalSocketAddress(control.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
             socket.soTimeout = 2000
             val reader = socket.inputStream.bufferedReader(Charsets.US_ASCII)
-            val commands = listOf("AUTHENTICATE", "SETCONF ExitNodes=\$" + ExitPin.checked(id), "SIGNAL NEWNYM")
+            val commands = listOf("AUTHENTICATE", "SETCONF ExitNodes=\$" + ExitPin.checked(id)) + if(renew)listOf("SIGNAL NEWNYM") else emptyList()
             commands.all { command ->
                 socket.outputStream.write((command + "\r\n").toByteArray())
                 reader.readLine() == "250 OK"
@@ -97,11 +157,12 @@ internal class BridgeProbe(
     private suspend fun <T> isolated(
         bridges: List<Bridge>, transports: Map<String, String>, stillCurrent: () -> Boolean,
         initial: String? = pin?.configured,
+        preview: Boolean = false,
         action: (File, File) -> T,
     ): T? = probeLock.withLock {
         withContext(Dispatchers.IO) {
             if (!stillCurrent()) return@withContext null
-            val root = context.getDir(BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
+            val root = context.getDir(if(preview) "CountryProbe" else BridgeProbeService.DIRECTORY, Context.MODE_PRIVATE)
             val socks = File(root, Paths.TOR_SOCKS_NAME)
             val control = root.resolve("data/ControlSocket")
             socks.delete()
@@ -122,7 +183,7 @@ internal class BridgeProbe(
                 override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
                 override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
             }
-            val intent = Intent(context, BridgeProbeService::class.java)
+            val intent = Intent(context, if(preview) CountryProbeService::class.java else BridgeProbeService::class.java)
             if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
                 runCatching { context.unbindService(conn) }
                 return@withContext null

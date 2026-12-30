@@ -25,12 +25,11 @@ import settings_ui
 from resources import PROBE_COUNT, proxy_config_dir, proxy_state_dir, read_state
 
 MODES = {
-    "proxy": ("System Proxy", "plastun-proxy.service", ("--user",)),
+    "proxy": ("Системный прокси", "plastun-proxy.service", ("--user",)),
     "vpn": ("VPN / TUN", "plastun.service", ()),
 }
 RUNNING = {"active", "activating", "deactivating"}
-RESOURCES = Path("/usr/share/plastun")
-TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ")
+TABS = settings_ui.TABS
 STATE_TEXT = {
     "active": "Прокси включён",
     "activating": "Запуск прокси",
@@ -41,15 +40,6 @@ STATE_TEXT = {
 }
 SOURCE_CONFIG = {"proxy": proxy_config_dir() / "sources.json", "vpn": Path("/etc/plastun/sources.json")}
 UPDATE_UNIT = "plastun-resources@force.service"
-RESOURCE_FILES = (
-    ("Мосты Tor", "bridges.txt"),
-    ("Серверы VLESS", "whitelist-vless.txt"),
-    ("Российские IP", "geoip-ru.srs"),
-    ("Российские домены", "geosite-category-ru.srs"),
-    ("Домены, доступные из РФ", "geosite-ru-available-only-inside.srs"),
-    ("Tor GeoIP IPv4", "tor/geoip"),
-    ("Tor GeoIP IPv6", "tor/geoip6"),
-)
 WORDMARK = (
     "█▀█ █   ▄▀█ █▀▀ ▀█▀ █ █ █▄ █",
     "█▀▀ █▄▄ █▀█ ▄██  █  █▄█ █ ▀█",
@@ -134,8 +124,9 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
     if state == "active" and match:
         count, minutes = map(int, match.groups())
         label = label[:match.start()]
+    if label.startswith("Маршрут · "):progress=100 if " | IP " in label else 0
     return Status(state, progress, detail, logs, updater,
-                  label if state == "active" and label.startswith("Tor · ") else "", count, minutes)
+                  label if state == "active" and label.startswith(("Tor · ","Маршрут · ")) else "", count, minutes)
 
 
 def change(action, mode, screen=None):
@@ -254,7 +245,7 @@ def state_text(mode, state):
     return STATE_TEXT.get(state, state)
 
 
-def draw(screen, colors, mode, tab, current, offset, notice, page=None):
+def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=None):
     height, width = screen.getmaxyx()
     teal, muted, green, red, selected = colors
     screen.erase()
@@ -285,7 +276,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None):
         put(0, 2, f"PLASTUN  /  {mode_name.upper()}", teal)
     column = 2
     for index, title in enumerate(TABS):
-        label = f" {index + 1} {title} " if width >= 55 else f" {index + 1} {title[:4]} "
+        label = f" {index + 1} {title} " if width >= 50 else f" {index + 1} {title[:4]} "
         put(body - 2, column, label, selected if index == tab else muted)
         column += len(label)
     put(body - 1, 2, "─" * (width - 5), muted)
@@ -299,7 +290,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None):
             put(body + 1, 2, address, teal)
             if testing:
                 put(body + 3, 2, testing, muted)
-        if current.state in ("active", "activating"):
+        if not current.exit_label.startswith("Маршрут") and current.state in ("active", "activating"):
             if current.progress is None:
                 put(body + 2, 2, "Tor  ·  ожидание журнала", muted)
             else:
@@ -308,7 +299,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None):
                 put(body + 2, 2, f"Tor  {'━' * filled}{'┄' * (bar_width - filled)}  {current.progress:3}%", color)
                 if current.progress < 100:
                     put(body + 3, 2, current.detail[:42], muted)
-        elif current.detail:
+        elif current.detail and not current.exit_label.startswith("Маршрут"):
             if width >= 84 and len(current.detail) > 45:
                 split = current.detail.rfind(" ", 0, 46)
                 split = split if split > 0 else 45
@@ -317,31 +308,30 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None):
             else:
                 put(body + 2, 2, current.detail, muted)
         put(body + 4, 2, "HTTP / SOCKS5     127.0.0.1:12334" if mode == "proxy" else "TUN              plastun0")
-        if width >= 84:
+        if width >= 84 and policy and not policy.get("strict_privacy"):
             for row in range(body, body + 6):
                 if row == body + 1:
                     continue
                 put(row, 48, "│", muted)
             put(body, 52, "МАРШРУТИЗАЦИЯ", teal)
             put(body + 2, 52, "Россия  ─────►  Напрямую", green)
-            put(body + 4, 52, "Остальной TCP  ─►  Tor", teal)
+            put(body + 4, 52, "Остальной TCP → маршрут", teal)
         else:
-            put(body + 5, 2, "Россия → напрямую  /  Остальной TCP → Tor", muted)
-        connect = "Отключить" if current.state in ("active", "activating") else "Подключить"
-        actions = f"[Enter] {connect}   [N] Сменить ноду   [M] Режим   [Q] Выход"
+            put(body + 5, 2, settings_ui.route_summary(policy) if policy else "Правила маршрута недоступны", muted)
+        actions = settings_ui.network_keys(current.state in ("active","activating"),width-3)
     elif tab == 1:
         labels = {"activating": "Скачивание…", "active": "Скачивание…",
                   "failed": "Часть ресурсов не обновилась", "inactive": "Ресурсы"}
         put(body, 2, labels.get(current.updater, "Ресурсы"), teal)
         resource_state = read_state(proxy_state_dir() / "resources" if mode == "proxy" else Path("/run/plastun-updates"))
-        for i, (label, filename) in enumerate(RESOURCE_FILES, 1):
+        for i, (label, filename) in enumerate(settings_ui.RESOURCE_FILES, 1):
             entry = resource_state.get(filename, {})
-            date = datetime.fromtimestamp(entry["updated"]).strftime("%d.%m %H:%M") if entry.get("updated") else ""
+            date = datetime.fromtimestamp(entry["updated"]).strftime("%d.%m %H:%M") if entry.get("updated") else "из пакета"
             marker = "!" if entry.get("result") == "failed" else "◆"
             put(body + i, 2, f"{marker}  {label:25} {date}", red if marker == "!" else green)
         if body + 8 < height - 3:
             put(body + 8, 2, "Новые данные применяются при переподключении", muted)
-        actions = "[U] Скачать сейчас  [E] Зеркала  [Q] Выход"
+        actions = "U Скачать · E Зеркала · Q Выход"
     elif tab == 2:
         rows = height - body - 3
         offset = min(offset, max(0, len(current.logs) - rows))
@@ -370,6 +360,12 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None):
 
 
 def interface(screen, mode):
+    profiles=settings_ui.Profiles(library/"sing-box",proxy_state_dir()/"profiles")
+    try:return terminal(screen,mode,profiles)
+    finally:profiles.close()
+
+
+def terminal(screen, mode, profiles):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -401,7 +397,7 @@ def interface(screen, mode):
                 current = Status(update.state, update.progress, update.detail, logs, update.updater, update.exit_label,
                                  update.probe_count, update.probe_minutes)
                 pending = None
-                if notice == "Читаю состояние службы…":
+                if notice in ("Читаю состояние службы…","Запрошено подключение","Запрошено отключение"):
                     notice = ""
             if pending is None and time.monotonic() >= next_poll:
                 polled_logs = tab == 2
@@ -421,8 +417,18 @@ def interface(screen, mode):
                     page.message, notice = notice, ""
             else:
                 page = None
-            offset = draw(screen, colors, mode, tab, current, offset, notice, page)
+            profiles.sync(SOURCE_CONFIG[mode],current.state in RUNNING or current.state=="unavailable" or notice=="Запрошено подключение",mode=="vpn")
+            policy=profiles.policy
+            selected="tor" if policy.get("strict_privacy") else policy.get("profile_mode")
+            banner=settings_ui.resources.MODE_LABELS.get(selected,"")+" "+policy.get("exit_country","").upper()
+            offset = draw(screen, colors, mode, tab, current, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy)
             key = settings_ui.keypress(screen)
+            if tab==0:
+                msg=profiles.handle(screen,key)
+                if msg:
+                    notice=msg
+                    continue
+                if key in (10,13,curses.KEY_ENTER,ord(" ")):profiles.close();profiles.signature=None
             if page is not None:
                 result = page.feed(key)
                 if result == "mode":
@@ -466,7 +472,7 @@ def interface(screen, mode):
                     if rotation is None:
                         rotation_mode = mode
                         rotation = rotate_background(mode, exit_history[mode])
-                        notice = "Проверяем выходы Tor в фоне…"
+                        notice = "Проверяем серверы в фоне…"
                 elif tab == 1 and key in (ord("u"), ord("U")):
                     notice = update_now(mode, screen)
                     next_poll = 0.0
@@ -497,7 +503,28 @@ def main():
     parser.add_argument("action", nargs="?", choices=("connect", "disconnect", "status", "update"),
                         help="команда для скриптов. Без аргументов открывается интерфейс")
     parser.add_argument("--mode", choices=tuple(MODES), help="proxy или vpn. По умолчанию выбирается активный VPN либо proxy")
+    parser.add_argument("--gui",action="store_true")
+    parser.add_argument("--check-update",action="store_true")
     options = parser.parse_args()
+    if options.check_update:
+        print(settings_ui.latest() or "Установлена актуальная версия")
+        return
+    if options.gui:
+        import dashboard
+        class Service:
+            config=SOURCE_CONFIG["proxy"]
+            children=False
+            exit_label=""
+            def tick(self):
+                current=status("proxy")
+                self.children=current.state in RUNNING
+                self.exit_label=current.exit_label
+            def start(self):change("start","proxy");self.tick()
+            def stop(self):change("stop","proxy");self.tick()
+            def change_exit(self):change_exit("proxy",[])
+        service=Service()
+        service.tick()
+        return dashboard.run(service,proxy_state_dir()/"profiles",library/"sing-box")
     action, mode = options.action, options.mode
     if mode is None:
         mode = "vpn" if status("vpn", read_progress=False).state in RUNNING else "proxy"
@@ -509,7 +536,7 @@ def main():
     elif action == "status":
         current = status(mode)
         progress = f", Tor {current.progress}%" if current.progress is not None else ""
-        print(state_text(mode, current.state) + progress)
+        print(state_text(mode, current.state) + ((" · "+current.exit_label) if current.exit_label else progress))
         if current.state == "unavailable":
             sys.exit(current.detail or 1)
     else:

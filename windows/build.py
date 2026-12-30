@@ -74,6 +74,7 @@ def main():
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--console", "--noupx",
         "--name", "Plastun", "--icon", str(BUILD / "plastun.ico"),
         "--paths", str(BUILD),
+        "--hidden-import","pystray._win32","--add-data",f"{ROOT / 'debian/icons/128/plastun.png'};.",
         "--add-data", f"{BIN};bin", "--add-data", f"{DATA};resources",
         "--distpath", str(ROOT / "dist/windows"), "--workpath", str(BUILD / "pyinstaller"),
         "--specpath", str(BUILD), str(BUILD / "plastun.py"),

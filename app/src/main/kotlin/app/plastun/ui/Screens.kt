@@ -58,6 +58,8 @@ import app.plastun.core.DirectDomains
 import app.plastun.core.LogTail
 import app.plastun.core.Options
 import app.plastun.core.Paths
+import app.plastun.core.ProxyProfiles
+import app.plastun.core.ReleaseChecks
 import app.plastun.core.Tethering
 import app.plastun.core.ResourceUpdater
 import app.plastun.core.SharedPolicy
@@ -87,6 +89,18 @@ private enum class Tab(val label: String) { HOME("СЕТЬ"), RESOURCES("РЕС�
 @Composable
 fun PlastunApp() {
     val status = rememberCoreStatus()
+    CountryPreview(status)
+    val activity=LocalContext.current
+    val offer by ReleaseChecks.offer.collectAsState()
+    offer?.let { (message,url) ->
+        DisposableEffect(activity,url) {
+            val dialog=AlertDialog.Builder(activity).setTitle("Обновление Plastun").setMessage(message)
+                .setPositiveButton("Открыть релиз"){_,_-> runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(url))) }; ReleaseChecks.offer.value=null }
+                .setNegativeButton("Позже"){_,_->ReleaseChecks.offer.value=null}
+                .setOnCancelListener{ReleaseChecks.offer.value=null}.show()
+            onDispose { dialog.dismiss() }
+        }
+    }
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     Column(
         Modifier
@@ -161,14 +175,103 @@ private fun ScreenColumn(content: @Composable androidx.compose.foundation.layout
     )
 }
 
+/** Keep the same probe across tab changes. Settings changes invalidate it. */
+@Composable
+private fun CountryPreview(status: CoreStatus) {
+    val context=LocalContext.current
+    val paths=remember(context){Paths(context)}
+    val folder=remember(paths){File(paths.singBox,"profiles")}
+    val options=remember(paths){app.plastun.core.Options(paths)}
+    var revision by remember(status.phase.off){mutableStateOf("")}
+    LaunchedEffect(status.phase.off) {
+        if(status.phase.off) {
+            delay(600) // allow the running service to answer ACTION_QUERY first
+            while(true){
+                revision=withContext(Dispatchers.IO){
+                    listOf("options.json","profiles.json","bridges.txt").joinToString { name ->
+                        val file=File(paths.settings,name)
+                        file.lastModified().toString()+"-"+file.length()
+                    }
+                }
+                delay(1500)
+            }
+        }
+    }
+    DisposableEffect(status.phase.off,revision){
+        val cancelled=java.util.concurrent.atomic.AtomicBoolean()
+        val instance=java.util.concurrent.atomic.AtomicReference<app.plastun.core.libbox.PlastunPreview?>()
+        val torJob=if(status.phase.off && revision.isNotEmpty()) directUpdateScope.launch {
+            while(!cancelled.get()){
+                val wait=runCatching {
+                    val settings=ProxyProfiles.load(paths.settings)
+                    val snapshot=options.snapshot()
+                    if(!app.plastun.tor.TorPreview.allowed(settings,snapshot.strictPrivacy,snapshot.whitelistMode))return@launch
+                    BundledResources.install(context,paths)
+                    app.plastun.tor.TorPreview.measure(context.applicationContext,paths,
+                        app.plastun.ComponentInfo.lyrebirdExecutable(context),snapshot,settings){!cancelled.get()}
+                    if(settings.optString("strategy")=="eco")1500000L else 900000L
+                }.getOrDefault(900000L)
+                delay(wait)
+            }
+        } else null
+        val profileJob=if(status.phase.off && revision.isNotEmpty()) directUpdateScope.launch {
+            var retry=15000L
+            while(!cancelled.get()){
+                val started=android.os.SystemClock.elapsedRealtime()
+                runCatching {
+                    val selectedCountry=options.exitCountry
+                    val extra=ProxyProfiles.outbound(paths.settings,folder,selectedCountry,true)?:return@launch
+                    if(options.strictPrivacy||cancelled.get())return@launch
+                    val config=JSONObject().put("log",JSONObject().put("disabled",true))
+                        .put("outbounds",org.json.JSONArray().put(JSONObject().put("type","direct").put("tag","direct")).put(extra))
+                    val marker=File(folder,"done")
+                    marker.delete()
+                    val check=app.plastun.core.libbox.Libbox.newPlastunPreview()
+                    instance.set(check)
+                    if(cancelled.get())check.stop() else check.run(config.toString(),marker.absolutePath)
+                }.onFailure { if(!cancelled.get())android.util.Log.w("Plastun","Preview unavailable") }
+                instance.set(null)
+                if(cancelled.get())break
+                if(android.os.SystemClock.elapsedRealtime()-started>60000L)retry=15000L
+                delay(retry)
+                retry=(retry*2).coerceAtMost(300000L)
+            }
+        } else null
+        onDispose{cancelled.set(true);torJob?.cancel();profileJob?.cancel();instance.get()?.stop()}
+    }
+}
+
 // ---------------------------------------------------------------- home
 
 @Composable
 private fun HomeScreen(status: CoreStatus) {
     val context = LocalContext.current
     val options = remember { app.plastun.core.Options(Paths(context)) }
-    val strictUdp = remember { runCatching { options.strictUdp }.getOrDefault(false) }
-    val allowLan = remember { runCatching { options.allowLan }.getOrDefault(true) }
+    val paths=remember{Paths(context)}
+    val folder=remember{File(paths.singBox,"profiles")}
+    val strict=remember { options.strictPrivacy }
+    var mode by remember {mutableStateOf(runCatching{if(strict)"tor" else ProxyProfiles.load(paths.settings).optString("mode","mixed")}.getOrDefault("tor"))}
+    var selectedCountry by remember {mutableStateOf(options.exitCountry)}
+    val activeMode=if(status.phase.active)status.profileMode else mode
+    var sweepText by remember { mutableStateOf("") }
+    LaunchedEffect(activeMode,status.phase.off){
+        sweepText=""
+        if(activeMode.lowercase() in setOf("mixed","tor") && !strict){
+            val live=File(folder,"tor-live.json")
+            while(true){
+                sweepText=withContext(Dispatchers.IO){
+                    runCatching {
+                        if(System.currentTimeMillis()-live.lastModified() in 0L..90000L)
+                            JSONObject(live.readText()).optString("text") else ""
+                    }.getOrDefault("")
+                }
+                delay(1500)
+            }
+        }
+    }
+    val strictUdp = remember { strict || options.strictUdp }
+    val allowLan = remember { !strict && options.allowLan }
+    val exceptions=remember { runCatching{options.directDomains.size}.getOrDefault(0) }
     val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) CoreService.start(context)
     }
@@ -191,15 +294,15 @@ private fun HomeScreen(status: CoreStatus) {
             Text(view.title, style = MaterialTheme.typography.titleMedium)
             when {
                 status.phase.active -> {
-                    Text("TOR", style = MaterialTheme.typography.titleSmall)
+                    Text(ProxyProfiles.modeLabel(activeMode)+" "+status.traffic, style = MaterialTheme.typography.titleSmall)
                     PixelProgress(status.torBootstrap)
                     Text("> ${status.torSummary.ifEmpty { "..." }}", style = MaterialTheme.typography.bodySmall)
-                    if (status.connected) {
+                    if (status.connected && activeMode=="tor") {
                         val label = status.exitLabel.ifEmpty { "проверяем…" }
                         Text("Выход Tor (${if (status.fixedExit) "фикс." else "авто"}) · $label", style = MaterialTheme.typography.bodyMedium)
                     }
                     if (status.phase == CorePhase.CONNECTING) {
-                        Text("> российские сайты уже работают, зарубежные ждут Tor", style = MaterialTheme.typography.bodySmall)
+                        Text("> российские сайты уже работают, проверяем маршрут", style = MaterialTheme.typography.bodySmall)
                     }
                     if (status.detail.isNotEmpty() && !status.connected) {
                         Text("> ${status.detail}", style = MaterialTheme.typography.bodySmall)
@@ -223,12 +326,29 @@ private fun HomeScreen(status: CoreStatus) {
             } else if (status.reconnectNeeded) {
                 // Only if the automatic reconnect could not run (e.g. the app went to the background).
                 Text(
-                    "! настройки Tor изменены — переподключитесь, чтобы применить",
+                    "! настройки изменены — переподключитесь, чтобы применить",
                     style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
                 )
             }
         }
 
+        val countryScope=androidx.compose.runtime.rememberCoroutineScope()
+        PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
+            showCountries(context,countryScope,folder,mode,strict){code->
+                if(saveOption(context){options.exitCountry=code}) {
+                    selectedCountry=code
+                    Reconnector.settingsChanged(context,"country")
+                }
+            }
+        }, Modifier.fillMaxWidth())
+        PixelButton("Тип подключения · "+ProxyProfiles.modeLabel(mode), {
+            val modes=ProxyProfiles.modes
+            AlertDialog.Builder(context).setItems(modes.map{ProxyProfiles.modeLabel(it)}.toTypedArray()){_,i->
+                if(saveOption(context){ProxyProfiles.update(paths.settings,"mode",modes[i])}) {
+                    mode=modes[i];Reconnector.settingsChanged(context,"mode")
+                }
+            }.show()
+        },Modifier.fillMaxWidth(),enabled=!strict)
         when (view.action) {
             StatusView.Action.CONNECT ->
                 PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
@@ -244,9 +364,9 @@ private fun HomeScreen(status: CoreStatus) {
 
         if (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING) {
             PixelButton(
-                if (status.changingExit) "Проверяем выход…" else "Сменить выходную ноду",
+                if (status.changingExit) "Проверяем выход…" else "Сменить сервер",
                 {
-                    context.sendBroadcast(Intent(CoreService.ACTION_NEW_IDENTITY).setPackage(context.packageName))
+                    if(activeMode!="tor") { saveOption(context){File(folder,"next").writeText("")} } else context.sendBroadcast(Intent(CoreService.ACTION_NEW_IDENTITY).setPackage(context.packageName))
                 },
                 Modifier.fillMaxWidth(),
                 enabled = !status.changingExit,
@@ -256,10 +376,12 @@ private fun HomeScreen(status: CoreStatus) {
             }
         }
 
+        if(sweepText.isNotEmpty()) Text(sweepText,style=MaterialTheme.typography.bodySmall)
         PixelPanel("МАРШРУТЫ") {
-            RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
+            if(exceptions>0) RouteLine("Прямые домены ($exceptions)", "НАПРЯМУЮ")
+            if(!strict) RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
             RouteLine("локальная сеть", if (allowLan) "НАПРЯМУЮ" else "БЛОК")
-            RouteLine("всё остальное (TCP)", "TOR")
+            RouteLine("всё остальное (TCP)", ProxyProfiles.modeLabel(activeMode))
             RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
             RouteLine("прочий UDP", if (strictUdp) "БЛОК" else "НАПРЯМУЮ")
         }
@@ -493,6 +615,7 @@ private fun SettingsScreen() {
     val paths = remember { Paths(context) }
     val settings = remember { SourceSettings(paths) }
     ScreenColumn {
+        ProfileSettings(paths)
         AntiDpiPanel(paths)
         WhitelistPanel(paths)
         CustomBridgesPanel(paths)
@@ -707,7 +830,7 @@ private fun NotificationPanel() {
             Text(if (enabled) "ПОКАЗЫВАЕТСЯ" else "СКРЫТО", style = MaterialTheme.typography.titleSmall)
         }
         Text(
-            "> пока VPN работает, Android требует постоянное уведомление: в нём состояние Tor и " +
+            "> пока VPN работает, Android требует постоянное уведомление: в нём состояние маршрута и " +
                 "кнопка «Отключить». Других уведомлений Plastun не шлёт. Без разрешения оно " +
                 "скрыто — VPN работает так же.",
             style = MaterialTheme.typography.bodySmall,
@@ -775,7 +898,6 @@ private fun ExitCountryPanel(paths: Paths) {
     val context = LocalContext.current
     val options = remember(paths) { Options(paths) }
     var intervalMinutes by remember(paths) { mutableStateOf(options.exitProbeIntervalMinutes) }
-    var depth by remember(paths) { mutableStateOf(options.exitProbeCount) }
     var fixed by remember(paths) { mutableStateOf(options.fixedExit) }
     var country by remember(paths) { mutableStateOf(options.exitCountry) }
     val countries = remember {
@@ -821,19 +943,10 @@ private fun ExitCountryPanel(paths: Paths) {
                 }
             }
         })
-        PixelButton("Проверять нод: $depth", {
-            val counts = listOf(3, 5, 10)
-            AlertDialog.Builder(context)
-                .setTitle("Число кандидатов для проверки")
-                .setSingleChoiceItems(counts.map { it.toString() }.toTypedArray(), counts.indexOf(depth)) { dialog, index ->
-                    dialog.dismiss()
-                    if (saveOption(context) { options.exitProbeCount = counts[index] }) depth = counts[index]
-                }.show()
-        })
         Text(label, style = MaterialTheme.typography.bodyMedium)
-        PixelButton("Выбрать страну", {
+        PixelButton("Страна", {
             AlertDialog.Builder(context)
-                .setTitle("Страна выхода Tor")
+                .setTitle("Страна")
                 .setSingleChoiceItems(countries.map { it.second }.toTypedArray(),
                     countries.indexOfFirst { it.first == country }) { dialog, index ->
                     val selected = countries[index].first
@@ -846,7 +959,7 @@ private fun ExitCountryPanel(paths: Paths) {
                 .setNegativeButton("Отмена", null)
                 .show()
         })
-        Text("Применяется при переподключении. Доступность зависит от выходных узлов Tor.",
+        Text("В режиме Авто проверяются все доступные выходы Tor. Каждый доступный выход проходит три замера скорости и проверку стабильности.",
             style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -1273,3 +1386,147 @@ fun rememberCoreStatus(): CoreStatus {
 
 private const val STATUS_POLL_MS = 5_000L
 private const val STATUS_REPLY_MS = 3_000L
+
+@Composable
+private fun ProfileSettings(paths: Paths) {
+    val context=LocalContext.current
+    val scope=androidx.compose.runtime.rememberCoroutineScope()
+    val folder=File(paths.singBox,"profiles")
+    var rev by remember {mutableIntStateOf(0)}
+    val data=remember(rev){runCatching{ProxyProfiles.load(paths.settings)}.getOrDefault(JSONObject())}
+    val prefs=context.getSharedPreferences("release-checks",Context.MODE_PRIVATE)
+    fun change(key:String,value:Any){
+        if(saveOption(context){ProxyProfiles.update(paths.settings,key,value)}){
+            rev++;Reconnector.settingsChanged(context,"profiles")
+        }
+    }
+    fun lines(key:String):List<String>{
+        val a=data.optJSONArray(key)?:return emptyList()
+        return (0 until a.length()).map{a.getString(it)}
+    }
+    fun notifyUser(text:String)=Toast.makeText(context,text,Toast.LENGTH_LONG).show()
+    fun strictPrivacy()=runCatching{app.plastun.core.Options(paths).snapshot().strictPrivacy}.getOrDefault(true)
+    val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
+        if(uri!=null)scope.launch{
+            runCatching {
+                val added=withContext(Dispatchers.IO){
+                    val rows=ProxyProfiles.readZip(requireNotNull(context.contentResolver.openInputStream(uri)))
+                    ProxyProfiles.mergeImported(paths.settings,rows)
+                }
+                if(added>0){
+                    rev++
+                    Reconnector.settingsChanged(context,"profiles")
+                    notifyUser("Добавлено серверов: "+added)
+                }else notifyUser("Все серверы уже в списке")
+            }.onFailure{notifyUser("Ошибка импорта ZIP")}
+        }
+    }
+    val exporter=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")){uri->
+        if(uri!=null)scope.launch{
+            runCatching{withContext(Dispatchers.IO){
+                require(!strictPrivacy())
+                ProxyProfiles.archive(folder,ProxyProfiles.load(paths.settings)).inputStream().use{src->
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use{src.copyTo(it)}
+                }
+            }}.onFailure{notifyUser("Список пока недоступен")}
+        }
+    }
+    PixelPanel("ПРОКСИ") {
+        PixelButton("Стратегия · "+SharedPolicy.STRATEGY_LABELS.getValue(data.optString("strategy","auto")),{
+            AlertDialog.Builder(context).setItems(SharedPolicy.STRATEGY_LABELS.values.toTypedArray()){_,i->change("strategy",ProxyProfiles.strategies[i])}.show()
+        })
+        val preview=data.optBoolean("preview_enabled",true)
+        PixelButton("Проверка до подключения · "+if(preview)"вкл" else "выкл",{change("preview_enabled",!preview)})
+        PixelButton("Обновление списков · "+data.optInt("interval",60)+" мин",{
+            val minutes=listOf(5,15,30,60,180,360,720,1440)
+            AlertDialog.Builder(context).setItems(minutes.map{it.toString()+" мин"}.toTypedArray()){_,i->
+                change("interval",minutes[i])
+            }.show()
+        })
+        PixelButton("Обновить списки",{
+            if(strictPrivacy())notifyUser("В строгом режиме обновление списков прокси отключено")
+            else if(saveOption(context){folder.mkdirs();File(folder,"refresh").writeText("")})
+                notifyUser("Запрос сохранён. Списки обновятся при работе проверки.")
+        })
+        PixelButton("Личные серверы",{
+            val edit=android.widget.EditText(context).apply{setText(lines("links").joinToString("\n"));setSingleLine(false)}
+            AlertDialog.Builder(context).setTitle("Одна ссылка на строку").setView(edit)
+                .setPositiveButton("Сохранить"){_,_->change("links",org.json.JSONArray(edit.text.lines().map{it.trim()}.filter{it.isNotBlank()}.distinct()))}
+                .setNegativeButton("Отмена",null).show()
+        })
+        PixelButton("Импорт ZIP",{importer.launch(arrayOf("application/zip","application/octet-stream"))})
+        PixelButton("Экспорт ZIP",{
+            if(strictPrivacy())notifyUser("Экспорт отключён в строгом режиме")
+            else exporter.launch("plastun.zip")
+        })
+        PixelButton("Рейтинг и источники",{
+            if(strictPrivacy()){
+                notifyUser("Рейтинг прокси отключён в строгом режиме")
+                return@PixelButton
+            }
+            val reportFile=File(folder,"routes.json")
+            val adapter=android.widget.ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
+            var stats=JSONObject()
+            var ids=listOf<String>()
+            val dialog=AlertDialog.Builder(context).setTitle("Рейтинг и источники")
+                .setNeutralButton("Источники"){_,_->
+                    val sources=stats.optJSONObject("Sources")?:JSONObject()
+                    val report=sources.keys().asSequence().sorted().joinToString("\n"){it+" · "+sources.optInt(it)}
+                    AlertDialog.Builder(context).setTitle("Источники").setMessage(report.ifEmpty{"Нет результатов"}).show()
+                }.setAdapter(adapter){_,i->
+                val id=ids.getOrNull(i) ?: return@setAdapter
+                AlertDialog.Builder(context).setItems(arrayOf("Закрепить","Избранное","Блокировать","Сбросить")){_,j->
+                    val rules=lines("rules").filterNot{it.endsWith(":"+id)||j==0&&it.startsWith("pin:")}.toMutableList()
+                    if(j<3) rules.add(listOf("pin","favorite","block")[j]+":"+id)
+                    change("rules",org.json.JSONArray(rules))
+                }.show()
+            }.show()
+            val refresh=scope.launch {
+                var stamp=-1L
+                while(dialog.isShowing){
+                    val updated=withContext(Dispatchers.IO){
+                        val at=reportFile.lastModified()
+                        if(at==stamp)null else runCatching {
+                            val data=JSONObject(reportFile.readText())
+                            val rows=data.optJSONArray("Servers")?:org.json.JSONArray()
+                            val values=(0 until rows.length()).mapNotNull { index ->
+                                val r=rows.optJSONObject(index) ?: return@mapNotNull null
+                                if(r.optString("ID").isBlank())return@mapNotNull null
+                                val speed=r.optLong("SpeedKbps")
+                                val quality=if(speed>0)" · "+speed+" кбит/с · "+r.optLong("Stability")+"%" else ""
+                                r.getString("ID") to (r.optString("Country")+" "+r.optString("Protocol").uppercase()+
+                                    " · "+r.optLong("MS")+" мс"+quality+"\n"+r.optString("IP"))
+                            }
+                            Triple(at,data,values)
+                        }.getOrNull()
+                    }
+                    if(updated!=null && dialog.isShowing){
+                        stamp=updated.first
+                        stats=updated.second
+                        ids=updated.third.map{it.first}
+                        adapter.setNotifyOnChange(false)
+                        adapter.clear()
+                        adapter.addAll(updated.third.map{it.second})
+                        adapter.notifyDataSetChanged()
+                    }
+                    val counters=withContext(Dispatchers.IO){
+                        val file=File(folder,"progress.json")
+                        if(file.lastModified()>=stamp)runCatching{JSONObject(file.readText())}.getOrNull() else null
+                    }?:stats
+                    if(dialog.isShowing)dialog.setTitle("Проверено "+counters.optInt("Checked")+" / "+
+                        counters.optInt("Total")+" · работают "+counters.optInt("Working"))
+                    delay(1000)
+                }
+            }
+            dialog.setOnDismissListener { refresh.cancel() }
+        })
+        PixelButton("Сбросить правила",{change("rules",org.json.JSONArray())})
+        val enabled=prefs.getBoolean("enabled",true)
+        PixelButton("Автопроверка обновлений · "+if(enabled)"вкл" else "выкл",{prefs.edit().putBoolean("enabled",!enabled).apply();rev++})
+        PixelButton("Проверить обновления",{scope.launch{
+            runCatching{withContext(Dispatchers.IO){app.plastun.core.AppUpdates.check(BuildConfig.VERSION_NAME)}}.onSuccess{(msg,url)->
+                if(url==null)notifyUser(msg) else ReleaseChecks.offer.value=msg to url
+            }.onFailure{notifyUser("Не удалось проверить обновления")}
+        }})
+    }
+}

@@ -157,3 +157,20 @@ class Proxy:
             for name, (kind, value) in changes.items():
                 winreg.SetValueEx(key, name, 0, kind, value)
         self.notify()
+
+
+def guard_proxy(state,pipe):
+    import msvcrt,time
+    pipe.read(1)
+    proxy=Proxy(state)
+    if not proxy.path.exists():return
+    with (Path(state)/"instance.lock").open("a+b") as lock:
+        for _ in range(100):
+            lock.seek(0)
+            try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError:
+                time.sleep(.1)
+                continue
+            proxy.restore()
+            return
+        raise RuntimeError("Instance lock still held")

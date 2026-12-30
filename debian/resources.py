@@ -116,14 +116,117 @@ def settings(path):
     return validate_settings(value)
 
 
+DEFAULTS = {**DEFAULTS, "automatic_updates":True}
+from shared_policy import MODE_LABELS, STRATEGY_LABELS
+MODES = tuple(MODE_LABELS)
+STRATEGIES = tuple(STRATEGY_LABELS)
+PROFILE_KEYS = {"profile_mode","strategy","preview_enabled","proxy_links","imported_links","route_rules","refresh_minutes","automatic_updates"}
+
+
+def tor_optional(policy):
+    return (policy.get("profile_mode")=="mixed" and not policy.get("strict_privacy")
+            and "tor" not in policy.get("applications",{}).values() and "pin:tor" not in policy.get("route_rules",[]))
+
+
+def requires_tor(policy):
+    return policy.get("strict_privacy") or policy.get("profile_mode","tor") in ("mixed","tor") or "tor" in policy.get("applications",{}).values()
+
+
+def tor_preview_allowed(policy):
+    return (policy.get("profile_mode") in ("tor","mixed") and policy.get("preview_enabled",True)
+            and not policy.get("strict_privacy") and not policy.get("whitelist"))
+
+
+def profile_options(policy,folder,preview=False):
+    mode = policy.get("profile_mode","tor")
+    if policy.get("strict_privacy") or mode=="tor" or preview and not policy.get("preview_enabled",True):
+        return None
+    return dict(type="plastun-profiles",tag="profiles",dir=str(folder.resolve()),mode=mode,
+                country=policy.get("exit_country","").upper(),strategy=policy.get("strategy","auto"),
+                links=policy.get("proxy_links",[]),imported=policy.get("imported_links",[]),
+                rules=policy.get("route_rules",[]),interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
+
+
+def profile_status(folder):
+    try:
+        row=json.loads((folder/"route.json").read_text(encoding="utf-8"))
+        if not row.get("Protocol"):
+            return "Проверка серверов…"
+        return f"{row['Protocol'].upper()} · {row['Country']} · {row['MS']} мс | IP {row['IP']}"
+    except (OSError,ValueError,KeyError,AttributeError):
+        return "Проверка серверов…"
+
+
+def public_archive(directory,policy):
+    import hashlib
+    if policy.get("strict_privacy"):
+        raise ValueError("Экспорт отключён в строгом режиме")
+    links=policy.get("proxy_links",[])
+    suffix="-"+hashlib.sha256("\n".join(links).encode()).hexdigest()[:32] if links else ""
+    return directory/f"public-lists{suffix}.zip"
+
+
+def import_zip(path):
+    import zipfile,zlib
+    if path.stat().st_size > 96<<20:
+        raise ValueError("Архив больше 96 МиБ")
+    try:
+        with zipfile.ZipFile(path) as z:
+            entries=z.infolist()
+            files=[x for x in entries if x.filename=="all.txt"]
+            if len(entries)>32 or sum(x.file_size for x in entries)>96<<20 or len(files)!=1 or not 0<files[0].file_size<=64<<20:
+                raise ValueError("Нужен ZIP с одним all.txt до 64 МиБ")
+            unique={}
+            with z.open(files[0]) as stream:
+                while raw:=stream.readline(16387):
+                    if len(raw)>16386:
+                        raise ValueError("Слишком длинная строка")
+                    line=raw.decode().rstrip("\r\n")
+                    if line.strip():
+                        unique[line]=None
+    except (zipfile.BadZipFile,RuntimeError,EOFError,zlib.error) as e:
+        raise ValueError("Повреждённый ZIP") from e
+    if not unique:
+        raise ValueError("Нет серверов")
+    validate_settings({"imported_links":list(unique)})
+    return list(unique)
+
+
+def merge_import(existing,path):
+    from itertools import chain
+    return list(dict.fromkeys(chain(existing,import_zip(path))))
+
+
+def validate_profiles(value):
+    if value.setdefault("profile_mode","mixed") not in MODES or value.setdefault("strategy","auto") not in STRATEGIES:
+        raise ValueError("Неверный режим")
+    if type(value.setdefault("refresh_minutes",60)) is not int or not 5<=value["refresh_minutes"]<=1440:
+        raise ValueError("Введите 5–1440 минут")
+    if type(value.setdefault("preview_enabled",True)) is not bool:
+        raise ValueError("Проверьте настройку")
+    for key in ("proxy_links","imported_links","route_rules"):
+        rows=value.setdefault(key,[])
+        if not isinstance(rows,list) or any(not isinstance(x,str) or not 0<len(x.encode())<=16384 or any(c in x for c in "\r\n\0") for x in rows):
+            raise ValueError("Неверный список")
+        if key=="route_rules":
+            if any(not re.fullmatch(r"(favorite|block|pin):([0-9a-f]{16}|tor)",x) for x in rows):
+                raise ValueError("Неверное правило")
+        elif any(not re.match(r"^(vless|vmess|trojan|ss|hy2|hysteria2|tuic|socks5?|https?)://.+",x)
+                 and not (key=="proxy_links" and x.startswith("sub+https://") and urlsplit(x[4:]).hostname) for x in rows):
+            raise ValueError("Проверьте формат ссылки")
+    if sum(s.startswith("sub+") for s in value["proxy_links"])>8:
+        raise ValueError("До восьми подписок")
+
+
 def validate_settings(value):
     known_keys = {
         "mirrors", "obfuscated_only", "custom_only", "applications", "lan_proxy", "anti_dpi",
         "whitelist", "strict_udp", "allow_lan", "captive_portal", "adaptive_bridges",
         "exit_probe_interval_minutes", "direct_domains", "exit_probe_count", "fixed_exit", "exit_country", "strict_privacy", "allow_direct_resource_bootstrap",
     }
-    if not isinstance(value, dict) or set(value) - known_keys:
+    if not isinstance(value, dict) or set(value) - known_keys - PROFILE_KEYS:
         raise ValueError("Неизвестное поле настроек")
+    validate_profiles(value)
     for key, default in DEFAULTS.items():
         if not isinstance(value.get(key, default), bool):
             raise ValueError(f"{key} должен быть true или false")

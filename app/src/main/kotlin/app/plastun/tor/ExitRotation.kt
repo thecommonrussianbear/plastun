@@ -89,7 +89,7 @@ internal class ExitDisplay {
     @Synchronized fun complete(ticket: Long, now: Long, ip: String?, country: String?): String? {
         active = false
         if (ticket != revision) return null
-        next = now + if (ip == null || country == null) 60_000L else 300_000L
+        next = now + if (ip == null || country == null) 30_000L else 60_000L
         if (ip == null) return "IP и страна неизвестны"
         val code = country?.trim()?.uppercase(Locale.ROOT)?.takeIf { it in Locale.getISOCountries() }
         return "$ip · ${code ?: "—"}"

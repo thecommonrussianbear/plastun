@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import errno
 import ipaddress
 import resources
-from exit_pin import ExitPin, PENDING, fingerprint
+from exit_pin import ExitPin, PENDING, fingerprint, candidates as exit_candidates
 import json
 import os
 from pathlib import Path
@@ -66,6 +66,9 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             "stack": "gvisor",
         }]
     policy = policy or {}
+    from resources import profile_options
+    profile = profile_options(policy,state / "profiles")
+    main_route = "profiles" if profile else "tor"
     private = policy.get("strict_privacy", False)
     if private and proxy:
         raise ValueError("Строгая приватность доступна в режиме TUN")
@@ -158,6 +161,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
         "outbounds": [
             {"type": "tor-unix", "tag": "tor", "path": str(runtime / "tor.sock")},
             {"type": "direct", "tag": "direct"},
+            *([profile] if profile else []),
             *transport_outbounds,
         ],
         "route": {
@@ -177,7 +181,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                     {"ip_is_private": True, "action": "reject"},
                 ] if private else [
                     # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
-                    *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": "tor"}]),
+                    *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": main_route}]),
                     ({"ip_is_private": True, "outbound": "direct"} if allow_lan
                      else {"ip_is_private": True, "action": "reject"}),
                     *app_rules,
@@ -189,7 +193,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                      else {"network": "udp", "outbound": "direct"}),
                 ]),
             ],
-            "final": "tor",
+            "final": main_route,
             "auto_detect_interface": True,
             "default_domain_resolver": "dns-ru",
         },
@@ -215,6 +219,8 @@ def bridge_plan(custom, bundled, options, history_path):
     remaining = [bridge for bridge in fallback if bridge not in ranked_set]
     batches = ([own[i:i+12] for i in range(0, len(own), 12)] + [[bridge] for bridge in ranked]
                + [remaining[i:i+12] for i in range(0, len(remaining), 12)])
+    if not batches and resources.tor_optional(options):
+        return [[]], []
     if not batches:
         raise ValueError("No Tor bridges match the configured transport policy")
     return batches, fallback
@@ -278,6 +284,14 @@ def check_build():
                 )), encoding="utf-8")
                 subprocess.run([project / "native/build/linux/sing-box", "check", "-c", config], check=True)
         resource_path = project / "build/debian-assets"
+        import resources as checks_resources
+        for mode in checks_resources.MODES:
+            for proxy in (True, False):
+                policy=checks_resources.validate_settings({"profile_mode":mode})
+                cfg=sing_box_config(999,work,work,resource_path,proxy=proxy,policy=policy)
+                assert cfg["route"]["final"]==("tor" if mode=="tor" else "profiles")
+                config.write_text(json.dumps(cfg),encoding="utf-8")
+                subprocess.run([project/"native/build/linux/sing-box","check","-c",config],check=True)
         config.write_text(json.dumps(sing_box_config(
             999, work, work, resource_path, policy={"strict_privacy": True},
             transport_proxy=(12335, "test", "test"), vless=[sample], vless_feed=work / "vless-feed.json",
@@ -391,13 +405,15 @@ class ExitMonitor:
 
     def check(self, ticket):
         try:
+            started=time.monotonic()
             ip = exit_ip(self.socks)
+            elapsed=max(1,round((time.monotonic()-started)*1000))
             country = exit_country(self.control, ip, compact=True)
             known = country in EXIT_COUNTRY_NAMES
-            interval = 300 if known else 60
-            self.result = ticket, f"{ip} · {country if known else '—'}", interval
+            interval = 60 if known else 30
+            self.result = ticket, f"{ip} · {country if known else '—'} · {elapsed} мс", interval
         except (OSError, ValueError, subprocess.SubprocessError):
-            self.result = ticket, "IP и страна неизвестны", 60
+            self.result = ticket, "IP и страна неизвестны", 30
 
     def tick(self, route, now):
         if self.route != route:
@@ -454,7 +470,7 @@ def _rotate(control, socks, history, report, wait, pin):
         remember(before)
     if pin is not None:
         try:
-            choices = pin.tested(control, report)[:5]
+            choices = pin.tested(control, report)
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
             return "Проверка нод недоступна. Выход сохранён."
         if not choices:
@@ -588,6 +604,10 @@ def serve_rotation(runtime, control, socks, pin, stop):
                     def send(message, recent=None):
                         client.sendall(json.dumps([message, recent]).encode() + b"\n")
 
+                    if getattr(pin, "profile_dir", None):
+                        (pin.profile_dir / "next").touch()
+                        send("Смена сервера запрошена", history)
+                        continue
                     if pin and (pin.fixed and pin.current == PENDING or pin.busy):
                         send("Дождитесь выбора выхода Tor", history)
                         continue
@@ -709,10 +729,26 @@ def rank_samples(samples, baseline=None):
     return ordered
 
 
-def test_exits(ids, socks, control, cancel, report, country, baseline=None):
+def download_times(socks,cancel,identity):
+    from bridge_health import measure, BRIDGE_CHECKS
+    size=BRIDGE_CHECKS["download_bytes"]
+    for url in (BRIDGE_CHECKS["download_url"],f"https://speed.cloudflare.com/__down?bytes={size}"):
+        times=[]
+        for _ in range(3):
+            if cancel.is_set():return []
+            elapsed=measure(socks,url,size,cancel,identity=identity)
+            if not elapsed or elapsed<=0:
+                if times:return []
+                break
+            times.append(elapsed)
+        if len(times)==3:return sorted(times)
+    return []
+
+
+def test_exits(ids, socks, control, cancel, report, country, baseline=None, *, samples=None, first=False):
     from bridge_health import measure, BRIDGE_CHECKS
     size = BRIDGE_CHECKS["download_bytes"]
-    samples = []
+    if samples is None:samples=[]
     leader = ""
     for index, relay in enumerate(ids, 1):
         if cancel.is_set():
@@ -730,17 +766,13 @@ def test_exits(ids, socks, control, cancel, report, country, baseline=None):
         latency = measure(socks, BRIDGE_CHECKS["health_urls"][0], 0, cancel, identity=identity)
         if not latency or latency <= 0:
             continue
-        times = []
-        for _ in range(3):
-            elapsed = measure(socks, BRIDGE_CHECKS["download_url"], size, cancel, identity=identity)
-            if not elapsed or elapsed <= 0:
-                break
-            times.append(elapsed)
+        times=download_times(socks,cancel,identity)
         if len(times) == 3:
             samples.append((relay, sorted(times), latency))
             _, best, delay = rank_samples(samples)[0]
             leader = f" · лидер {size * 8 / best[1] / 1e6:.2f} Мбит/с · {delay * 1000:.0f} мс"
             report(prefix + leader)
+            if first:break
     return [] if cancel.is_set() else [item[0] for item in rank_samples(samples, baseline)]
 
 
@@ -760,7 +792,15 @@ def configure_exit_tests(pin, checks, runtime, start, render, tcp=False):
         try:
             report("Запуск отдельного Tor для проверки нод…")
             def benchmark(socks, control):
-                return test_exits(ids, socks, control, cancel, report, pin.country, baseline)
+                if not pin.scan:
+                    return test_exits(ids,socks,control,cancel,report,pin.country,baseline,first=getattr(pin,"manual",False))
+                measured=[]
+                if baseline:
+                    test_exits([baseline],socks,control,cancel,report,pin.country,baseline,samples=measured)
+                country_sweep(pin.scan,socks,control,cancel,pin.scan_folder,checks.policy.get("strategy")=="eco",report,
+                              budget=120,pending=lambda more:setattr(pin,"scan_pending",more),
+                              measured=measured,first=not baseline)
+                return [item[0] for item in rank_samples(measured,baseline)]
             def render_first(work, batch, listeners):
                 return render(work, batch, listeners, ids[0])
             try:
@@ -849,24 +889,31 @@ def run():
         sources = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
     updated = state / "resources"
     policy = settings(sources)
+    needs_tor = resources.requires_tor(policy)
+    optional = resources.tor_optional(policy)
+    profile_dir = state / "profiles" if resources.profile_options(policy,state) else None
     pin = ExitPin(state, cache_file(updated, "tor/geoip"), policy["exit_country"], policy["fixed_exit"])
     vless = []
-    if policy.get("whitelist", False):
+    if needs_tor and policy.get("whitelist", False):
         subscription = cache_file(updated, "whitelist-vless.txt")
         vless = vless_candidates(subscription, private=policy["strict_privacy"])
-        if not vless:
+        if not vless and optional:
+            needs_tor = False
+        elif not vless:
             raise RuntimeError("No supported VLESS servers; download resources before connecting")
     transport_proxy = None
-    if vless or policy["anti_dpi"] or policy["strict_privacy"]:
+    if needs_tor and (vless or policy["anti_dpi"] or policy["strict_privacy"]):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             transport_proxy = (listener.getsockname()[1], secrets.token_hex(16), secrets.token_hex(16))
     custom = bridges.read_text(encoding="utf-8") if bridges.is_file() else ""
     bundled = ""
-    if not policy.get("custom_only", False):
+    if needs_tor and not policy.get("custom_only", False):
         bundled = cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
     history_path = state / ("bridge-history-proxy.json" if proxy else "bridge-history-tun.json")
-    batches, candidates = bridge_plan(custom, bundled, policy, history_path)
+    batches, candidates = bridge_plan(custom, bundled, policy, history_path) if needs_tor else ([[]], [])
+    needs_tor = needs_tor and bool(batches[0])
+    pin.profile_dir = profile_dir
     routes = AdaptiveRoutes(runtime)
     listeners = routes.listeners() + [f"ControlSocket {runtime / 'control.sock'}",
                                       f"CookieAuthFile {runtime / 'control.authcookie'}"]
@@ -915,14 +962,21 @@ def run():
     try:
         if stopping:
             return
-        verifier = subprocess.Popen([*tor_command, torrc, "--verify-config"], start_new_session=True)
-        while not stopping and verifier.poll() is None:
-            time.sleep(0.05)
-        if stopping:
-            return
-        if verifier.returncode:
-            raise subprocess.CalledProcessError(verifier.returncode, verifier.args)
-        verifier = None
+        tor_child = None
+        if needs_tor:
+            try:
+                verifier = subprocess.Popen([*tor_command, torrc, "--verify-config"], start_new_session=True)
+                while not stopping and verifier.poll() is None:
+                    time.sleep(0.05)
+                if stopping:
+                    return
+                if verifier.returncode:
+                    raise subprocess.CalledProcessError(verifier.returncode, verifier.args)
+            except (OSError, subprocess.CalledProcessError):
+                if not optional:
+                    raise
+                needs_tor = False
+            verifier = None
         children.append(subprocess.Popen([LIB / "sing-box", "run", "-c", config], start_new_session=True))
         if stopping:
             return
@@ -939,12 +993,19 @@ def run():
                     time.sleep(0.1)
             else:
                 raise RuntimeError("The bridge proxy did not start")
-        children.append(subprocess.Popen([*tor_command, torrc], start_new_session=True))
+        if needs_tor:
+            try:
+                tor_child = subprocess.Popen([*tor_command, torrc], start_new_session=True)
+                children.append(tor_child)
+            except OSError:
+                if not optional:
+                    raise
+                needs_tor = False
         if proxy:
             for _ in range(100):
                 if stopping:
                     return
-                if any(child.poll() is not None for child in children):
+                if any(child.poll() is not None for child in children if not (optional and child is tor_child)):
                     raise RuntimeError("A Plastun component exited during startup")
                 try:
                     with socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=0.1):
@@ -976,7 +1037,16 @@ def run():
             marker.touch()
         except OSError:
             pass
-        while not stopping and all(child.poll() is None for child in children):
+        while not stopping and all(child.poll() is None for child in children if not (optional and child is tor_child)):
+            if optional and needs_tor and tor_child.poll() is not None:
+                needs_tor = False
+            if not needs_tor:
+                label = resources.profile_status(profile_dir)
+                if notify_socket and label != published:
+                    notify_systemd(notify_socket, ("STATUS=Маршрут · " + label).encode())
+                    published = label
+                time.sleep(1)
+                continue
             now = time.monotonic()
             if checks.active_batch and pin.can_probe(progress):
                 pin.tick(control, now)
@@ -987,18 +1057,23 @@ def run():
                 revision = 0
             ready = progress >= 100 and checks.profile and checks.outage is None and not checks.failures
             ready = ready and (not pin.fixed or pin.current != PENDING)
-            label = monitor.tick((checks.epoch, revision, pin.current, routes.active) if ready else None, now)
+            label = monitor.tick((checks.epoch, revision, pin.current, routes.active) if ready and not profile_dir else None, now)
             label = ("Фикс. · " if pin.fixed else "Авто · ") + (label or pin.error or "нет связи · N сменить")
             if pin.error and pin.error not in label:
                 label += " | " + pin.error
             label += f" [probes={pin.count},{pin.interval_seconds // 60}]"
+            if profile_dir:
+                label = resources.profile_status(profile_dir)
             if notify_socket and label != published:
                 try:
-                    notify_systemd(notify_socket, ("STATUS=Tor · " + (label or "ожидание")).encode())
+                    notify_systemd(notify_socket, (("STATUS=Маршрут · " if profile_dir else "STATUS=Tor · ") + (label or "ожидание")).encode())
                     published = label
                 except OSError:
                     pass
             if unhealthy and checks.needs_reset():
+                if optional:
+                    needs_tor = False
+                    continue
                 if not policy["strict_privacy"]:
                     raise RuntimeError("Tor still unreachable after three recovery rounds")
                 reset_tor_network(control)
@@ -1056,8 +1131,253 @@ def run():
             stop_children([recovery_updater])
 
 
+TRACE_URLS=("https://www.cloudflare.com/cdn-cgi/trace","https://api.myip.com/")
+
+
+def tor_trace(socks,cancel,identity=None):
+    identity=identity or secrets.token_hex(16)
+    for url in TRACE_URLS:
+        if cancel.is_set():break
+        try:result=trace_request(socks,cancel,identity,url)
+        except (ValueError,TypeError,AttributeError):continue
+        if result:return result
+    return None
+
+
+def trace_request(socks,cancel,identity,url):
+    began=time.monotonic()
+    args=[resources.CURL,"-q","-fsS","--proto","=https","--proxy",socks,
+          "--noproxy","","--proxy-user",(identity or secrets.token_hex(16))+":check",
+          "--max-time","5","--max-filesize","8192",url]
+    proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    try:
+        while proc.poll() is None:
+            if cancel.wait(.05) or time.monotonic()-began>12:return None
+        data=proc.stdout.read(8193)
+    finally:
+        if proc.poll() is None:proc.kill()
+        proc.wait()
+        proc.stdout.close()
+    if proc.returncode or len(data)>8192:return None
+    info=json.loads(data) if url==TRACE_URLS[1] else dict(x.split("=",1) for x in data.decode().splitlines() if "=" in x)
+    actual=info.get("loc",info.get("cc","")).upper()
+    ip=ipaddress.ip_address(str(info.get("ip","")))
+    if actual not in EXIT_COUNTRY_NAMES or not ip.is_global or ip.is_multicast:return None
+    return actual,max(1,round((time.monotonic()-began)*1000))
+
+
+def country_sweep(groups,socks,control,cancel,folder,eco=False,report=None,*,budget=0,pending=None,measured=None,first=False):
+    """Visit every eligible fingerprint once per pass, interleaving countries."""
+    folder.mkdir(parents=True,exist_ok=True)
+    def read(name):
+        try:
+            data=json.loads((folder/name).read_text(encoding="utf-8"))
+            return data if isinstance(data,dict) else {}
+        except (OSError,ValueError):return {}
+    checkpoint=read("tor-pass.json")
+    started=last_save=time.monotonic()
+    history=read("tor-samples.json")
+    failed=set(checkpoint.get("failed",[]))
+    healthy=bool(checkpoint.get("healthy"))
+    samples=history
+    allowed={relay:code for code,ids in groups.items() for relay in ids}
+    now=int(time.time())
+    samples={relay:row for relay,row in samples.items() if relay in allowed and relay not in failed and isinstance(row,list) and len(row)>=3 and row[-1]!="miss"
+             and row[0]==allowed[relay] and type(row[1])==int and 0<row[1]<=60000
+             and type(row[2])==int and 0<=now-row[2]<1800}
+    order=sorted((depth,code,relay) for code,ids in groups.items()
+                 for depth,relay in enumerate(sorted(set(ids))) if allowed[relay]==code)
+    prior=checkpoint.get("done",{})
+    done={relay:code for relay,code in allowed.items() if isinstance(prior,dict) and prior.get(relay)==code}
+    if len(done)==len(order):done.clear()
+    connected=bool(done and checkpoint.get("connected"))
+    preferred={}
+    if first:
+        cached=[]
+        for _,_,relay in order:
+            row=samples.get(relay,[])
+            if len(row)!=4:continue
+            times=row[3]
+            if isinstance(times,list) and len(times)==3 and all(type(t) in (float,int) and 0<t<=60 for t in times):
+                cached.append((relay,sorted(times),row[1]/1000))
+        ranked=rank_samples(cached)
+        if ranked:
+            if not connected:done.pop(ranked[0][0],None)
+            preferred={row[0]:i for i,row in enumerate(ranked)}
+    todo=[entry for entry in order if entry[2] not in done]
+    if preferred:todo.sort(key=lambda item:preferred.get(item[2],len(preferred)))
+    found={}
+    live={}
+    for code,ms,*_ in samples.values():live[code]=min(ms,live.get(code,ms))
+    def save():
+        nonlocal last_save
+        best=dict(found)
+        for code,ms,*_ in samples.values():best[code]=min(best.get(code,ms),ms)
+        state={"done":done if len(done)<len(order) else {},"checked":len(done),"total":len(order)}
+        if len(done)<len(order):state.update(failed=sorted(failed),healthy=healthy,connected=connected)
+        for name,value in (("tor-samples.json",history),("tor-countries.json",best),("tor-pass.json",state)):
+            resources.save(folder/name,json.dumps(value).encode())
+        last_save=time.monotonic()
+    for index,(_,code,relay) in enumerate(todo):
+        if cancel.is_set() or (index and budget and time.monotonic()-started>=budget):break
+        if report:report(f"Tor · {code} · {len(done)+1}/{len(order)}")
+        ready=False
+        samples.pop(relay,None)
+        try:
+            with control() as command:command("SETCONF ExitNodes=$"+fingerprint(relay))
+            identity=secrets.token_hex(16)
+            sample=tor_trace(socks,cancel,identity)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+            sample=None
+        if cancel.is_set():break
+        if not sample:
+            if relay in history:failed.add(relay)
+        else:
+            actual,ms=sample
+            if actual!=code:found[actual]=min(found.get(actual,ms),ms)
+            else:
+                healthy=True
+                failed.discard(relay)
+                history[relay]=samples[relay]=[code,ms,int(time.time())]
+                live[code]=min(ms,live.get(code,ms))
+                resources.save(folder/"tor-countries.json",json.dumps(live).encode())
+                if measured is not None:
+                    times=download_times(socks,cancel,identity)
+                    if cancel.is_set():break
+                    if times:
+                        ready=True
+                        history[relay].append(times)
+                        measured.append((relay,times,ms/1000))
+                        if report:
+                            from bridge_health import BRIDGE_CHECKS
+                            speed=BRIDGE_CHECKS["download_bytes"]*8/times[1]/1e6
+                            report(f"Tor · {code} · {ms} мс · {speed:.2f} Мбит/с · {len(done)+1}/{len(order)}")
+        if first and ready:connected=True
+        done[relay]=code
+        status=f"Tor · {len(done)}/{len(order)}"
+        if ready:
+            from bridge_health import BRIDGE_CHECKS
+            status+=f" · {code} · {ms} мс · {BRIDGE_CHECKS['download_bytes']*8/times[1]/1e6:.2f} Мбит/с · {round(100*times[0]/times[2])}%"
+        resources.save(folder/"tor-live.json",json.dumps({"text":status}).encode())
+        if index==0 or time.monotonic()-last_save>=15:save()
+        if first and ready:break
+        if index+1<len(todo) and cancel.wait(1.0 if eco else .15):break
+    if healthy and len(done)==len(order):
+        for relay in failed.intersection(done):
+            row=history.get(relay)
+            if isinstance(row,list) and row:
+                if row[-1]=="miss":history.pop(relay)
+                else:row.append("miss")
+    save()
+    if pending:pending(len(done)<len(order))
+    return sorted(samples,key=lambda relay:samples[relay][1])
+
+
+def tor_preview(policy, folder, bridges, cancel, *, start=None, layout=None):
+    """Measure isolated Tor circuits without changing system routing or the main Tor."""
+    if not resources.tor_preview_allowed(policy) or cancel.is_set():
+        return
+    folder.mkdir(parents=True,exist_ok=True)
+    updated=folder.parent/"resources"
+    custom=bridges.read_text(encoding="utf-8") if bridges.is_file() else ""
+    bundled="" if policy["custom_only"] else cache_file(updated,"bridges.txt").read_text(encoding="utf-8")
+    batches,_=bridge_plan(custom,bundled,policy,folder/"bridge-history.json")
+    runtime=folder
+    lyrebird=LIB/"lyrebird"
+    geoip=RESOURCES/"tor"
+    if layout:
+        runtime,_,lyrebird,geoip,updated,_=layout()
+    @contextmanager
+    def isolated(config):
+        child=subprocess.Popen([LIB/"tor","--defaults-torrc","/dev/null","-f",config],
+                               start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:yield child
+        finally:stop_children([child])
+    country=policy["exit_country"]
+    def render(work,group,listeners):
+        text=tor_config(work,work,group,lyrebird,geoip,updated,listeners=listeners,exit_country=country)
+        return text.replace(str(lyrebird),'"'+lyrebird.as_posix()+'"')
+    def measure(socks,control):
+        with control() as command:status=command("GETINFO ns/all")
+        locations={}
+        geo=cache_file(updated,"tor/geoip") if updated is not None else geoip/"geoip"
+        pool=exit_candidates(status,geo,country,PENDING,locations)
+        groups={}
+        for relay in pool:
+            groups.setdefault(locations[relay],[]).append(relay)
+        return bool(country_sweep(groups,socks,control,cancel,folder,policy["strategy"]=="eco",measured=[]))
+    for batch in batches[:2]:
+        if not batch or cancel.is_set():return
+        if probe_bridge(tuple(batch),cancel,runtime,start or isolated,render,tcp_loopback=True,benchmark=measure):return
+
+
+@contextmanager
+def profile_owner(state, preview):
+    # VPN startup creates /run/plastun. Wait for the preview to observe it
+    # and release its children before writing the same history.
+    import fcntl
+    with (state/".profiles.lock").open("a") as lock:
+        deadline=time.monotonic()+15
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if preview:
+                    yield False
+                    return
+                if time.monotonic()>=deadline:raise RuntimeError("Проверка серверов ещё не остановилась")
+                time.sleep(.1)
+        yield True
+
+
+def preview_system():
+    policy=settings(Path(os.environ["CREDENTIALS_DIRECTORY"])/"sources.json")
+    folder=Path(os.environ["STATE_DIRECTORY"])/"profiles"
+    item=resources.profile_options(policy,folder,True)
+    if Path("/run/plastun").exists():return
+    stop=Event()
+    deadline=time.monotonic()+900
+    def renew(*_):
+        nonlocal deadline
+        deadline=time.monotonic()+900
+    signal.signal(signal.SIGCONT,renew)
+    signal.signal(signal.SIGTERM,lambda *_:stop.set())
+    def worker():
+        while not stop.is_set() and resources.tor_preview_allowed(policy):
+            try:
+                tor_preview(policy,folder,Path(os.environ["CREDENTIALS_DIRECTORY"])/"bridges.txt",stop)
+            except (ValueError,OSError,RuntimeError,subprocess.SubprocessError):
+                pass
+            stop.wait(1500 if policy.get("strategy")=="eco" else 900)
+    thread=Thread(target=worker,daemon=True)
+    thread.start()
+    child=None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            if item:
+                config={"log":{"disabled":True},"outbounds":[{"type":"direct","tag":"direct"},item]}
+                path=Path(tmp)/"config.json"
+                path.write_text(json.dumps(config),encoding="utf-8")
+                child=subprocess.Popen([LIB/"sing-box","run","-c",path],start_new_session=True)
+            while not stop.is_set() and time.monotonic()<deadline and not Path("/run/plastun").exists():
+                if child and child.poll() is not None:
+                    child=None
+                    break
+                if not thread.is_alive() and not child:break
+                stop.wait(.5)
+    finally:
+        stop.set()
+        if child:stop_children([child])
+        thread.join(5)
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-build"]:
+    if sys.argv[1:] == ["--preview"]:
+        with profile_owner(Path(os.environ["STATE_DIRECTORY"]),True) as acquired:
+            if acquired:preview_system()
+    elif sys.argv[1:] == ["--check-build"]:
         check_build()
     elif sys.argv[1:2] == ["--probe-option"]:
         if len(sys.argv) != 5 or sys.argv[2] not in ("vpn", "proxy"):
@@ -1068,6 +1388,9 @@ if __name__ == "__main__":
             raise SystemExit(str(error)) from None
     elif sys.argv[1:] in (["--newnym", "proxy"], ["--newnym", "vpn"]):
         newnym_cli(sys.argv[2])
+    elif not sys.argv[1:] and "STATE_DIRECTORY" in os.environ:
+        with profile_owner(Path(os.environ["STATE_DIRECTORY"]),False):
+            run()
     else:
         run()
 

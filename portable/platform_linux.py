@@ -61,7 +61,7 @@ class Proxy:
 
     def enable(self, port):
         if os.geteuid() == 0:
-            raise RuntimeError("System Proxy запускается обычным пользователем. Для root используйте TUN.")
+            raise RuntimeError("Системный прокси запускается обычным пользователем. Для root используйте TUN.")
         self.restore()
         changes = [(f"{self.schema}.{protocol}", key, value)
                    for protocol in ("http", "https", "socks")

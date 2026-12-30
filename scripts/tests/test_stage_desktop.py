@@ -50,12 +50,12 @@ app.stop = MagicMock()
 app.start = MagicMock()
 screen = MagicMock()
 screen.getmaxyx.return_value = (18, 50)
-screen.get_wch.side_effect = map(ord, "4i7\nc10\ni2\x1bq")
+screen.get_wch.side_effect = map(ord, "4i7\ni2\x1bq")
 with patch.object(curses, "has_colors", return_value=False):
     client["interface"](screen, app)
-assert app.pin.count == 10 and app.pin.interval_seconds == 420
-assert app.pin.current == "AB"*20 and app.tick.call_count > 10
-assert json.loads(app.config.read_text()) == {"exit_probe_count":10,"exit_probe_interval_minutes":7}
+assert app.pin.interval_seconds == 420
+assert app.pin.current == "AB"*20 and app.tick.call_count >= 8
+assert json.loads(app.config.read_text()) == {"exit_probe_interval_minutes":7}
 app.stop.assert_not_called()
 app.start.assert_not_called()
 """], cwd=root, check=True)

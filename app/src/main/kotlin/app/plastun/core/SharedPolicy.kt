@@ -2,6 +2,8 @@
 package app.plastun.core
 
 internal object SharedPolicy {
+    val MODE_LABELS = linkedMapOf("mixed" to "\u0421\u043c\u0435\u0448\u0430\u043d\u043d\u044b\u0439 (MIXED)", "auto" to "\u0410\u0432\u0442\u043e \u0431\u0435\u0437 Tor (AUTO)", "tor" to "Tor", "manual" to "\u0412\u0440\u0443\u0447\u043d\u0443\u044e (MANUAL)", "vless" to "VLESS", "proxy" to "\u041f\u0440\u043e\u043a\u0441\u0438 (PROXY)", "vmess" to "VMess", "trojan" to "Trojan", "shadowsocks" to "Shadowsocks", "tuic" to "TUIC", "hysteria2" to "Hysteria2", "http" to "HTTP", "socks" to "SOCKS")
+    val STRATEGY_LABELS = linkedMapOf("auto" to "\u0410\u0432\u0442\u043e", "latency" to "\u041c\u0438\u043d\u0438\u043c\u0430\u043b\u044c\u043d\u0430\u044f \u0437\u0430\u0434\u0435\u0440\u0436\u043a\u0430", "speed" to "\u041c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u0430\u044f \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c", "eco" to "\u042d\u043a\u043e\u043d\u043e\u043c\u0438\u044f \u0442\u0440\u0430\u0444\u0438\u043a\u0430", "private" to "\u041b\u0438\u0447\u043d\u044b\u0435 \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0438")
     const val RU_DNS = "77.88.8.8"
     val RU_SUFFIXES = listOf("ru", "su", "xn--p1ai", "xn--80adxhks", "xn--p1acf", "xn--d1acj3b", "moscow", "tatar")
     val FAKEIP_RANGES = listOf("198.18.0.0/15", "fc00::/18")

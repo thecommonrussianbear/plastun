@@ -18,10 +18,13 @@ data class CoreStatus(
     val exitLabel: String = "",
     val exitMessage: String = "",
     val changingExit: Boolean = false,
+    val profileMode: String = "tor",
+    val traffic: String = "",
 ) {
     val connected: Boolean get() = phase == CorePhase.CONNECTED
 
     fun toIntent(intent: Intent): Intent = intent
+        .putExtra("profile_mode",profileMode).putExtra("traffic",traffic)
         .putExtra("fixed_exit", fixedExit)
         .putExtra("exit_label", exitLabel)
         .putExtra("exit_message", exitMessage)
@@ -45,6 +48,8 @@ data class CoreStatus(
         private const val EXTRA_RECONNECT = "reconnect_needed"
 
         fun fromIntent(intent: Intent) = CoreStatus(
+            profileMode = intent.getStringExtra("profile_mode") ?: "tor",
+            traffic = intent.getStringExtra("traffic").orEmpty(),
             fixedExit = intent.getBooleanExtra("fixed_exit", SharedPolicy.FIXED_EXIT),
             exitLabel = intent.getStringExtra("exit_label").orEmpty(),
             exitMessage = intent.getStringExtra("exit_message").orEmpty(),

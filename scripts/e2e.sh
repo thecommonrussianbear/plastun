@@ -34,6 +34,10 @@ adb shell dumpsys deviceidle whitelist +$PKG > /dev/null || echo "::warning::can
 adb logcat -c
 
 
+echo '{"mode":"tor","preview_enabled":false}' > /tmp/profiles.json
+adb push /tmp/profiles.json /data/local/tmp/profiles.json
+adb shell run-as "$PKG" mkdir -p files/settings
+adb shell run-as "$PKG" cp /data/local/tmp/profiles.json files/settings/profiles.json || fail "Tor mode"
 adb shell am start -n $PKG/app.plastun.MainActivity --ez connect true || fail "start activity"
 
 echo "waiting for the VPN process…"
@@ -165,6 +169,60 @@ shot home
 for t in РЕСУРС ПРИЛ ЖУРНАЛ НАСТР; do tap_text "$t" && shot "$t"; done
 tap_text СЕТЬ || true
 collect
+
+# Restricted to the disposable CI emulator. A transport must be observed by the VPN.
+last_link() {
+  adb shell run-as "$PKG" cat files/logs/tor.log 2>/dev/null |
+    sed -n 's/.*default network: \([^ ]*\).*/\1/p' | tail -1 | tr -d '\r'
+}
+wait_link() {
+  local pattern=$1 link
+  for attempt in $(seq 1 30); do
+    link=$(last_link)
+    if [[ $link =~ $pattern ]]; then echo "$link" >> "$OUT/handoff.txt"; return 0; fi
+    sleep 2
+  done
+  return 1
+}
+verify_link() {
+  local label=$1
+  adb shell pidof "$PKG:core" >/dev/null || return 1
+  run_probe || return 1
+  adb logcat -d -s PlastunProbe > "$OUT/probe-$label.txt"
+  grep -q 'PROBE tor OK 200 .*"IsTor":true' "$OUT/probe-$label.txt"
+}
+handoff() (
+  [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || exit 2
+  [[ $(last_link) == wlan* ]] || exit 2
+  data=$(adb shell settings get global mobile_data | tr -d '\r')
+  restore_link() {
+    adb shell svc wifi enable
+    if [[ "$data" == 0 ]]; then adb shell svc data disable; fi
+  }
+  trap restore_link EXIT
+  trap 'exit 1' TERM INT
+  adb shell svc data enable || exit 2
+  adb shell svc wifi disable || exit 2
+  wait_link '^(rmnet|ccmni|pdp|v4-rmnet)' || {
+    adb shell pidof "$PKG:core" >/dev/null || exit 1
+    if adb shell ip link | grep -Eq '(rmnet|ccmni|pdp).*UP'; then exit 1; fi
+    exit 2
+  }
+  verify_link cellular || exit 1
+  adb shell svc wifi enable || exit 1
+  wait_link '^wlan' || exit 1
+  verify_link wifi || exit 1
+  exit 0
+)
+if [[ ${PLASTUN_HANDOFF:-false} == true ]]; then
+  handoff
+  case $? in
+    0) outcome=success ;;
+    2) outcome=skipped; echo "::warning::No usable emulator Wi-Fi/cellular pair" ;;
+    *) outcome=failure; echo "::warning::VPN handoff failed" ;;
+  esac
+  echo "android_handoff=$outcome" >> "$OUT/results.txt"
+fi
 
 # After disconnecting, the device must be back on its normal network.
 adb shell am start -n $PKG/app.plastun.MainActivity --ez disconnect true || fail "disconnect"
@@ -326,4 +384,4 @@ grep -q "state: STOPPING → STOPPED" "$OUT/tor-cancel.log" || fail "cancel: did
 grep -q "→ FAILED" "$OUT/tor-cancel.log" && fail "cancel: a stop during start was reported as a failure"
 sed -n '/→ STOPPING/,$p' "$OUT/tor-cancel.log" | grep -qE "→ (CONNECTING|CONNECTED)" && fail "cancel: came back up after stop"
 echo "CANCEL DURING START: OK"
-echo "E2E PASS"
+echo "VPN E2E PASS"

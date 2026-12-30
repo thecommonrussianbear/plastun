@@ -1,4 +1,26 @@
 {
+  "mode_labels": {
+    "mixed": "Смешанный (MIXED)",
+    "auto": "Авто без Tor (AUTO)",
+    "tor": "Tor",
+    "manual": "Вручную (MANUAL)",
+    "vless": "VLESS",
+    "proxy": "Прокси (PROXY)",
+    "vmess": "VMess",
+    "trojan": "Trojan",
+    "shadowsocks": "Shadowsocks",
+    "tuic": "TUIC",
+    "hysteria2": "Hysteria2",
+    "http": "HTTP",
+    "socks": "SOCKS"
+  },
+  "strategy_labels": {
+    "auto": "Авто",
+    "latency": "Минимальная задержка",
+    "speed": "Максимальная скорость",
+    "eco": "Экономия трафика",
+    "private": "Личные источники"
+  },
   "routing": {
     "ru_suffixes": [
       "ru",

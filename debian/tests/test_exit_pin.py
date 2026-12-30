@@ -263,7 +263,8 @@ class ExitPinTests(unittest.TestCase):
         self.assertEqual(["GETINFO ns/all"], self.calls)
         self.assertEqual("01"*20, self.pin.current)
 
-    def test_device_test_runs_in_probe_not_main_and_limits_candidates(self):
+    def test_device_test_runs_in_probe_not_main_without_candidate_cap(self):
+        self.pin.fixed = False
         checks = Mock(active_batch=("bridge",), cancel=threading.Event(), policy={"exit_probe_count": 5, "exit_probe_interval_minutes": 15})
         self.pin.choices = Mock(return_value=[f"{n:02X}"*20 for n in range(1, 11)])
         probe_calls = []
@@ -279,7 +280,7 @@ class ExitPinTests(unittest.TestCase):
         with patch.object(run, "probe_bridge", side_effect=probe), patch("bridge_health.measure", return_value=.5):
             self.pin.bootstrap(self.control)
         self.assertFalse(checks.testing_exits)
-        self.assertEqual(5, probe_calls.count("SIGNAL NEWNYM"))
+        self.assertEqual(10, probe_calls.count("SIGNAL NEWNYM"))
         self.assertEqual(["SETCONF ExitNodes=$" + "01"*20, "SIGNAL NEWNYM"], self.calls)
 
     def test_directory_fallback_survives_restart_and_verifies_without_rotation(self):

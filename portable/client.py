@@ -78,11 +78,12 @@ BUNDLE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 HOME = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 if not WINDOWS and os.environ.get("APPIMAGE"):
     HOME = Path(os.environ["APPIMAGE"]).resolve().parent
+if os.getenv("PLASTUN_PACKAGE") in ("host","flatpak"):HOME=Path(os.getenv("XDG_DATA_HOME") or Path.home()/".local/share")/"plastun"
 DATA = HOME / ("plastun-system-data" if not WINDOWS and os.geteuid() == 0 else "plastun-data")
 LIB = BUNDLE / "bin"
 PACKAGED = BUNDLE / "resources"
 PORT = 12334
-TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ")
+TABS = settings_ui.TABS
 
 
 def configure():
@@ -104,6 +105,20 @@ def local_ports():
         return tuple(listener.getsockname()[1] for listener in listeners)
 
 
+def configure_endpoints(sb, routes, tor_port):
+    for inbound in sb["inbounds"]:
+        inbound.pop("exclude_uid", None)
+    for entry in sb["outbounds"]:
+        if entry["tag"] == "tor" and WINDOWS:
+            entry.clear()
+            entry.update(type="tor-unix", tag="tor", loopback_port=tor_port, route_file=str(routes.link))
+        elif entry["tag"] == "tor" and routes is not None:
+            entry["path"] = str(routes.link)
+        elif entry["tag"] == "tor":
+            entry.clear()
+            entry.update(type="socks", tag="tor", server="127.0.0.1", server_port=tor_port, version="5")
+
+
 def prepare(mode, config, routes=None):
     policy = resources.settings(config)
     runtime = DATA / "runtime"
@@ -116,33 +131,25 @@ def prepare(mode, config, routes=None):
     # Keep Tor and its transports outside the TUN capture even when anti-DPI is off.
     transport = (transport_port, secrets.token_hex(16), secrets.token_hex(16))
     servers = []
-    if policy["whitelist"]:
+    needs_tor=resources.requires_tor(policy)
+    if needs_tor and policy["whitelist"]:
         source = resources.cache_file(updated, "whitelist-vless.txt")
         servers = resources.vless_candidates(source, private=policy["strict_privacy"])
-        if not servers:
+        if not servers and resources.tor_optional(policy):needs_tor=False
+        elif not servers:
             raise ValueError("Нет VLESS-серверов. Сначала скачайте ресурсы клавишей U.")
     custom_file = DATA / "bridges.txt"
     custom = custom_file.read_text(encoding="utf-8") if custom_file.exists() else ""
     bundled = "" if policy.get("custom_only") else resources.cache_file(updated, "bridges.txt").read_text(encoding="utf-8")
     history = DATA / f"bridge-history-{mode}.json"
-    batches, candidates = core.bridge_plan(custom, bundled, policy, history)
+    batches, candidates = core.bridge_plan(custom, bundled, policy, history) if needs_tor else ([[]],[])
     vless_feed = (resources.publish_vless_feed(updated, private=policy["strict_privacy"])
                   if servers and not policy["custom_only"] else None)
     sb = core.sing_box_config(0, runtime, state, PACKAGED, proxy=mode == "proxy",
                               updated=updated, policy=policy, transport_proxy=transport, vless=servers, vless_feed=vless_feed)
-    for inbound in sb["inbounds"]:
-        inbound.pop("exclude_uid", None)
     if WINDOWS:
         routes = AdaptiveRoutes(runtime, port=tor_port)
-    for entry in sb["outbounds"]:
-        if entry["tag"] == "tor" and WINDOWS:
-            entry.clear()
-            entry.update(type="tor-unix", tag="tor", loopback_port=tor_port, route_file=str(routes.link))
-        elif entry["tag"] == "tor" and routes is not None:
-            entry["path"] = str(routes.link)
-        elif entry["tag"] == "tor":
-            entry.clear()
-            entry.update(type="socks", tag="tor", server="127.0.0.1", server_port=tor_port, version="5")
+    configure_endpoints(sb, routes, tor_port)
     for rule in sb["route"]["rules"]:
         if "tls_fragment" in rule:
             rule["tls_fragment"] = policy["anti_dpi"] or policy["strict_privacy"]
@@ -177,6 +184,7 @@ def prepare(mode, config, routes=None):
                           custom=own, refresh=refresh,
                           reject_transport=(lambda: resources.reject_vless_trial(vless_feed)) if vless_feed else None)
     core.configure_exit_tests(pin, checks, tor_runtime, start_probe, render_probe, tcp=True)
+    checks.tor_enabled=needs_tor
     return config_file, tor_file, tor_port, control_port, batches, transport, checks, pin, routes
 
 
@@ -196,7 +204,16 @@ def start_probe(config):
             child.wait(timeout=5)
 
 
+def preview_tor(policy,folder,cancel):
+    def layout():
+        runtime=DATA/"preview"
+        runtime.mkdir(exist_ok=True)
+        return tor_layout(runtime,DATA/"state",DATA/"resources")
+    core.tor_preview(policy,folder,DATA/"bridges.txt",cancel,start=start_probe,layout=layout)
+
+
 class Application:
+    preview_tor=staticmethod(preview_tor)
     def __init__(self, config):
         self.routes = self.route_dir = self.rotation = None
         self.config = config
@@ -238,7 +255,8 @@ class Application:
         if self.children:
             return
         if not WINDOWS and self.mode == "proxy" and administrator():
-            raise RuntimeError("System Proxy запускается обычным пользователем. Для root используйте TUN.")
+            raise RuntimeError("Системный прокси запускается обычным пользователем. Для root используйте TUN.")
+        if os.getenv("PLASTUN_PACKAGE")=="flatpak" and self.mode=="vpn":raise RuntimeError("В Flatpak доступен локальный прокси")
         if self.mode == "vpn" and not administrator():
             raise RuntimeError("Для VPN запустите EXE от администратора." if WINDOWS else
                                "Для VPN закройте приложение и запустите AppImage через sudo.")
@@ -268,11 +286,17 @@ class Application:
             self.spawn(command, cwd=cwd)
             if transport:
                 self.wait_listener(transport[0])
-            command, cwd = tor_command(torrc)
-            self.spawn(command, cwd=cwd)
+            self.tor_child=None
+            if self.checks.tor_enabled:
+                command,cwd=tor_command(torrc)
+                self.spawn(command,cwd=cwd)
+                self.tor_child=self.children[-1]
             if self.mode == "proxy":
                 self.wait_listener(PORT)
-                self.proxy.enable(PORT)
+                if WINDOWS and getattr(self,"guard",None) is None:
+                    self.guard=subprocess.Popen([sys.executable,"--proxy-guard"],stdin=subprocess.PIPE,
+                        creationflags=subprocess.CREATE_NO_WINDOW,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT="1"))
+                if os.getenv("PLASTUN_PACKAGE")!="flatpak":self.proxy.enable(PORT)
             self.progress, self.index, self.generation = 0, 0, 0
             self.since = self.connected_at = time.monotonic()
             self.message = "Подключение Tor…"
@@ -332,7 +356,7 @@ class Application:
             self.message = "Ресурсы уже скачиваются"
             return
         args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__))]
-        socks = f"socks5h://localhost:{self.tor_port}" if self.children else ""
+        socks = f"socks5h://localhost:{self.tor_port}" if self.children and getattr(self.checks,"tor_enabled",True) else ""
         self.update_job = Job()
         try:
             action = "--recover-resources" if recovery else "--scheduled" if scheduled else "--update"
@@ -418,8 +442,20 @@ class Application:
             return
         if self.progress >= 100 and now - self.connected_at >= 120:
             self.restart_count = 0
+        tor=getattr(self,"tor_child",None)
+        if tor is not None and tor.poll() is not None and resources.tor_optional(self.checks.policy):
+            if tor in self.children:self.children.remove(tor)
+            self.tor_child=None
+            self.checks.tor_enabled=False
         if any(child.poll() is not None for child in self.children):
             self.schedule_restart()
+            return
+        if not getattr(self.checks,"tor_enabled",True):
+            self.exit_label=resources.profile_status(DATA/"state"/"profiles")
+            self.progress=100 if " | IP " in self.exit_label else 0
+            if now>=self.next_update and not self.updater:
+                self.background_update()
+                self.next_update=now+900
             return
         if self.checks.active_batch and self.pin.can_probe(self.progress):
             self.pin.tick(self.tor_control, now)
@@ -431,13 +467,14 @@ class Application:
                                  and not self.checks.activating and (not self.pin.fixed or self.pin.current != core.PENDING)),
                             (self.generation, self.exit_worker, self.pin.current), self.checks.profile, self.pin):
             self.message = "Выбран более быстрый маршрут Tor для новых соединений"
-        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current, self.routes.active) if ready and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
+        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current, self.routes.active) if ready and not resources.profile_options(self.checks.policy,DATA/"state"/"profiles") and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
         if self.checks.resumed:
             self.next_update = now
         if not unhealthy and now >= self.next_update and self.updater is None:
             self.background_update()
             self.next_update = now + 15 * 60
         if unhealthy and self.checks.needs_reset():
+            if resources.tor_optional(self.checks.policy):return
             if not self.checks.policy["strict_privacy"]:
                 self.schedule_restart()
                 return
@@ -488,6 +525,9 @@ class Application:
                 self.updater.wait(timeout=5)
         finally:
             self.stop()
+            if getattr(self,"guard",None):
+                self.guard.stdin.close()
+                self.guard=None
 
 
 def log_tail(path):
@@ -504,6 +544,12 @@ def log_tail(path):
 
 
 def interface(screen, app):
+    profiles=settings_ui.Profiles(Path(native("sing-box")),DATA/"state"/"profiles",preview_tor)
+    try:return terminal(screen,app,profiles)
+    finally:profiles.close()
+
+
+def terminal(screen, app,profiles):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -527,6 +573,9 @@ def interface(screen, app):
             page = None
         elif page is None or page.mode != app.mode:
             page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
+        profiles.sync(app.config,bool(app.children))
+        effective=getattr(getattr(app,"checks",None),"policy",profiles.policy) if app.children else profiles.policy
+        using=resources.profile_options(effective,profiles.folder)
         height, width = screen.getmaxyx()
         screen.erase()
 
@@ -541,7 +590,7 @@ def interface(screen, app):
         put(1, "PLASTUN   /   " + ("WINDOWS 11" if WINDOWS else "LINUX"), colors[0])
         column = 2
         for index, name in enumerate(TABS):
-            title = name if width >= 55 else name[:4]
+            title = name if width >= 50 else name[:4]
             label = f"[{index + 1} {title}]" if index == tab else f" {index + 1} {title} "
             put(3, label, selected if index == tab else colors[1], col=column)
             column += len(label) + 1
@@ -549,28 +598,37 @@ def interface(screen, app):
         if height < 18 or width < 50:
             put(6, "Увеличьте терминал до 50 × 18")
         elif tab == 0:
-            put(6, ("● Подключено" if app.children else "○ Отключено") + f"   {'System Proxy' if app.mode == 'proxy' else 'VPN / TUN'}", colors[2])
-            put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
-            line = ("Фикс. · " if app.pin and app.pin.fixed else "Авто · ") + (app.exit_label or ("смена…" if app.exit_worker and app.exit_worker.is_alive() else "—"))
-            if app.pin and app.children and app.pin.error:
-                line = (line + " · " if app.exit_label else "") + app.pin.error
+            route=resources.profile_status(profiles.folder) if using and app.children else ""
+            ready=" | IP " in route if using else app.progress>=100
+            status="○ Отключено"
+            if app.children:status="● Подключено" if ready else "Проверка серверов…"
+            system="Системный прокси" if app.mode=="proxy" else "VPN / TUN"
+            put(6,status+"   "+system,colors[2] if app.children and ready else colors[0])
+            if using:
+                put(8,resources.MODE_LABELS.get(using["mode"],using["mode"])+" · "+(using["country"].upper() or "Авто"))
+                line=route
+            else:
+                put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
+                line = ("Фикс. · " if app.pin and app.pin.fixed else "Авто · ") + (app.exit_label or ("смена…" if app.exit_worker and app.exit_worker.is_alive() else "—"))
+                if app.pin and app.children and app.pin.error:
+                    line = (line + " · " if app.exit_label else "") + app.pin.error
             for row in range(2):
                 put(9 + row, line[row * (width - 4):(row + 1) * (width - 4)], colors[0])
             if app.exit_status:
                 for i in range(2):
                     put(11 + i, app.exit_status[i * (width - 4):(i + 1) * (width - 4)])
             else:
-                put(11, "Россия → напрямую     Остальной TCP → Tor")
+                put(11, settings_ui.route_summary(effective))
             put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
         elif tab == 1:
             now = time.monotonic()
             if now >= next_disk_read:
                 state = resources.read_state(DATA / "resources")
                 next_disk_read = now + 1
-            for index, resource in enumerate(resources.RESOURCES):
-                record = state.get(resource.name, {})
+            for index, (label,filename) in enumerate(settings_ui.RESOURCE_FILES):
+                record = state.get(filename, {})
                 when = time.strftime("%d.%m %H:%M", time.localtime(record["updated"])) if record.get("updated") else "из пакета"
-                put(6 + index, f"{resource.name:34} {when}  {'!' if record.get('result') == 'failed' else ''}")
+                put(6 + index, f"{'!' if record.get('result') == 'failed' else '◆'}  {label:25} {when}")
         elif tab == 2:
             now = time.monotonic()
             if now >= next_disk_read:
@@ -584,12 +642,18 @@ def interface(screen, app):
         else:
             page.draw(screen, 5, height-3, colors[0], selected)
         if tab != 3:
-            put(height - 4, app.message, colors[0])
-            put(height - 2, "[Enter] Подключить/отключить  [N] Сменить ноду" if tab == 0
-                else "[M] Режим  [U] Скачать")
-        put(height - 1, "[1–4] Разделы  [E] Зеркала  [Q] Выход", colors[1])
+            put(height - 4, profiles.message or app.message, colors[0])
+            hint=(settings_ui.network_keys(bool(app.children),width-4) if tab==0 else
+                  "U Скачать · E Зеркала · M Режим" if tab==1 else "↑/↓ Листать · End В конец")
+            put(height - 2,hint)
+        put(height - 1,"[1–4] Разделы  [Q] Выход",colors[1])
         screen.refresh()
         key = settings_ui.keypress(screen)
+        if tab==0:
+            msg=profiles.handle(screen,key)
+            if msg:
+                app.message=msg
+                continue
         try:
             if page is not None:
                 result = page.feed(key)
@@ -607,10 +671,13 @@ def interface(screen, app):
                     app.stop()
                     app.message = "Отключено"
                 else:
+                    profiles.close()
+                    profiles.signature=None
                     app.restart_count = 0
                     app.start()
             elif tab == 0 and key in (ord("n"), ord("N")):
-                app.change_exit()
+                if using and app.children:(profiles.folder/"next").touch()
+                else:app.change_exit()
             elif key in (ord("m"), ord("M")):
                 if app.children or app.reconnect_at is not None:
                     raise ValueError("Сначала отключите соединение")
@@ -622,6 +689,8 @@ def interface(screen, app):
                 if page is None:
                     page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
                 page.shortcut("mirrors")
+            elif tab == 2 and key == curses.KEY_END:
+                offset = 0
             elif tab == 2 and key == curses.KEY_UP:
                 offset += 1
             elif tab == 2 and key == curses.KEY_DOWN:
@@ -642,8 +711,16 @@ def main():
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--scheduled", nargs="?", const="", default=None, metavar="SOCKS")
     parser.add_argument("--recover-resources", nargs="?", const="", default=None, metavar="SOCKS")
+    for flag in ("--proxy-guard","--gui","--tray","--terminal","--check-update"):
+        parser.add_argument(flag,action="store_true")
     args = parser.parse_args()
+    if args.check_update:
+        print(settings_ui.latest() or "Установлена актуальная версия")
+        return
     config = configure()
+    if args.proxy_guard and WINDOWS:
+        from platform_win import guard_proxy
+        return guard_proxy(DATA,sys.stdin.buffer)
     recovery = args.recover_resources is not None
     if args.update is not None or args.scheduled is not None or recovery:
         force = args.update is not None
@@ -698,7 +775,10 @@ def main():
                     raise SystemExit(0)
                 signal.signal(signal.SIGTERM, terminate)
             locale.setlocale(locale.LC_ALL, "")
-            curses.wrapper(interface, app)
+            if args.gui or args.tray or WINDOWS and not args.terminal:
+                import dashboard
+                dashboard.run(app,DATA/"state"/"profiles",Path(native("sing-box")),args.tray)
+            else:curses.wrapper(interface, app)
         finally:
             app.close()
 

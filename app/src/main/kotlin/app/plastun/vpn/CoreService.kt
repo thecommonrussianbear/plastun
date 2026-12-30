@@ -111,6 +111,8 @@ class CoreService : VpnService() {
         val antiDpi: Boolean, val whitelist: Boolean, val exitCountry: String, val strictPrivacy: Boolean, val customOnly: Boolean, val fixedExit: Boolean,
     )
 
+    @Volatile private var profileMode = "tor"
+    @Volatile private var optionalTor = false
     private val privateRouting get() = connectOptions?.strictPrivacy == true
 
     /** Settings applied at the start of the current Tor connection. */
@@ -123,6 +125,7 @@ class CoreService : VpnService() {
 
     private var exitTransports: Map<String, String> = emptyMap()
     @Volatile private var lastExitTest: Long? = null
+    @Volatile private var scanPending=false
     @Volatile private var exitIntervalMs = 15 * 60_000L
 
     private fun refreshExitInterval() {
@@ -131,7 +134,7 @@ class CoreService : VpnService() {
 
     private fun exitTestDue(selection: ExitPin): Boolean {
         val last = lastExitTest ?: return true
-        val interval = if (selection.current == ExitPin.PENDING || selection.needsCheck) 60_000L else exitIntervalMs
+        val interval = if (scanPending && !selection.fixed) 15000L else if (selection.current == ExitPin.PENDING || selection.needsCheck) 60_000L else exitIntervalMs
         return SystemClock.elapsedRealtime() - last >= interval
     }
 
@@ -142,12 +145,18 @@ class CoreService : VpnService() {
     private suspend fun testedExits(selection: ExitPin, compare: Boolean): ExitPin.Selection {
         val network = monitor.currentNetwork ?: return ExitPin.Selection()
         val active = bridgeLock.withLock { bridgeBatches.getOrNull(batchIndex) } ?: return ExitPin.Selection()
+        if(compare)scanPending=false
         val verify = compare && selection.needsCheck
+        var groups:Map<String,List<String>> = emptyMap()
         val candidates = if (verify) emptyList() else {
             val consensus = tor.exitConsensus()
             val geo = paths.resource(BundledResources.TOR_GEOIP)
             tor.note("exit probe: bootstrap=${tor.state.value.bootstrap} geoipBytes=${geo.length()} consensusChars=${consensus.length}")
-            selection.choices(consensus).take(options.exitProbeCount)
+            val locations=mutableMapOf<String,String>()
+            val choices=withContext(Dispatchers.IO){selection.choices(consensus,locations)}
+            if(compare && !selection.fixed)
+                groups=choices.groupBy{locations.getValue(it)}
+            choices
         }
         tor.note("exit probe: candidates=${candidates.size} verify=$verify")
         if (candidates.isEmpty() && !verify) return ExitPin.Selection()
@@ -158,7 +167,8 @@ class CoreService : VpnService() {
             connectOptions?.exitCountry.orEmpty(), selection) { tor.note("exit probe: $it") }
         val current = { !phase.finishing && monitor.currentNetwork == network && tor.state.value.running }
         val ranked = try {
-            probe.exits(active, exitTransports, ids, baseline, current, ::exitProgress)
+            probe.exits(active, exitTransports, ids, baseline, current, ::exitProgress,groups,
+                runCatching{app.plastun.core.ProxyProfiles.load(paths.settings).optString("strategy")=="eco"}.getOrDefault(false)) { more -> if(compare)scanPending=more }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -252,12 +262,14 @@ class CoreService : VpnService() {
         if (exitLock.isLocked || network == null) return
         val ticket = exitDisplay.begin(now) ?: return
         scope.launch {
+            val started=SystemClock.elapsedRealtime()
             val ip = readExitIp()
+            val elapsed=(SystemClock.elapsedRealtime()-started).coerceAtLeast(1)
             val country = ip?.let { tor.exitCountry(it) }
             synchronized(exitDisplay) {
                 val label = exitDisplay.complete(ticket, SystemClock.elapsedRealtime(), ip, country)
                 if (label != null && tor.state.value.ready && monitor.currentNetwork == network && !exitLock.isLocked) {
-                    status.update { it.copy(exitLabel = label) }
+                    status.update { it.copy(exitLabel = if(ip==null)label else "$label · $elapsed мс") }
                 }
             }
         }
@@ -269,7 +281,7 @@ class CoreService : VpnService() {
         try {
             val network = monitor.currentNetwork
             val tested = testedExits(selection, false)
-            val choices = tested.ids.take(5)
+            val choices = tested.ids
             if (choices.isEmpty()) {
                 status.update { it.copy(exitMessage = "Нет проверенных альтернатив. Выход сохранён.") }
                 return
@@ -383,7 +395,7 @@ class CoreService : VpnService() {
         // tor's bootstrap drives CONNECTING ↔ CONNECTED.
         scope.launch {
             tor.state.map { it.ready }.distinctUntilChanged().collect { ready ->
-                dispatch(if (ready) CoreEvent.TorReady else CoreEvent.TorLost)
+                if (profileMode == "tor") dispatch(if (ready) CoreEvent.TorReady else CoreEvent.TorLost)
                 if (ready) bridgeLock.withLock {
                     bridgeBatches.getOrNull(batchIndex)?.let { bridgeStats.record(it, success = true) }
                 }
@@ -477,15 +489,22 @@ class CoreService : VpnService() {
                 BundledResources.install(this@CoreService, paths)
 
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
-                whitelist = if (whitelistMode) loadWhitelist() else emptyList()
-                if (whitelistMode) {
+                val profile = if (privateRouting) null else app.plastun.core.ProxyProfiles.load(paths.settings)
+                profileMode = profile?.optString("mode","mixed") ?: "tor"
+                val torApps = appRules.packages(AppRules.Mode.TOR).isNotEmpty()
+                optionalTor = profile != null && app.plastun.core.ProxyProfiles.canSkipTor(profile,torApps)
+                var needsTor = profileMode == "tor" || profileMode == "mixed" || torApps
+                whitelist = if (needsTor && whitelistMode) loadWhitelist() else emptyList()
+                if (optionalTor && whitelistMode && whitelist.isEmpty()) needsTor = false
+                if (needsTor && whitelistMode) {
                     check(whitelist.isNotEmpty()) { "режим белых списков: нет пригодных VLESS-серверов" }
                     publishWhitelistFeed(whitelist)
                 }
                 monitor.start()
                 withTimeoutOrNull(2_000) { monitor.firstPublish.await() }
-                val batches = loadBridgeBatches(snapshot)
-                check(batches.isNotEmpty()) {
+                val batches = if (needsTor) loadBridgeBatches(snapshot) else emptyList()
+                if (optionalTor && batches.isEmpty()) needsTor=false
+                check(!needsTor || batches.isNotEmpty()) {
                     when {
                         snapshot.customBridgesOnly -> "включено «только свои мосты», но своих мостов нет"
                         whitelist.isNotEmpty() -> "нет мостов obfs4/webtunnel"
@@ -503,7 +522,7 @@ class CoreService : VpnService() {
                 lanProxySources = currentLanProxySources()
 
                 // sing-box first: with anti-DPI or white lists, lyrebird's bridge connections go through it.
-                ptProxy = if (antiDpi || whitelist.isNotEmpty()) newPtProxy() else null
+                ptProxy = if (needsTor && (antiDpi || whitelist.isNotEmpty())) newPtProxy() else null
                 tor.note(
                     "starting sing-box" +
                         (if (whitelist.isNotEmpty()) " (white-list mode, ${whitelist.size} VLESS servers)" else "") +
@@ -527,40 +546,47 @@ class CoreService : VpnService() {
                 // The network may have changed while sing-box was starting.
                 onNetworkChanged()
 
-                paths.torSocks.delete()
-                routeFile.delete()
-                paths.torDaemonLog.delete()
-                paths.lyrebirdState.resolve("lyrebird.log").delete()
-                val pt = Lyrebird(ComponentInfo.lyrebirdExecutable(this@CoreService), paths.lyrebirdState) {
-                    tor.note(it)
+                if (profileMode != "tor") launch { profileLoop() }
+                if (needsTor) try {
+                    paths.torSocks.delete()
+                    routeFile.delete()
+                    paths.torDaemonLog.delete()
+                    paths.lyrebirdState.resolve("lyrebird.log").delete()
+                    val pt = Lyrebird(ComponentInfo.lyrebirdExecutable(this@CoreService), paths.lyrebirdState) {
+                        tor.note(it)
+                    }
+                    lyrebird = pt
+                    val transports = startLyrebird(pt)
+                    exitTransports = transports
+                    bridgeLock.withLock {
+                        if (phase.finishing) return@launch
+                        val first = bridgeBatches[0]
+                        tor.start(
+                            TorConfig.build(
+                                socksSocket = paths.torSocks,
+                                transports = transports,
+                                geoip = paths.resource(BundledResources.TOR_GEOIP),
+                                bridges = first,
+                                logFile = paths.torDaemonLog,
+                                exitCountry = exitCountry,
+                                exitFingerprint = pin?.configured,
+                            ),
+                            first,
+                        )
+                        status.update { it.copy(detail = batchLabel(0, bridgeBatches.size)) }
+                        batchIndex = 0
+                    }
+                    pin?.let { selection ->
+                        launch(Dispatchers.IO) { exitLoop(selection) }
+                    }
+                    launch { bridgeWatchdog() }
+                    launch { bridgeHealthLoop(transports, exitCountry) }
+                    launch(Dispatchers.IO) { routeLoop() }
+                } catch (failure: Exception) {
+                    if (!optionalTor || failure is kotlinx.coroutines.CancellationException || phase.finishing) throw failure
+                    tor.logError("MIXED: keeping proxy routes after Tor failure")
+                    runCatching { lyrebird?.stop() }
                 }
-                lyrebird = pt
-                val transports = startLyrebird(pt)
-                exitTransports = transports
-                bridgeLock.withLock {
-                    if (phase.finishing) return@launch
-                    val first = bridgeBatches[0]
-                    tor.start(
-                        TorConfig.build(
-                            socksSocket = paths.torSocks,
-                            transports = transports,
-                            geoip = paths.resource(BundledResources.TOR_GEOIP),
-                            bridges = first,
-                            logFile = paths.torDaemonLog,
-                            exitCountry = exitCountry,
-                            exitFingerprint = pin?.configured,
-                        ),
-                        first,
-                    )
-                    status.update { it.copy(detail = batchLabel(0, bridgeBatches.size)) }
-                    batchIndex = 0
-                }
-                pin?.let { selection ->
-                    launch(Dispatchers.IO) { exitLoop(selection) }
-                }
-                launch { bridgeWatchdog() }
-                launch { bridgeHealthLoop(transports, exitCountry) }
-                launch(Dispatchers.IO) { routeLoop() }
                 launch { resourceLoop() }
                 launch { speedLoop() }
                 launch { logTrimLoop() }
@@ -750,7 +776,7 @@ class CoreService : VpnService() {
                 !phase.finishing && monitor.currentNetwork == currentNetwork &&
                     bridgeProfile() == profile && tor.state.value.ready
             }
-            if (failures == 0 && !recovery.recovering) refreshExit(now, currentNetwork)
+            if (profileMode=="tor" && failures == 0 && !recovery.recovering) refreshExit(now, currentNetwork)
             if (now >= nextHealth) {
                 nextHealth = now + SharedPolicy.BRIDGE_HEALTH_INTERVAL * 1000L
                 val trial = probation?.takeIf { it.first == activeBatch }
@@ -1138,6 +1164,7 @@ class CoreService : VpnService() {
     private var restartAfterExit = false
 
     private fun onTorDied() {
+        if (optionalTor) { tor.logError("MIXED: Tor unavailable"); return }
         val now = System.currentTimeMillis()
         if (now - options.lastAutoRestart < AUTO_RESTART_MIN_MS) {
             // It died again right after a restart: do not loop, show the error.
@@ -1171,11 +1198,31 @@ class CoreService : VpnService() {
         Process.killProcess(Process.myPid())
     }
 
+    private suspend fun profileLoop() {
+        val file = java.io.File(paths.singBox,"profiles/route.json")
+        val power = getSystemService(android.os.PowerManager::class.java)
+        while (phase.vpnUp) {
+            val label = withContext(Dispatchers.IO) {
+                runCatching {
+                    val r = org.json.JSONObject(file.readText())
+                    require(r.getString("Protocol").isNotEmpty())
+                    "${r.getString("Protocol").uppercase()} · ${r.getString("Country")} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
+                }.getOrDefault("")
+            }
+            if (label.isNotEmpty() && phase == CorePhase.CONNECTING) dispatch(CoreEvent.TorReady)
+            if (label.isEmpty() && phase == CorePhase.CONNECTED) dispatch(CoreEvent.TorLost)
+            status.update { it.copy(torSummary=label.ifEmpty { "Проверка серверов…" },torBootstrap=if (label.isEmpty()) 0 else 100) }
+            delay(if (power.isInteractive || phase != CorePhase.CONNECTED) 1000L else 5000L)
+        }
+    }
+
     private fun currentStatus(): CoreStatus {
         val s = status.value
         if (!s.phase.active) return s
+        if (profileMode != "tor") return s.copy(profileMode=profileMode,traffic=speedText)
         val t = tor.state.value
         return s.copy(
+            traffic = speedText,
             fixedExit = pin?.fixed ?: SharedPolicy.FIXED_EXIT,
             torBootstrap = t.bootstrap,
             torSummary = t.summary,
@@ -1183,7 +1230,13 @@ class CoreService : VpnService() {
         )
     }
 
+    private var widgetLabel = ""
     private fun broadcast(s: CoreStatus) {
+        val label = StatusView.of(s).title + if(s.connected) "\n" + (if(s.profileMode=="tor") s.exitLabel else s.torSummary) else ""
+        if(label!=widgetLabel) {
+            widgetLabel=label
+            runCatching { PlastunWidget.display(this,label) }
+        }
         sendBroadcast(s.toIntent(Intent(CoreStatus.ACTION_STATUS).setPackage(packageName)))
     }
 
@@ -1240,7 +1293,9 @@ class CoreService : VpnService() {
         }
     }
 
-    private fun singBoxConfig(): String = SingBoxConfig.build(
+    private fun singBoxConfig(): String = app.plastun.core.ProxyProfiles.apply(baseSingBoxConfig(),paths,options.exitCountry,privateRouting)
+
+    private fun baseSingBoxConfig(): String = SingBoxConfig.build(
         SingBoxConfig.Params(
             torSocksSocket = paths.torSocks.absolutePath,
             geoipRu = paths.resource(BundledResources.GEOIP_RU).absolutePath,
@@ -1339,7 +1394,7 @@ class CoreService : VpnService() {
         var tx = android.net.TrafficStats.getUidTxBytes(uid)
         var at = android.os.SystemClock.elapsedRealtime()
         while (!phase.finishing) {
-            kotlinx.coroutines.delay(SPEED_INTERVAL_MS)
+            kotlinx.coroutines.delay(if(power.isInteractive) SPEED_INTERVAL_MS else 10000L)
             val nowRx = android.net.TrafficStats.getUidRxBytes(uid)
             val nowTx = android.net.TrafficStats.getUidTxBytes(uid)
             val now = android.os.SystemClock.elapsedRealtime()
@@ -1348,7 +1403,7 @@ class CoreService : VpnService() {
             speedText = "↓ ${formatSpeed((nowRx - rx) / seconds)} · ↑ ${formatSpeed((nowTx - tx) / seconds)}"
             rx = nowRx; tx = nowTx; at = now
             val s = currentStatus()
-            if (s.connected && power.isInteractive) updateNotification(s)
+            if (s.connected && power.isInteractive) { updateNotification(s); broadcast(s) }
         }
     }
 

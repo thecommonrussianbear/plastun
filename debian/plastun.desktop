@@ -1,7 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Plastun
-Comment=Tor VPN and System Proxy
+Comment=Plastun VPN and system proxy
+Comment[ru]=Plastun — VPN и системный прокси
 Exec=plastun
 Icon=plastun
 Categories=Network;

@@ -5,6 +5,7 @@
 # The User-Agent is the app's own (Go's default, see plastun_fetch.go).
 set -uo pipefail
 LIST="${1:-app/build/test-config/sources.tsv}"
+test -s "$LIST" || { echo "::error::No resource source list"; exit 1; }
 declare -A ok
 fails=0
 while IFS=$'\t' read -r name url; do

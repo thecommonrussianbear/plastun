@@ -102,10 +102,6 @@ class Options(settingsDir: File) {
         get() = read().optBoolean(BATTERY_ASKED, false)
         set(value) = setOption(BATTERY_ASKED, value)
 
-    /** Settings applied only when connecting: anti-DPI and white-list mode, in one read. */
-    fun connectTime(): Pair<Boolean, Boolean> =
-        read().let { it.optBoolean(ANTI_DPI, SharedPolicy.ANTI_DPI) to it.optBoolean(WHITELIST, SharedPolicy.WHITELIST) }
-
     /**
      * The hotspot proxy accepts only the hotspot / USB / Bluetooth tethering
      * subnets, not the home Wi-Fi the phone is connected to. On by default.

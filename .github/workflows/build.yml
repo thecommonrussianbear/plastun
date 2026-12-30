@@ -3,9 +3,26 @@ name: Build
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: "Опубликовать подписанный релиз после проверок"
+        type: boolean
+        default: false
+      public_test:
+        description: "Пробы через публичные серверы, Tor и Android VPN (при публикации всегда включены)"
+        type: boolean
+        default: true
+      strict_checks:
+        description: "Считать сбои внешних проб, источников и Flatpak ошибкой сборки"
+        type: boolean
+        default: true
+      soak_minutes:
+        description: "Непрерывная локальная проверка ядра на Linux и Windows, минут"
+        type: choice
+        default: '180'
+        options: ['180', '60', '15', '1']
       release:
-        description: "Release version in X.Y.Z format (creates tag v<version> and a GitHub release)"
-        required: true
+        description: "Версия X.Y.Z, обязательна при публикации"
+        required: false
 
 permissions:
   contents: read
@@ -25,16 +42,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Archive checked out sources before compiling
+        run: |
+          mkdir -p snapshot
+          git archive --format=zip -o "snapshot/plastun-$GITHUB_SHA.zip" "$GITHUB_SHA"
+          cd snapshot
+          unzip -tq *.zip
+          unzip -Z1 *.zip | grep -Fx '.github/workflows/build.yml'
+          sha256sum *.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-${{ github.sha }}
+          path: snapshot/
+          if-no-files-found: error
       - name: Check shared policy and desktop packaging
         run: |
           python3 scripts/shared-policy.py --check
-          python3 -m unittest discover -s scripts/tests -p test_stage_desktop.py -v
+          git ls-files -z -- '*.sh' | xargs -0 -n1 bash -n
+          python3 -m compileall -q debian portable scripts appimage windows
+          python3 -m unittest discover -s scripts/tests -v
       - name: Resolve build versions
         id: version
         env:
           RELEASE_INPUT: ${{ inputs.release }}
         run: |
-          [[ "$RELEASE_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
+          if [[ -z "$RELEASE_INPUT" && "${{ inputs.publish }}" != true ]]; then RELEASE_INPUT="0.0.$GITHUB_RUN_NUMBER"; fi
+          [[ "$RELEASE_INPUT" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
           version="$RELEASE_INPUT"
           tag="v$version"
           deb_version="$version"
@@ -52,6 +85,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       signed: ${{ steps.signing.outputs.available }}
+      signatures: ${{ steps.signatures.outcome }}
+      resources: ${{ steps.sources.outcome }}
     env:
       PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
       PLASTUN_VERSION_CODE: ${{ github.run_number }}
@@ -114,6 +149,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.PLASTUN_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.PLASTUN_KEY_ALIAS }}
         run: |
+          if [[ "${{ inputs.publish }}" == true && -z "$KEYSTORE_BASE64" ]]; then echo "::error::Publishing requires a signing key"; exit 1; fi
           if [ -n "$KEYSTORE_BASE64" ]; then
             # Tolerate line breaks, spaces and a UTF-8 BOM that copy-paste may add.
             printf '%s' "$KEYSTORE_BASE64" | sed 's/^\xEF\xBB\xBF//' | tr -d ' \t\r\n' \
@@ -130,9 +166,21 @@ jobs:
 
       # Outside sites can be down for a while: a warning, not a broken build.
       - name: Check resource sources
+        id: sources
+        timeout-minutes: 10
         continue-on-error: true
         run: scripts/check-sources.sh app/build/test-config/sources.tsv
 
+      - name: Save Android test and lint results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-android
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results*.html
+            app/build/test-results/
+          if-no-files-found: warn
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
@@ -145,12 +193,19 @@ jobs:
         run: ./gradlew --no-daemon assembleRelease
 
       - name: Collect APKs
+        id: signatures
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk "dist/plastun-${PLASTUN_VERSION_NAME//+/-}-debug.apk"
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp app/build/outputs/apk/release/app-release.apk "dist/plastun-${PLASTUN_VERSION_NAME//+/-}.apk"
           fi
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -x "$signer"
+          for apk in dist/*.apk; do
+            "$signer" verify --verbose "$apk"
+            python3 scripts/check-apk.py "$apk" arm64-v8a armeabi-v7a
+          done
           (cd dist && sha256sum *.apk > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
@@ -158,15 +213,14 @@ jobs:
           name: plastun-apk
           path: dist/
 
-  deb:
+  core-linux:
     needs: version
     runs-on: ubuntu-24.04
     container: debian:13
+    outputs:
+      native: ${{ steps.native_checks.outcome }}
     steps:
-      - name: Install Debian 13 build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv libpython3.13 tor xz-utils binutils squashfs-tools patchelf libglib2.0-bin gsettings-desktop-schemas
+      - run: apt-get update && apt-get install -y ca-certificates curl git gcc libc6-dev xz-utils
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -180,8 +234,11 @@ jobs:
         with:
           path: native/build/linux
           key: linux-amd64-${{ hashFiles('native/versions.env', 'native/build-linux.sh', 'native/patches/**') }}
-      - name: Build Linux binaries
-        if: steps.linux-native.outputs.cache-hit != 'true'
+      - name: Test native core even on cache hits and build missing binaries
+        id: native_checks
+        env:
+          PLASTUN_TEST_ONLY: ${{ steps.linux-native.outputs.cache-hit == 'true' && '1' || '0' }}
+          PLASTUN_RACE: '1'
         run: bash native/build-linux.sh
       - name: Save Linux native components
         if: steps.linux-native.outputs.cache-hit != 'true'
@@ -189,6 +246,65 @@ jobs:
         with:
           path: native/build/linux
           key: linux-amd64-${{ hashFiles('native/versions.env', 'native/build-linux.sh', 'native/patches/**') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-linux
+          path: native/build/linux/
+          if-no-files-found: error
+          retention-days: 7
+
+  soak-linux:
+    needs: core-linux
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 210
+    outputs:
+      endurance: ${{ steps.endurance.outcome }}
+    steps:
+      - run: apt-get update && apt-get install -y ca-certificates git python3 python3-psutil
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-linux
+          path: native/build/linux
+      - run: chmod +x native/build/linux/sing-box native/build/linux/lyrebird
+      - name: Persistent core loopback and resource growth
+        id: endurance
+        timeout-minutes: 195
+        env:
+          SOAK_MINUTES: ${{ inputs.soak_minutes }}
+        shell: bash
+        run: python3 scripts/check-quic.py native/build/linux/sing-box --soak "$SOAK_MINUTES"
+
+  deb:
+    needs: [version, core-linux]
+    runs-on: ubuntu-24.04
+    container: debian:13
+    outputs:
+      combinations: ${{ steps.combinations.outcome }}
+      feeds: ${{ steps.feeds.outcome }}
+      scale: ${{ steps.scale.outcome }}
+      desktop: ${{ steps.desktop.outcome }}
+      quic: ${{ steps.quic.outcome }}
+      transports: ${{ steps.transports.outcome }}
+      tor_preview: ${{ steps.tor_preview.outcome }}
+      resources: ${{ steps.sources.outcome }}
+      mixed_live: ${{ steps.mixed_live.outcome }}
+    steps:
+      - name: Install Debian 13 build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-tk python3-psutil openssl systemd gcc libc6-dev xvfb xauth python3-venv libpython3.13 tor xz-utils binutils squashfs-tools patchelf libglib2.0-bin gsettings-desktop-schemas
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-linux
+          path: native/build/linux
+      - run: chmod +x native/build/linux/sing-box native/build/linux/lyrebird
       - name: Fetch embedded Tor and resources
         run: |
           bash scripts/fetch-debian-tor.sh
@@ -199,8 +315,49 @@ jobs:
           PLASTUN_TEST_TOR="$PWD/build/debian-tor/tor" PYTHONPATH=debian python3 -m unittest discover -s debian/tests -v
           python3 debian/run --check-build
           python3 appimage/smoke_test.py
+      - name: Linux transport configurations
+        id: transports
+        run: python3 scripts/check-transports.py native/build/linux/sing-box
+      - name: Linux routing matrix
+        id: combinations
+        timeout-minutes: 10
+        run: python3 scripts/check-matrix.py native/build/linux/sing-box build/debian-assets
+      - name: Linux ZIP merge and privacy
+        id: scale
+        run: python3 scripts/check-scale.py
+      - name: Linux desktop controls
+        id: desktop
+        run: |
+          set -e
+          for scale in 1 1.25 1.5 2; do
+            xvfb-run -a -s "-screen 0 1920x1440x24" python3 scripts/check-dashboard.py "$scale"
+          done
+      - name: Linux transport round trips over loopback
+        id: quic
+        run: python3 scripts/check-quic.py native/build/linux/sing-box
+      - name: Check all six public feeds without logging server details
+        id: feeds
+        if: inputs.public_test || inputs.publish
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python3 scripts/check-feeds.py
       # The desktop resource list differs from Android's (e.g. Tor GeoIP for IPv6).
+      - name: External HTTPS over MIXED without a working Tor endpoint
+        id: mixed_live
+        if: inputs.public_test || inputs.publish
+        continue-on-error: true
+        timeout-minutes: 4
+        run: python3 scripts/mixed-live.py native/build/linux/sing-box
+      - name: Record external test result
+        if: always()
+        run: |
+          echo "MIXED external HTTPS — ${{ steps.mixed_live.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.mixed_live.outcome }}" = failure ]; then
+            echo "::warning::External MIXED check failed. Check network and public server availability."
+          fi
       - name: Check desktop resource sources
+        id: sources
+        timeout-minutes: 10
         continue-on-error: true
         run: |
           PYTHONPATH=debian python3 -c 'import resources
@@ -220,6 +377,7 @@ jobs:
           /usr/lib/plastun/tor --version
           /usr/lib/plastun/sing-box version
           python3 -m py_compile /usr/lib/plastun/run /usr/lib/plastun/resources.py /usr/bin/plastun
+          systemd-analyze verify /usr/lib/systemd/system/plastun-preview.service
           systemd-analyze verify /usr/lib/systemd/system/plastun.service
           systemd-analyze verify /usr/lib/systemd/system/plastun-resources@scheduled.service
           dpkg --remove plastun
@@ -231,6 +389,18 @@ jobs:
           build/appimage-venv/bin/python -m pip install pyinstaller==6.16.0
           build/appimage-venv/bin/python appimage/build.py "$APPIMAGE_VERSION"
           rm -rf dist/plastun-system-data dist/plastun-data
+      - name: Test Linux Tor before connecting
+        id: tor_preview
+        if: inputs.public_test || inputs.publish
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python3 scripts/check-tor-preview.py build/appimage
+      - name: Report Tor preview
+        if: always()
+        shell: bash
+        run: |
+          echo "Linux Tor preview · ${{ steps.tor_preview.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.tor_preview.outcome }}" == failure ]]; then echo "::warning::Tor preview failed or the bridges were unavailable"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: plastun-appimage-x86_64
@@ -242,10 +412,9 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
-  windows:
+  core-windows:
     needs: version
     runs-on: windows-2022
-    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -259,7 +428,7 @@ jobs:
           cache: false
       - name: Cache Windows native components
         id: native
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: native/build/windows
           key: windows-amd64-${{ hashFiles('native/versions.env', 'native/build-windows.sh', 'native/patches/**') }}
@@ -273,17 +442,132 @@ jobs:
         with:
           path: native/build/windows
           key: windows-amd64-${{ hashFiles('native/versions.env', 'native/build-windows.sh', 'native/patches/**') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-windows
+          path: native/build/windows/
+          if-no-files-found: error
+          retention-days: 7
+
+  soak-windows:
+    needs: core-windows
+    runs-on: windows-2022
+    timeout-minutes: 210
+    outputs:
+      endurance: ${{ steps.endurance.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install psutil==6.1.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-windows
+          path: native/build/windows
+      - name: Persistent core loopback and resource growth
+        id: endurance
+        timeout-minutes: 195
+        env:
+          SOAK_MINUTES: ${{ inputs.soak_minutes }}
+        shell: bash
+        run: python scripts/check-quic.py native/build/windows/sing-box.exe --soak "$SOAK_MINUTES"
+
+  windows:
+    needs: [version, core-windows]
+    runs-on: windows-2022
+    outputs:
+      combinations: ${{ steps.combinations.outcome }}
+      feeds: ${{ steps.feeds.outcome }}
+      scale: ${{ steps.scale.outcome }}
+      desktop: ${{ steps.desktop.outcome }}
+      quic: ${{ steps.quic.outcome }}
+      transports: ${{ steps.transports.outcome }}
+      tray: ${{ steps.tray.outcome }}
+      duplicate: ${{ steps.duplicate.outcome }}
+      recovery: ${{ steps.recovery.outcome }}
+      tor_preview: ${{ steps.tor_preview.outcome }}
+      mixed_live: ${{ steps.mixed_live.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-windows
+          path: native/build/windows
       - name: Download starter resources
         shell: bash
         env:
           PYTHON: python
         run: bash scripts/fetch-bundled-resources.sh --debian
       - name: Install packaging dependencies
-        run: python -m pip install pyinstaller==6.16.0 windows-curses==2.4.1 Pillow==11.3.0
+        run: python -m pip install psutil==6.1.1 pyinstaller==6.16.0 windows-curses==2.4.1 pystray==0.19.5 Pillow==11.3.0
       - name: Build portable executable
+        env:
+          PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
         run: python windows/build.py
+      - name: Test Windows Tor before connecting
+        id: tor_preview
+        if: inputs.public_test || inputs.publish
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python scripts/check-tor-preview.py build/windows-package
+      - name: Report Tor preview
+        if: always()
+        shell: bash
+        run: |
+          echo "Windows Tor preview · ${{ steps.tor_preview.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.tor_preview.outcome }}" == failure ]]; then echo "::warning::Tor preview failed or the bridges were unavailable"; fi
+      - name: Windows public MIXED failover
+        id: mixed_live
+        if: inputs.public_test || inputs.publish
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python scripts/mixed-live.py native/build/windows/sing-box.exe
+      - name: Windows routing matrix
+        id: combinations
+        timeout-minutes: 10
+        run: python scripts/check-matrix.py native/build/windows/sing-box.exe build/windows-package/resources
+      - name: Windows ZIP merge and privacy
+        id: scale
+        run: python scripts/check-scale.py
+      - name: Tray controls and isolated autostart registry
+        id: tray
+        run: python windows/check-tray.py
+      - name: Validate Windows transport configurations
+        id: transports
+        run: python scripts/check-transports.py native/build/windows/sing-box.exe
+      - name: Windows transport round trips over loopback
+        id: quic
+        run: python scripts/check-quic.py native/build/windows/sing-box.exe
+      - name: Check all six public feeds without logging server details
+        id: feeds
+        if: inputs.public_test || inputs.publish
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python scripts/check-feeds.py
+      - name: Exercise desktop controls
+        id: desktop
+        run: |
+          foreach ($scale in "1","1.25","1.5","2") {
+            python scripts/check-dashboard.py $scale
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Check Windows proxy and process ownership
         run: python windows/smoke_test.py
+      - name: Restore Windows proxy after unexpected parent death
+        id: recovery
+        run: python windows/windows-recovery.py
+      - name: Launch packaged EXE in tray mode
+        id: duplicate
+        shell: pwsh
+        run: ./windows/tray-start.ps1
       - name: Check packaged configs
         run: |
           $unicode = Join-Path (Get-Location) 'build\windows-кириллица'
@@ -298,7 +582,8 @@ jobs:
             exit $LASTEXITCODE
           }
           Remove-Item -Recurse -Force $unicode
-          Get-FileHash dist\windows\Plastun.exe -Algorithm SHA256 | Format-List | Out-File dist\windows\SHA256SUMS.txt -Encoding utf8
+          $digest = (Get-FileHash dist\windows\Plastun.exe -Algorithm SHA256).Hash
+          "$digest  Plastun.exe" | Set-Content dist\windows\SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: plastun-windows-x64
@@ -307,58 +592,144 @@ jobs:
             dist/windows/SHA256SUMS.txt
           if-no-files-found: error
 
+  systemd:
+    needs: deb
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-debian-amd64
+          path: input
+      - name: Exercise installed preview unit in a private network namespace
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash scripts/check-systemd.sh input/*.deb
+
+  linux-packages:
+    outputs:
+      flatpak: ${{ steps.flatpak_runtime.outcome }}
+    needs: [version, deb]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastun-appimage-x86_64
+          path: input
+      - name: Package and install Linux builds
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm flatpak
+          chmod +x input/*.AppImage
+          input/*.AppImage --appimage-extract >/dev/null
+          bash scripts/package-linux.sh "${{ needs.version.outputs.apk }}" squashfs-root
+          docker run --rm -v "$PWD/dist:/packages:ro" fedora:43 bash -ec 'dnf install -y /packages/*.rpm && plastun --check'
+          export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
+          flatpak install --user --noninteractive --no-deps --bundle dist/*.flatpak
+          flatpak info --user --show-location app.plastun.Client
+      - name: Launch Flatpak with its declared runtime
+        id: flatpak_runtime
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub org.freedesktop.Platform//25.08
+          flatpak run --user app.plastun.Client --check
+      - name: Record Flatpak result and remove temporary installation
+        if: always()
+        run: |
+          export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
+          echo "Flatpak runtime — ${{ steps.flatpak_runtime.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.flatpak_runtime.outcome }}" = failure ]; then
+            echo "::warning::Flatpak runtime test failed. Check installation, sandbox support and runtime availability."
+          fi
+          if flatpak info --user app.plastun.Client >/dev/null 2>&1; then
+            flatpak uninstall --user --noninteractive app.plastun.Client
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastun-linux-extras
+          path: dist/
+          if-no-files-found: error
+
+  checks-summary:
+    if: always()
+    needs: [core-linux, core-windows, soak-linux, soak-windows, version, apk, deb, windows, systemd, linux-packages, e2e-apks, e2e, android35, bundle]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show individual outcomes and enforce mandatory checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          STRICT: ${{ inputs.strict_checks }}
+          PUBLIC: ${{ inputs.public_test || inputs.publish }}
+        run: python3 scripts/check-results.py
+
+  bundle:
+    needs: [version, apk, deb, windows, linux-packages]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plastun-*
+          merge-multiple: true
+          path: dist
+      - run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS
+          sha256sum --strict -c SHA256SUMS.txt
+          mv Plastun.exe plastun-${{ needs.version.outputs.apk }}-windows-x64.exe
+          rm -f SHA256SUMS SHA256SUMS.txt
+          python3 ../scripts/check-bundle.py . "${{ needs.version.outputs.apk }}" "${{ needs.apk.outputs.signed }}"
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Plastun-${{ needs.version.outputs.apk }}-all
+          path: dist/
+          if-no-files-found: error
+
   release:
-    needs: [version, apk, deb, windows, e2e]
-    if: needs.version.outputs.tag != '' && needs.apk.outputs.signed == 'true'
+    needs: [version, apk, bundle, e2e, checks-summary]
+    if: inputs.publish && needs.apk.outputs.signed == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: plastun-apk
+          name: Plastun-${{ needs.version.outputs.apk }}-all
           path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: plastun-debian-amd64
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: plastun-appimage-x86_64
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: plastun-windows-x64
-          path: dist
-
-      - name: Publish APK, Debian, AppImage and Windows executable
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
-          PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
-          DEB_VERSION: ${{ needs.version.outputs.deb }}
+          SIGN_KEY: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}
         run: |
-          apk="plastun-${PLASTUN_VERSION_NAME//+/-}.apk"
-          deb="plastun_${DEB_VERSION}_amd64.deb"
-          appimage="plastun-${PLASTUN_VERSION_NAME}-x86_64.AppImage"
-          windows="plastun-${PLASTUN_VERSION_NAME//+/-}-windows-x64.exe"
-          mv dist/Plastun.exe "dist/$windows"
-          (cd dist && sha256sum "$apk" "$deb" "$appimage" "$windows" > SHA256SUMS.release)
-          # Fixed notes: generated ones list commit authors and repository links.
-          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            echo "::error::Release $RELEASE_TAG already exists. Use a new version."
-            exit 1
+          cd dist
+          sha256sum -c SHA256SUMS
+          rm -- *-debug.apk SHA256SUMS
+          sha256sum *.apk *.exe *.deb *.AppImage *.rpm *.flatpak > SHA256SUMS.release
+          sha256sum --strict -c SHA256SUMS.release
+          if [[ -n "$SIGN_KEY" ]]; then
+            umask 077
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            echo "$SIGN_KEY" | base64 -d > "$key"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.release -out SHA256SUMS.release.sig
           fi
-          # From a manual run the tag does not exist yet: --target creates it at this commit.
-          gh release create "$RELEASE_TAG" "dist/$apk" "dist/$deb" "dist/$appimage" "dist/$windows" dist/SHA256SUMS.release \
-            --target "$GITHUB_SHA" --title "Plastun $PLASTUN_VERSION_NAME" --notes "Plastun $PLASTUN_VERSION_NAME"
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Plastun $RELEASE_TAG" ./*
 
-  # Emulator test APKs, in parallel with the release build (its R8 step takes
-  # minutes), so the e2e job starts as soon as these are ready.
   e2e-apks:
     needs: version
     runs-on: ubuntu-24.04
@@ -407,6 +778,7 @@ jobs:
           mkdir -p e2e-apks
           cp app/build/outputs/apk/debug/app-debug.apk e2e-apks/plastun-x86_64-debug.apk
           cp probe/build/outputs/apk/debug/probe-debug.apk e2e-apks/probe.apk
+          python3 scripts/check-apk.py e2e-apks/plastun-x86_64-debug.apk x86_64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -417,7 +789,13 @@ jobs:
   e2e:
     needs: e2e-apks
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
+    outputs:
+      android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
+      android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
+      android_preview: ${{ steps.device.outputs.android_preview || 'skipped' }}
+      android_handoff: ${{ steps.device.outputs.android_handoff || 'skipped' }}
+      android_vpn: ${{ steps.device.outputs.android_vpn || 'skipped' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -459,6 +837,8 @@ jobs:
           key: android-image-${{ runner.os }}-34-google_apis-x86_64-v1
 
       - name: Emulator test
+        env:
+          PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -467,7 +847,15 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: scripts/e2e.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+
+      - name: Capture individual Android outcomes even after a failure
+        id: device
+        if: always()
+        run: |
+          if test -f e2e-out/results.txt; then
+            grep -Ex 'android_(ui|idle|preview|vpn|handoff)=(success|failure|skipped)' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -475,3 +863,75 @@ jobs:
           name: e2e-logs
           path: e2e-out/
 
+  android35:
+    needs: e2e-apks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
+      android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-apks
+          path: e2e-apks
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Resolve Android SDK path
+        id: sdk-path
+        run: echo "image=${ANDROID_HOME:?}/system-images/android-35/google_apis/x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Android system image
+        id: emulator-image
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-35-google_apis-x86_64-v1
+
+      - name: Prepare emulator SDK with retries
+        timeout-minutes: 15
+        run: |
+          PLASTUN_API=35 python3 scripts/prepare-emulator.py
+
+      - name: Save verified Android system image
+        if: steps.emulator-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.sdk-path.outputs.image }}
+          key: android-image-${{ runner.os }}-35-google_apis-x86_64-v1
+
+      - name: Emulator test
+        env:
+          PLASTUN_PUBLIC_TEST: 'false'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+
+      - name: Capture individual Android outcomes even after a failure
+        id: device
+        if: always()
+        run: |
+          if test -f e2e-out/results.txt; then
+            grep -Ex 'android_(ui|idle|preview|vpn|handoff)=(success|failure|skipped)' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-logs-api35
+          path: e2e-out/
