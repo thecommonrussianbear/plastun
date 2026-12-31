@@ -59,6 +59,7 @@ import app.plastun.core.DirectDomains
 import app.plastun.core.LogTail
 import app.plastun.core.Options
 import app.plastun.core.Paths
+import app.plastun.core.PreviewRevisions
 import app.plastun.core.ProxyProfiles
 import app.plastun.core.ReleaseChecks
 import app.plastun.core.Tethering
@@ -90,8 +91,22 @@ private enum class Tab(val label: String) { HOME("СЕТЬ"), RESOURCES("РЕС�
 @Composable
 fun PlastunApp() {
     val status = rememberCoreStatus()
-    CountryPreview(status)
     val activity=LocalContext.current
+    val reconnecting by Reconnector.busy.collectAsState()
+    var startRequested by remember { mutableStateOf(false) }
+    if (status.phase.off && !reconnecting && !startRequested) CountryPreview()
+    // The preview leaves composition and stops before dispatching ACTION_START.
+    // Keep it alive through permission prompts, including a cancelled prompt.
+    LaunchedEffect(startRequested, status.phase.off) {
+        if (startRequested) {
+            if (status.phase.off) {
+                runCatching { CoreService.start(activity) }
+                    .onSuccess { delay(STATUS_REPLY_MS) }
+                    .onFailure { Toast.makeText(activity, "Не удалось запустить VPN", Toast.LENGTH_SHORT).show() }
+            }
+            startRequested = false
+        }
+    }
     val logs = remember(activity) { Paths(activity.applicationContext) }
     // The VPN service keeps its own maintenance loop when the UI is closed.
     LaunchedEffect(status.phase.off, logs) {
@@ -122,7 +137,7 @@ fun PlastunApp() {
         Header(status)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
-                Tab.HOME -> HomeScreen(status)
+                Tab.HOME -> HomeScreen(status) { startRequested = true }
                 Tab.RESOURCES -> ResourcesScreen(status)
                 Tab.APPS -> AppsScreen()
                 Tab.LOG -> LogScreen()
@@ -186,33 +201,30 @@ private fun ScreenColumn(content: @Composable androidx.compose.foundation.layout
     )
 }
 
-/** Keep the same probe across tab changes. Settings changes invalidate it. */
+/** Keep the same probe across tab changes and unrelated settings writes. */
 @Composable
-private fun CountryPreview(status: CoreStatus) {
-    val context=LocalContext.current
-    val paths=remember(context){Paths(context)}
-    val folder=remember(paths){File(paths.singBox,"profiles")}
-    val options=remember(paths){app.plastun.core.Options(paths)}
-    var revision by remember(status.phase.off){mutableStateOf("")}
-    LaunchedEffect(status.phase.off) {
-        if(status.phase.off) {
-            delay(600) // allow the running service to answer ACTION_QUERY first
-            while(true){
-                revision=withContext(Dispatchers.IO){
-                    runCatching{ProxyProfiles.prunePersonal(paths.settings,folder)}
-                    listOf("options.json","profiles.json","bridges.txt").joinToString { name ->
-                        val file=File(paths.settings,name)
-                        file.lastModified().toString()+"-"+file.length()
-                    }
-                }
-                delay(1500)
+private fun CountryPreview() {
+    val context = LocalContext.current.applicationContext
+    val paths = remember(context) { Paths(context) }
+    val folder = remember(paths) { File(paths.singBox, "profiles") }
+    val options = remember(paths) { Options(paths) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var revision by remember(paths) { mutableStateOf<PreviewRevisions.Keys?>(null) }
+    LaunchedEffect(paths) {
+        delay(600) // Allow the running service to answer ACTION_QUERY first.
+        val revisions = PreviewRevisions(paths.settings)
+        while (true) {
+            revision = withContext(Dispatchers.IO) {
+                runCatching { ProxyProfiles.prunePersonal(paths.settings, folder) }
+                revisions.read()
             }
+            delay(1500)
         }
     }
-    DisposableEffect(status.phase.off,revision){
-        val cancelled=java.util.concurrent.atomic.AtomicBoolean()
-        val instance=java.util.concurrent.atomic.AtomicReference<app.plastun.core.libbox.PlastunPreview?>()
-        val torJob=if(status.phase.off && revision.isNotEmpty()) directUpdateScope.launch {
+    val keys = revision ?: return
+    if (keys.tor != null) DisposableEffect(keys.tor) {
+        val cancelled = AtomicBoolean()
+        val torJob = scope.launch(Dispatchers.IO) {
             while(!cancelled.get()){
                 val wait=runCatching {
                     val settings=ProxyProfiles.load(paths.settings)
@@ -227,22 +239,26 @@ private fun CountryPreview(status: CoreStatus) {
                 }.getOrDefault(60000L)
                 delay(wait)
             }
-        } else null
-        val profileJob=if(status.phase.off && revision.isNotEmpty()) directUpdateScope.launch {
+        }
+        onDispose { cancelled.set(true); torJob.cancel() }
+    }
+    DisposableEffect(keys.vpn) {
+        val cancelled = AtomicBoolean()
+        val instance = java.util.concurrent.atomic.AtomicReference<app.plastun.core.libbox.PlastunPreview?>()
+        val profileJob = scope.launch(Dispatchers.IO) {
             var retry=15000L
             while(!cancelled.get()){
                 val started=android.os.SystemClock.elapsedRealtime()
                 runCatching {
-                    val selectedCountry=options.exitCountry
-                    val extra=ProxyProfiles.outbound(paths.settings,folder,selectedCountry,true)?:return@launch
-                    if(options.strictPrivacy||cancelled.get())return@launch
+                    val snapshot = options.snapshot()
+                    if (snapshot.strictPrivacy || cancelled.get()) return@launch
+                    val extra = ProxyProfiles.outbound(paths.settings, folder, snapshot.exitCountry, true) ?: return@launch
                     if (extra.optString("mode") in setOf("auto","vless") && extra.optString("strategy") != "private") {
                         BundledResources.install(context.applicationContext, paths)
                         if(cancelled.get())return@launch
                         extra.put("starter",paths.resource(BundledResources.WHITELIST_VLESS).absolutePath)
                     }
-                    val config=JSONObject().put("log",JSONObject().put("disabled",true))
-                        .put("outbounds",org.json.JSONArray().put(JSONObject().put("type","direct").put("tag","direct")).put(extra))
+                    val config = ProxyProfiles.previewConfig(extra)
                     val marker=File(folder,"done")
                     marker.delete()
                     val check=app.plastun.core.libbox.Libbox.newPlastunPreview()
@@ -255,15 +271,19 @@ private fun CountryPreview(status: CoreStatus) {
                 delay(retry)
                 retry=(retry*2).coerceAtMost(300000L)
             }
-        } else null
-        onDispose{cancelled.set(true);torJob?.cancel();profileJob?.cancel();instance.get()?.stop()}
+        }
+        onDispose {
+            cancelled.set(true)
+            instance.get()?.stop()
+            profileJob.cancel()
+        }
     }
 }
 
 // ---------------------------------------------------------------- home
 
 @Composable
-private fun HomeScreen(status: CoreStatus) {
+private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
     val context = LocalContext.current
     val options = remember { app.plastun.core.Options(Paths(context)) }
     val paths=remember{Paths(context)}
@@ -293,7 +313,7 @@ private fun HomeScreen(status: CoreStatus) {
     val allowLan = remember { !strict && options.allowLan }
     val exceptions=remember { runCatching{options.directDomains.size}.getOrDefault(0) }
     val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) CoreService.start(context)
+        if (it.resultCode == Activity.RESULT_OK) startVpn()
     }
     fun connect() {
         // First connect: also ask once to run without battery restrictions (Settings → Background activity for subsequent requests).
@@ -304,7 +324,7 @@ private fun HomeScreen(status: CoreStatus) {
             runCatching { context.startActivity(Battery.requestIntent(context)) }
         }
         val request = VpnService.prepare(context)
-        if (request != null) vpnPermission.launch(request) else CoreService.start(context)
+        if (request != null) vpnPermission.launch(request) else startVpn()
     }
 
     ScreenColumn {

@@ -3,6 +3,7 @@ package torunix
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -57,7 +58,7 @@ func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan list
 			g.logUpdate(name + " · запрос")
 			t, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
-			data, why := getDiagnostic(t, g.direct, link, 4<<20)
+			data, why := g.readList(t, link, name, runtime.GOOS, systemFeedDial)
 			if ctx.Err() != nil {
 				return
 			}

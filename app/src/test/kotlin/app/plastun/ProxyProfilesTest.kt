@@ -59,6 +59,24 @@ class ProxyProfilesTest {
         }finally{dir.deleteRecursively()}
     }
 
+    @Test fun previewHasDirectDnsWithoutTunOrFakeIp() {
+        val dir = Files.createTempDirectory("preview-dns").toFile()
+        try {
+            val preview = ProxyProfiles.outbound(dir, dir, "", true)!!
+            val config = ProxyProfiles.previewConfig(preview)
+            val dns = config.getJSONObject("dns")
+            val server = dns.getJSONArray("servers").getJSONObject(0)
+            assertEquals("udp", server.getString("type"))
+            assertEquals(SharedPolicy.RU_DNS, server.getString("server"))
+            assertEquals(server.getString("tag"), dns.getString("final"))
+            assertEquals(server.getString("tag"), config.getJSONObject("route").getString("default_domain_resolver"))
+            assertFalse(config.has("inbounds"))
+            assertFalse(config.toString().contains("fakeip"))
+            assertEquals("direct", config.getJSONArray("outbounds").getJSONObject(0).getString("type"))
+            val active = ProxyProfiles.outbound(dir, dir, "", false)!!
+            assertTrue(runCatching { ProxyProfiles.previewConfig(active) }.isFailure)
+        } finally { dir.deleteRecursively() }
+    }
     @Test fun defaultsAndTor() {
         val tmp=Files.createTempDirectory("profile").toFile()
         try {

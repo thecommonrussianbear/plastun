@@ -40,14 +40,15 @@ LABELS={
     "tray":"Меню и автозапуск", "duplicate":"Запуск EXE и отказ второго экземпляра",
     "recovery":"Восстановление прокси", "scale":"Импорт 20 000 адресов", "flatpak":"Запуск Flatpak",
     "android_ui":"Поиск страны и сохранение настроек", "android_idle":"Сон, пробуждение и планировщик",
+    "android_vpn_preview":"VPN до подключения · загрузка публичных списков и запуск обхода",
     "android_preview":"Предварительная проверка Tor", "android_vpn":"VPN, маршрутизация и восстановление"
 }
 STATE={"success":"Пройдено","failure":"Ошибка","skipped":"Пропущено","cancelled":"Отменено",
        "true":"Есть","false":"Нет","":"Нет результата"}
-ADVISORY={"android_endurance","android_screen","feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview"}
+ADVISORY={"android_endurance","android_screen","feeds","android_handoff","resources","tor_preview","mixed_live","flatpak","android_preview","android_vpn_preview"}
 
 
-ANDROID = SWITCHES + ("android_ui", "android_idle", "android_preview", "android_handoff", "android_vpn", "android_screen", "android_endurance")
+ANDROID = SWITCHES + ("android_ui", "android_idle", "android_vpn_preview", "android_preview", "android_handoff", "android_vpn", "android_screen", "android_endurance")
 EXPECTED = {
     "core-linux": ("native",)+SWITCHES, "core-windows": ("native_win",)+SWITCHES,
     "systemd": ("service_restart","tun_restart"), "bundle": ("android_rules",),

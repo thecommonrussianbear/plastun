@@ -213,7 +213,20 @@ func get(ctx context.Context, d adapter.Outbound, target string, limit int64) st
 	body, _ := getDiagnostic(ctx, d, target, limit)
 	return body
 }
+
+type httpsDial func(context.Context, string, string) (net.Conn, error)
+
+func outboundDial(d adapter.Outbound) httpsDial {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		return d.DialContext(ctx, network, M.ParseSocksaddr(address))
+	}
+}
+
 func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit int64) (string, string) {
+	return readHTTPS(ctx, outboundDial(d), target, limit, false)
+}
+
+func readHTTPS(ctx context.Context, dial httpsDial, target string, limit int64, feed bool) (string, string) {
 	req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if e != nil || req.URL.Scheme != "https" {
 		return "", "некорректная конфигурация"
@@ -221,7 +234,7 @@ func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit
 	var stage atomic.Int32
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { stage.Store(2) }, WroteRequest: func(httptrace.WroteRequestInfo) { stage.Store(3) }}))
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := d.DialContext(ctx, "tcp", M.ParseSocksaddr(address))
+		conn, err := dial(ctx, "tcp", address)
 		if err == nil {
 			stage.Store(1)
 		}
@@ -230,7 +243,11 @@ func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit
 	defer tr.CloseIdleConnections()
 	res, e := tr.RoundTrip(req)
 	if e != nil {
-		return "", [...]string{"туннель ", "TLS ", "запрос ", "заголовки "}[stage.Load()] + failureClass(e)
+		phase := stage.Load()
+		if feed && phase == 0 {
+			return "", feedDialFailure(e)
+		}
+		return "", [...]string{"туннель ", "TLS ", "запрос ", "заголовки "}[phase] + failureClass(e)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
@@ -893,7 +910,9 @@ func (g *profiles) readStarter() {
 }
 func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.Context, *candidate) bool) {
 	var lists <-chan listResult
-	if !g.cfg.Preview && trace != nil {
+	// Watching previews can start with the local candidates while individual
+	// sources arrive, just like an active connection.
+	if trace != nil && (!g.cfg.Preview || g.cfg.Watch) {
 		sources, _ := g.sources()
 		lists = g.fetchLists(ctx, sources)
 	}
@@ -1217,6 +1236,24 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 			}
 		}
+		// A successful feed download and admission to the queue are distinct.
+		publicLoaded, publicQueued := 0, 0
+		countPublic := func() {
+			publicLoaded, publicQueued = 0, 0
+			for _, link := range feeds {
+				if len(g.cache[idOf(link)]) > 0 {
+					publicLoaded++
+				}
+			}
+			for _, c := range pool {
+				switch c.Source {
+				case "personal", "import", "cache", "starter", "subscription", "Tor", "":
+				default:
+					publicQueued++
+				}
+			}
+		}
+		countPublic()
 		var retries recheckQueue
 		retrying, retried, recovered, sinceRetry := 0, 0, 0, 0
 		rechecksDone := func() bool { return len(retries) == 0 && retrying == 0 }
@@ -1229,7 +1266,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		lastLog := time.Time{}
 		nextSummary := time.Now().Add(time.Minute)
 		counters := func(n int) fields {
-			return fields{"Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
+			return fields{"Preview": preview, "PublicLoaded": publicLoaded, "PublicQueued": publicQueued, "Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
 		}
 		progress := func(n int) {
 			saveData(g.path("progress.json"), counters(n))
@@ -1424,7 +1461,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			lists = nil
 			refreshAt = time.Now().Add(g.refreshDelay())
 			if sources, _ := g.sources(); len(sources) > 0 {
-				g.logUpdate(fmt.Sprintf("Списки VPN · всего на проверку %d · следующее обновление в %s", len(pool), refreshAt.Format("15:04:05")))
+				g.logUpdate(fmt.Sprintf("Списки VPN · всего на проверку %d · из публичных списков %d · принято публичных источников %d · следующее обновление в %s", len(pool), publicQueued, publicLoaded, refreshAt.Format("15:04:05")))
 			}
 			progress(completed)
 		}
@@ -1441,6 +1478,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			g.logUpdate(fmt.Sprintf("%s · добавлено в очередь %d · всего в обходе %d", g.listNameByKey(item.key), len(extra), len(pool)+len(extra)))
 			if len(extra) > 0 {
 				pool = append(pool[:launched], append(extra, pool[launched:]...)...)
+				countPublic()
 				interleaveSources(pool[launched:])
 				for _, c := range extra {
 					if r, ok := cachedRows[c.ID]; ok {
@@ -1449,8 +1487,10 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 				reported = -1
 				publish(completed)
-				progress(completed)
+			} else {
+				countPublic()
 			}
+			progress(completed)
 		}
 		for start := 0; start < len(pool) || lists != nil || !rechecksDone(); {
 			if ctx.Err() != nil {
@@ -1783,6 +1823,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					}
 					pool = append(pool[:launched], append(extra, pool[launched:]...)...)
 				}
+				countPublic()
 			}
 			if more && (len(rows) > 0 || end >= 64) && time.Now().After(persist) {
 				saveProgress(end)

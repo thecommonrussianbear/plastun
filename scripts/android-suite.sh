@@ -91,6 +91,13 @@ adb shell run-as "$pkg" rm -f files/settings/options.json shared_prefs/release-c
 adb shell run-as "$pkg" cp /data/local/tmp/ci-profiles.json files/settings/profiles.json
 run_case android_idle timeout 180 bash scripts/android-background.sh
 if [[ ${PLASTUN_PUBLIC_TEST:-false} == true ]]; then
+  # Preconnection list downloads and Tor discovery have independent results.
+  if timeout 75 python3 scripts/android-vpn-preview.py; then
+    record android_vpn_preview success
+  else
+    record android_vpn_preview failure
+    echo "::warning::Android VPN preview did not load and process public profiles"
+  fi
   if timeout 540 bash scripts/android-preview.sh; then
     record android_preview success
   else
@@ -101,6 +108,7 @@ if [[ ${PLASTUN_PUBLIC_TEST:-false} == true ]]; then
   export PLASTUN_HANDOFF=true
   run_case android_vpn timeout 2700 bash scripts/e2e.sh "$1" "$2"
 else
+  record android_vpn_preview skipped
   record android_preview skipped
   record android_handoff skipped
   record android_vpn skipped

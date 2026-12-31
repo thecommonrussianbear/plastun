@@ -73,6 +73,7 @@ jobs:
           if [[ "${{ inputs.full }}" == true ]]; then
             grep -Fx '.github/workflows/full-test.yml' entries
             grep -Fx 'scripts/run-api37.py' entries
+            grep -Fx 'scripts/android-vpn-preview.py' entries
           fi
           rm entries
           sha256sum *.zip > SHA256SUMS
@@ -971,6 +972,7 @@ jobs:
       android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
       android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
       android_preview: ${{ steps.device.outputs.android_preview || 'skipped' }}
+      android_vpn_preview: ${{ steps.device.outputs.android_vpn_preview || 'skipped' }}
       android_handoff: ${{ steps.device.outputs.android_handoff || 'skipped' }}
       android_vpn: ${{ steps.device.outputs.android_vpn || 'skipped' }}
     steps:
@@ -1030,7 +1032,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1065,6 +1067,7 @@ jobs:
       android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
       android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
       android_preview: ${{ steps.device.outputs.android_preview || 'skipped' }}
+      android_vpn_preview: ${{ steps.device.outputs.android_vpn_preview || 'skipped' }}
       android_handoff: ${{ steps.device.outputs.android_handoff || 'skipped' }}
       android_vpn: ${{ steps.device.outputs.android_vpn || 'skipped' }}
     steps:
@@ -1124,7 +1127,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1159,6 +1162,7 @@ jobs:
       android_ui: ${{ steps.device.outputs.android_ui || 'skipped' }}
       android_idle: ${{ steps.device.outputs.android_idle || 'skipped' }}
       android_preview: ${{ steps.device.outputs.android_preview || 'skipped' }}
+      android_vpn_preview: ${{ steps.device.outputs.android_vpn_preview || 'skipped' }}
       android_handoff: ${{ steps.device.outputs.android_handoff || 'skipped' }}
       android_vpn: ${{ steps.device.outputs.android_vpn || 'skipped' }}
     steps:
@@ -1221,7 +1225,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4

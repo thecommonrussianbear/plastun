@@ -114,6 +114,19 @@ internal object ProxyProfiles {
             .put("type","plastun-profiles").put("tag","profiles").put("dir",dir.absolutePath)
             .put("country",country.uppercase()).put("mode",mode).put("preview",preview).put("watch",preview)
     }
+    /** Preview has no platform DNS transport in libbox. Use the active service's
+     * direct resolver for sing-box, including the public-list fallback. Android
+     * resolves the first list request itself. No TUN or fake IP is needed. */
+    fun previewConfig(extra: JSONObject): JSONObject {
+        require(extra.optBoolean("preview") && extra.optBoolean("watch"))
+        val resolver = JSONObject().put("type", "udp").put("tag", "dns-ru").put("server", SharedPolicy.RU_DNS)
+        return JSONObject()
+            .put("log", JSONObject().put("disabled", true))
+            .put("dns", JSONObject().put("servers", JSONArray().put(resolver)).put("final", "dns-ru"))
+            .put("route", JSONObject().put("default_domain_resolver", "dns-ru"))
+            .put("outbounds", JSONArray().put(JSONObject().put("type", "direct").put("tag", "direct")).put(extra))
+    }
+
     fun apply(config: String, paths: Paths, country: String, strict: Boolean): String {
         if(strict) return config
         val extra=outbound(paths.settings,File(paths.singBox,"profiles"),country,false) ?: return config
