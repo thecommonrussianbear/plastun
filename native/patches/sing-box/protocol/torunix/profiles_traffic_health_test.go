@@ -18,6 +18,8 @@ import (
 // After admission, every monitoring origin disappears. A real application
 // exchange still succeeds. Losing the peer itself must still force failover.
 func TestVPNActiveProbeOutage(t *testing.T) {
+	t.Run("network handoff", TestVPNNetworkRatings)
+	t.Run("network selection", TestVPNNetworkCountry)
 	t.Run("application traffic", checkVPNActiveTrafficEvidence)
 	for _, country := range []string{"", "DE"} {
 		dir := t.TempDir()

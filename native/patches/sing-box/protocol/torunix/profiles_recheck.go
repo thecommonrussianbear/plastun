@@ -16,7 +16,7 @@ type recheckEntry struct {
 
 type recheckQueue []recheckEntry
 
-func (q *recheckQueue) add(c *candidate, until time.Time, eco bool) {
+func (q *recheckQueue) add(c *candidate, until time.Time, eco bool) time.Time {
 	delay := 5 * time.Second
 	if eco {
 		delay = 15 * time.Second
@@ -27,6 +27,7 @@ func (q *recheckQueue) add(c *candidate, until time.Time, eco bool) {
 	}
 	i := sort.Search(len(*q), func(i int) bool { return (*q)[i].at.After(due) })
 	*q = slices.Insert(*q, i, recheckEntry{due, c})
+	return due
 }
 
 func (q *recheckQueue) take() *candidate {
@@ -45,6 +46,15 @@ func (q *recheckQueue) take() *candidate {
 	return &candidate{
 		result: result{ID: c.ID, Protocol: c.Protocol, Source: c.Source},
 		raw:    c.raw, options: options, private: c.private, manual: c.manual,
-		origins: c.origins, recheck: true, previousAddr: previous,
+		origins: c.origins, recheck: true, previousAddr: previous, retryHandshake: c.services.handshakeTimeout(),
 	}
+}
+
+func (m probeMarks) handshakeTimeout() bool {
+	for _, mark := range m {
+		if mark == timedMark+1 {
+			return true
+		}
+	}
+	return false
 }

@@ -98,7 +98,7 @@ func (c *candidate) check(ctx context.Context, target string, limit int64) (stri
 	}
 	body, why := req.read(ctx, outboundDial(c.live), target, limit, false)
 	status := serviceResult(target, body, why, limit)
-	c.details += fmt.Sprintf(" | %s%s · %s%s · всего %d мс", probeLabel(target), budget, req.describe(), status, time.Since(req.start).Milliseconds())
+	c.details += fmt.Sprintf(" | %s%s · %s%s · всего %d мс", probeLabel(target)+" · старт "+req.start.Format("15:04:05.000"), budget, req.describe(), status, time.Since(req.start).Milliseconds())
 	return body, why
 }
 
@@ -215,7 +215,7 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 				state += " · ограничение выбора"
 			}
 		}
-	} else if c.problem != "" && total != 0 {
+	} else if c.problem != "" {
 		state += " · " + c.problem
 	} else if c.details == "" {
 		state += " при подготовке"
@@ -242,6 +242,41 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	// The same opaque alias links a first attempt to its retry even after
 	// a profile is discarded or the list order changes.
 	alias := c.logID()
+	started := c.probeStarted
+	if started.IsZero() {
+		started = time.Now().Add(-elapsed)
+	}
+	extra := " | начало проверки " + started.Format(time.RFC3339Nano)
+	if !ok && c.uncertain {
+		extra += " | причина недоступности не установлена"
+	}
+	if ok && c.SpeedKbps == 0 {
+		extra += " | результат замера скорости отсутствует"
+	}
+	if ok && total > 0 && !paused && !g.cfg.Preview && g.eligible(c) && g.active != nil && g.active.ID != c.ID && c.Protocol != "tor" && g.active.Protocol != "tor" {
+		current := g.active
+		extra += fmt.Sprintf(" | сравнение с ID %s · текущий %d мс · кандидат %d мс", current.logID(), current.MS, c.MS)
+		if g.cfg.Strategy != "latency" && g.cfg.Strategy != "eco" {
+			if current.SpeedKbps > 0 && c.SpeedKbps > 0 {
+				extra += fmt.Sprintf(" · текущий %d кбит/с · кандидат %d кбит/с", current.SpeedKbps, c.SpeedKbps)
+			} else {
+				extra += " · недостаточно замеров скорости"
+			}
+		} else {
+			extra += fmt.Sprintf(" · оценка %d → %d", current.Score, c.Score)
+		}
+		if g.shouldSwitch(c, current) {
+			extra += " · проходит порог 10%"
+		} else {
+			extra += " · нет подтверждённого преимущества от 10%"
+		}
+	}
+	if total == 0 && ok && g.eligible(c) {
+		extra += " | контроль пройден · маршрут доступен"
+	}
+	if paused {
+		extra += " | пауза до " + g.cooldown[c.ID].Format("15:04:05.000")
+	}
 	g.appendLog(name, fmt.Sprintf("%s %s · %s · ID %s · %s · %s/%s · %s · %s · %d мс%s%s",
-		time.Now().Format(time.RFC3339Nano), mode, position, alias, checkSource(c.Source), protocol, c.transportLabel(), attempt, state, elapsed.Milliseconds(), c.details, endpoint))
+		time.Now().Format(time.RFC3339Nano), mode, position, alias, checkSource(c.Source), protocol, c.transportLabel(), attempt, state, elapsed.Milliseconds(), extra+c.details, endpoint))
 }

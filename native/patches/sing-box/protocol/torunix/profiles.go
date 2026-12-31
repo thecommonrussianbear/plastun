@@ -51,8 +51,9 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
+	probeStarted                          time.Time
 	probes                                *servicePool
-	onlyEOF                               bool
+	onlyEOF, retryHandshake               bool
 	limited, serviceFailure               [serviceCount]bool
 	speedOK, speedFailed                  [serviceCount]byte
 	services                              probeMarks
@@ -79,6 +80,9 @@ type candidate struct {
 	scope   *adapter.Scope
 }
 type profiles struct {
+	link        string
+	detectLink  func() string
+	linkChanged chan struct{}
 	probes      servicePool
 	excluded    map[string]bool
 	torVerified atomic.Bool
@@ -124,7 +128,7 @@ func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag
 	if !c.Preview && c.Mode == "mixed" {
 		deps = append(deps, "tor")
 	}
-	return &profiles{firstRoute: make(chan struct{}), checkNow: make(chan struct{}, 1), Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
+	return &profiles{linkChanged: make(chan struct{}, 1), firstRoute: make(chan struct{}), checkNow: make(chan struct{}, 1), Adapter: outbound.NewAdapter("plastun-profiles", tag, []string{N.NetworkTCP}, deps), ctx: ctx, router: r, logger: l, cfg: c}, nil
 }
 func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
@@ -385,6 +389,7 @@ func (c *candidate) close() {
 }
 
 func (g *profiles) trace(ctx context.Context, c *candidate) bool {
+	c.probeStarted = time.Now()
 	c.problem = ""
 	c.details = ""
 	c.services = probeMarks{}
@@ -463,6 +468,8 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	if time.Since(c.qualityAt) >= 5*time.Minute {
 		c.qualityAt = time.Now()
 		c.measureSpeed(ctx, g.cfg.Strategy == "eco", c.request)
+	} else {
+		c.details += fmt.Sprintf(" | замер скорости отложен · предыдущий %d с назад", int(time.Since(c.qualityAt).Seconds()))
 	}
 	if c.SpeedKbps > 0 {
 		penalty := 131072/c.SpeedKbps + 100 - c.Stability
@@ -528,6 +535,20 @@ func interleaveSources(pool []*candidate) {
 	for _, c := range pool {
 		depth[c] = next[c.Source]
 		next[c.Source]++
+	}
+	sort.SliceStable(pool, func(i, j int) bool { return depth[pool[i]] < depth[pool[j]] })
+}
+
+// Interleave feeds within each transport, then give every available
+// transport one slot before the next cycle. Never rewrite credentials.
+func diversifyVPN(pool []*candidate) {
+	interleaveSources(pool)
+	counts := map[string]int{}
+	depth := make(map[*candidate]int, len(pool))
+	for _, c := range pool {
+		key := c.Protocol + "/" + c.transportLabel()
+		depth[c] = counts[key]
+		counts[key]++
 	}
 	sort.SliceStable(pool, func(i, j int) bool { return depth[pool[i]] < depth[pool[j]] })
 }
@@ -735,7 +756,7 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 		if len(cause) > 0 {
 			reason = cause[0]
 		}
-		if reason == "массовые обрывы трафика" {
+		if strings.HasPrefix(reason, "массовые обрывы трафика") {
 			reason += fmt.Sprintf(" · обрывов %d · с данными %d · окно до 10 с", traffic.failed, traffic.received)
 		}
 		describe := func(x *candidate) string {
@@ -950,14 +971,22 @@ func (g *profiles) readStarter() {
 	}
 }
 func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.Context, *candidate) bool) {
-	g.scan(ctx, measure, trace, nil, 0)
+	if (g.ctx == nil && g.detectLink == nil) || g.cfg.Mode == "tor" || g.cfg.Mode == "mixed" {
+		g.scan(ctx, measure, trace, nil, 0)
+		return
+	}
+	g.networkRanking(ctx, measure, trace)
 }
 func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context, *candidate) bool, lists <-chan listResult, firstOnly int) {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 
-	readData(g.path("scores.json"), &g.previous)
+	g.previous = nil
+	g.excluded = nil
+	g.starters = nil
+	protected := g.otherScores()
+	readData(g.rankFile("scores.json"), &g.previous)
 	if g.previous == nil {
 		g.previous = map[string]int64{}
 	}
@@ -969,7 +998,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 	if g.secret == nil {
 		g.secret = map[string]bool{}
 	}
-	g.cache = map[string][]string{}
+	if g.cache == nil {
+		g.cache = map[string][]string{}
+	}
 	preview := g.cfg.Preview
 	if !preview {
 		os.Remove(g.path("next"))
@@ -1011,13 +1042,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		g.removed = map[string]bool{}
 	}
 	personalMisses := map[string]int{}
-	readData(g.path("personal-misses.json"), &personalMisses)
+	readData(g.rankFile("personal-misses.json"), &personalMisses)
 	if personalMisses == nil {
 		personalMisses = map[string]int{}
 	}
 	misses := map[string]int{}
 	var savedMisses map[string]int
-	readData(g.path("misses.json"), &savedMisses)
+	readData(g.rankFile("misses.json"), &savedMisses)
 	for id, count := range savedMisses {
 		if count == 1 && g.retained[id] != "" {
 			misses[id] = 1
@@ -1039,7 +1070,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		interval = 10 * time.Minute
 	}
 	g.cooldown = map[string]time.Time{}
-	readData(g.path("excluded.json"), &g.excluded)
+	readData(g.rankFile("excluded.json"), &g.excluded)
 	if g.excluded == nil {
 		g.excluded = map[string]bool{}
 	}
@@ -1158,6 +1189,15 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			} else if backup != nil {
 				g.cooldown[old.ID] = time.Now().Add(15 * time.Second)
 			}
+			if !burst && old.problem != "" {
+				reason += " · " + old.problem
+			}
+			if until := g.cooldown[old.ID]; until.After(time.Now()) {
+				reason += " · пауза до " + until.Format("15:04:05.000")
+			}
+			if backup == nil {
+				reason += " · нет проверенного резерва"
+			}
 			g.selectRoute(backup, reason)
 			old.close()
 			delete(g.previous, old.ID)
@@ -1179,14 +1219,14 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 	}
 	var pass int
 	var prior struct{ Servers []result }
-	readData(g.path("routes.json"), &prior)
+	readData(g.rankFile("routes.json"), &prior)
 	// Country history is never used as a dial target or a live standby.
 	type observation struct {
 		Row    result
 		Missed bool
 	}
 	history := map[string]observation{}
-	readData(g.path("country-history.json"), &history)
+	readData(g.rankFile("country-history.json"), &history)
 	if history == nil {
 		history = map[string]observation{}
 	}
@@ -1244,6 +1284,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			c.close()
 			return true
 		})
+		order := g.preferredOrder(prior.Servers)
 		score := func(c *candidate) int64 {
 			if old != nil && old.ID == c.ID {
 				return -2
@@ -1251,15 +1292,18 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if c.Protocol == "tor" {
 				return -1
 			}
+			if pos := order[c.ID]; pos > 0 {
+				return pos
+			}
 			if s := g.previous[c.ID]; s > 0 {
-				return s
+				return int64(len(order)) + s
 			}
 			if g.retained[c.ID] != "" {
 				return 1 << 59
 			}
 			return 1 << 60
 		}
-		interleaveSources(pool)
+		diversifyVPN(pool)
 		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
 		rows := []result{}
 		pass++
@@ -1405,18 +1449,21 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			report["Servers"] = view
 			report["Sources"] = sources
 			saveData(g.path("routes.json"), report)
+			if g.link != "" {
+				saveData(g.rankFile("routes.json"), report)
+			}
 		}
-		if len(pending) > 0 || len(history) > 0 {
+		if g.link != "" || len(pending) > 0 || len(history) > 0 {
 			publish(0)
 		}
 		saveProgress := func(checked int) {
 			publish(checked)
-			saveData(g.path("excluded.json"), g.excluded)
-			saveData(g.path("country-history.json"), history)
+			saveData(g.rankFile("excluded.json"), g.excluded)
+			saveData(g.rankFile("country-history.json"), history)
 			saveData(g.path("private-ids.json"), g.secret)
 			saveData(g.path("verified.json"), g.retained)
-			saveData(g.path("misses.json"), misses)
-			saveData(g.path("scores.json"), g.previous)
+			saveData(g.rankFile("misses.json"), misses)
+			saveData(g.rankFile("scores.json"), g.previous)
 			if g.exportReady {
 				g.export()
 			}
@@ -1426,7 +1473,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			delete(pending, dead.ID)
 			g.excluded[dead.ID] = true
 			delete(history, dead.ID)
-			saveData(g.path("excluded.json"), g.excluded)
+			saveData(g.rankFile("excluded.json"), g.excluded)
 			if g.exportReady {
 				g.export()
 			}
@@ -1498,6 +1545,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		ready := make(chan outcome)
 		verified := make(chan result)
 		launched, running := 0, 0
+		var headStart <-chan time.Time
 		width := 8
 		slowCount, window := 0, 0
 		congested := false
@@ -1529,7 +1577,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if len(extra) > 0 {
 				pool = append(pool[:launched], append(extra, pool[launched:]...)...)
 				countPublic()
-				interleaveSources(pool[launched:])
+				diversifyVPN(pool[launched:])
+				if len(order) > 0 {
+					remaining := pool[launched:]
+					sort.SliceStable(remaining, func(i, j int) bool { return score(remaining[i]) < score(remaining[j]) })
+				}
 				for _, c := range extra {
 					if r, ok := cachedRows[c.ID]; ok {
 						pending[r.ID] = r
@@ -1603,6 +1655,12 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				} else {
 					break
 				}
+				if launched == 1 && !c.recheck && !preview && g.active == nil && order[c.ID] > 0 && len(pool) > 1 {
+					// Keep the old winner first but never wait out a full timeout.
+					headStart = time.After(300 * time.Millisecond)
+					limit = 1
+					g.logUpdate("VPN · " + linkLabel(g.link) + " · приоритет ID " + c.logID() + " · проверка перед подключением")
+				}
 				running++
 				c.previousMS = g.previous[c.ID]
 				c.congested = congested
@@ -1638,9 +1696,17 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						} else {
 							addFeed(item)
 						}
+					case <-headStart:
+						headStart = nil
+						end = start
+						return
 					case r = <-ready:
+						headStart = nil
 						running--
 					case early := <-verified:
+						if ctx.Err() != nil {
+							return
+						}
 						if time.Now().Before(g.cooldown[early.ID]) {
 							continue
 						}
@@ -1663,6 +1729,10 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					case <-g.checkNow:
 						health()
 					}
+				}
+				if ctx.Err() != nil {
+					r.c.close()
+					return
 				}
 				window++
 				if r.c.slow {
@@ -1708,21 +1778,26 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					c.details += " | действующий маршрут передаёт данные"
 				}
 				paused := time.Now().Before(g.cooldown[c.ID])
+				if !recheck && (paused || c.uncertain) && c.Protocol != "tor" &&
+					firstOnly == 0 && (!preview || g.cfg.Watch) && ctx.Err() == nil {
+					due := retries.add(c, g.cooldown[c.ID], g.cfg.Strategy == "eco")
+					c.details += " | повтор в очереди · не раньше " + due.Format("15:04:05.000")
+				} else if recheck && c.uncertain {
+					c.details += " | повтор исчерпан · результат остаётся неопределённым"
+				}
 				if ctx.Err() == nil {
 					if legacyVPNLog == "1" && (paused || c.uncertain) {
 						c.details += fmt.Sprintf(" | Перепроверка %d", unstable+1)
 					}
 					services.add(c)
+					services.trackRoute(c, r.ok && !paused)
 					if paused || !r.ok {
 						issues.note(c, paused)
 					}
 					g.logCheck(c, pass, end, len(pool), r.elapsed, r.ok, paused)
 				}
 				c.recheck = false
-				if !recheck && (paused || c.uncertain) && c.Protocol != "tor" &&
-					firstOnly == 0 && (!preview || g.cfg.Watch) && ctx.Err() == nil {
-					retries.add(c, g.cooldown[c.ID], g.cfg.Strategy == "eco")
-				}
+
 				if paused {
 					unstable++
 					problems["временная пауза после обрыва"]++
@@ -1788,6 +1863,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					found[c.Country]++
 				}
 				record(c)
+				if g.link != "" && passed == 1 {
+					saveProgress(end)
+				}
 				if time.Since(published) >= reportInterval(len(rows)) {
 					publish(end)
 				}
@@ -1879,6 +1957,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						candidates[c.ID] = c
 					}
 					pool = append(pool[:launched], append(extra, pool[launched:]...)...)
+					diversifyVPN(pool[launched:])
+					if len(order) > 0 {
+						remaining := pool[launched:]
+						sort.SliceStable(remaining, func(i, j int) bool { return score(remaining[i]) < score(remaining[j]) })
+					}
 				}
 				countPublic()
 			}
@@ -1916,7 +1999,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 			}
 			for hash, id := range personalFailed {
-				if g.active != nil && g.active.ID == id {
+				if protected[id] || g.active != nil && g.active.ID == id {
 					continue
 				}
 				personalMisses[hash]++
@@ -1928,13 +2011,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if len(g.removed) > 0 && len(personalFailed) > 0 {
 				saveData(g.path("removed-personal.json"), g.removed)
 			}
-			saveData(g.path("personal-misses.json"), personalMisses)
+			saveData(g.rankFile("personal-misses.json"), personalMisses)
 		}
 		// An outage is not evidence that every cached endpoint expired.
 		// Require a working peer and either a definite failure or two failed sweeps.
 		if publicOK {
 			for _, id := range failed {
-				if _, stored := g.retained[id]; !stored {
+				if _, stored := g.retained[id]; !stored || protected[id] {
 					continue
 				}
 				misses[id]++

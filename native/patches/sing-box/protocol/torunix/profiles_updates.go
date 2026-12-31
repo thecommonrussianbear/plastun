@@ -199,6 +199,7 @@ var timedStages = [...]string{"TCP", "туннель", "TLS", "запрос", "�
 const timedMark = 6
 
 type serviceStats struct {
+	routes               map[string]*routeStats
 	speedOK, speedFailed [serviceCount]int
 	services             [serviceCount][5]int
 	stages               [len(timedStages) + 1]int
@@ -242,6 +243,18 @@ func (s *serviceStats) add(c *candidate) {
 	}
 }
 func (g *profiles) logServices(pass int, stats serviceStats) {
+	var names []string
+	for name := range stats.routes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		r := stats.routes[name]
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · попыток %d · из них повторов %d · успешных %d · таймаутов TCP %d · установки туннеля %d · TLS %d", pass, name, r.total, r.retries, r.ok, r.tcp, r.tunnel, r.tls))
+		if r.total-r.retries >= 8 && r.ok == 0 && r.tunnel >= 8 {
+			g.logUpdate("VPN · " + name + " · TCP отвечает, установка туннеля зависает · возможны ограничения сети или неверные параметры серверов")
+		}
+	}
 	var parts []string
 	for i, n := range stats.stages {
 		if n == 0 {
@@ -276,4 +289,43 @@ func probeHost(index int) string {
 	host, _, _ := strings.Cut(strings.TrimPrefix(address, "https://"), "/")
 	host, _, _ = strings.Cut(host, "?")
 	return host
+}
+
+type routeStats struct{ total, retries, ok, tcp, tunnel, tls int }
+
+func (s *serviceStats) trackRoute(c *candidate, ok bool) {
+	if c.Protocol == "tor" {
+		return
+	}
+	if s.routes == nil {
+		s.routes = map[string]*routeStats{}
+	}
+	key := c.Protocol + "/" + c.transportLabel()
+	r := s.routes[key]
+	if r == nil {
+		r = &routeStats{}
+		s.routes[key] = r
+	}
+	r.total++
+	if c.recheck {
+		r.retries++
+	}
+	if ok {
+		r.ok++
+		return
+	}
+	var stage byte
+	for _, mark := range c.services {
+		if mark >= timedMark && mark <= timedMark+2 && mark > stage {
+			stage = mark
+		}
+	}
+	switch stage {
+	case timedMark:
+		r.tcp++
+	case timedMark + 1:
+		r.tunnel++
+	case timedMark + 2:
+		r.tls++
+	}
 }

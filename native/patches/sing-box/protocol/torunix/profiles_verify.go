@@ -37,6 +37,10 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	}()
 	eof, earlyTimeouts := 0, 0
 	budget := probeBudget(max(c.previousMS, c.MS), c.congested || c.recheck)
+	if c.recheck && c.retryHandshake {
+		budget = 7 * time.Second
+		c.details += " | повтор после таймаута установки туннеля"
+	}
 	c.details += " | лимит раунда=" + budget.String()
 	hits, hard, timeouts := 0, 0, 0
 	var ip, cc string
@@ -62,6 +66,7 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		if deadline, ok := ctx.Deadline(); ok && roundNumber > 1 && hits < 2 {
 			limit = min(limit, max(time.Second, time.Until(deadline)/2))
 		}
+		c.details += fmt.Sprintf(" · бюджет раунда %d мс", limit.Milliseconds())
 		t, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		out := make(chan probeReply, len(urls))
@@ -82,7 +87,7 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 						v.reason = "таймаут"
 					}
 					if v.reason == probeSatisfied || v.reason == "таймаут" {
-						v.details = fmt.Sprintf(" | %s=%s/%dмс", probeLabel(url), v.reason, v.ms)
+						v.details += fmt.Sprintf(" | %s=%s/%dмс", probeLabel(url), v.reason, v.ms)
 					}
 					v.body = ""
 				}
@@ -170,6 +175,16 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	try := func(targets ...string) {
 		for i, u := range targets {
 			targets[i] = plan.prefer(u)
+			if targets[i] != u {
+				if delay := plan.pool.paused(probeIndex(u)); delay > 0 {
+					c.details += fmt.Sprintf(" | %s · сервис на паузе ещё %d с", probeLabel(u), int(delay.Seconds())+1)
+				} else {
+					c.details += " | " + probeLabel(u) + " · уже опрошен"
+				}
+				if targets[i] == "" {
+					c.details += " · нет доступной замены"
+				}
+			}
 		}
 		round(targets...)
 	}
@@ -211,6 +226,18 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		}
 		if hits == 1 && content && ctx.Err() == nil {
 			round(plan.reserve(locationCheck))
+		}
+	}
+	if hits < 2 {
+		switch {
+		case ctx.Err() != nil:
+			c.details += " | проверка остановлена · " + ctx.Err().Error()
+		case earlyTimeouts >= 2:
+			c.details += " | резервные сайты пропущены · два таймаута до TLS к сервису"
+		case hard >= 3:
+			c.details += " | резервные сайты пропущены · три явных отказа до HTTPS"
+		default:
+			c.details += " | недостаточно независимых ответов за доступные раунды"
 		}
 	}
 	c.details += fmt.Sprintf(" | подтверждений HTTPS=%d/2", min(hits, 2))

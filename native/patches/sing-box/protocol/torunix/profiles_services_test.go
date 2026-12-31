@@ -147,6 +147,27 @@ func TestVPNPartialServiceOutage(t *testing.T) {
 }
 
 func TestVPNTotalServiceOutage(t *testing.T) {
+	t.Run("diagnostic timeline", func(t *testing.T) {
+		g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}}
+		c := &candidate{raw: "private-secret", result: result{Protocol: "vless", ID: "private-id"}, options: fields{"server": "internal.example", "server_port": 443}}
+		if g.cfg.verifyVPN(context.Background(), c, func(context.Context, string, int64) probeReply { return probeReply{reason: "TCP таймаут"} }) {
+			t.Fatal("unexpected success")
+		}
+		g.logCheck(c, 1, 1, 2, time.Second, false, false)
+		data, e := os.ReadFile(g.path("vpn-checks.log"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		shared, endpoint, _ := strings.Cut(strings.TrimSpace(string(data)), " | сервер=")
+		if endpoint != "internal.example:443" || strings.Contains(shared, "internal.example") || strings.Contains(shared, "private-") {
+			t.Fatal("unsafe log")
+		}
+		for _, want := range []string{"начало проверки", "бюджет раунда", "резервные сайты пропущены", "причина недоступности не установлена"} {
+			if !strings.Contains(shared, want) {
+				t.Fatal(want, shared)
+			}
+		}
+	})
 	for _, reason := range []string{"сервис проверки HTTP 503", "TLS таймаут", "TCP таймаут", "заголовки EOF", ""} {
 		synctest.Test(t, func(t *testing.T) {
 			g := &profiles{}
@@ -276,5 +297,37 @@ func checkVPNServiceValidation(t *testing.T) {
 	}
 	if probeServices[probeIndex(sseURL)].validContent(strings.Repeat("x", 102400)) {
 		t.Fatal("wrong digest accepted")
+	}
+}
+
+func TestVPNTransportDiversity(t *testing.T) {
+	makeOne := func(proto, kind string) *candidate {
+		return &candidate{result: result{Protocol: proto, Source: "feed"}, options: fields{"transport": fields{"type": kind}}}
+	}
+	pool := []*candidate{makeOne("vless", "tcp"), makeOne("vless", "tcp"), makeOne("vless", "ws"), makeOne("tuic", ""), makeOne("hysteria2", ""), makeOne("vless", "grpc")}
+	last := pool[1]
+	diversifyVPN(pool)
+	if pool[5] != last {
+		t.Fatal("transport starvation")
+	}
+	var stats serviceStats
+	c := pool[0]
+	c.services.note(probeReply{url: traceURL, reason: "туннель таймаут"})
+	c.services.note(probeReply{url: connectivityURL, reason: "туннель таймаут"})
+	stats.trackRoute(c, false)
+	q := recheckQueue{}
+	q.add(c, time.Time{}, false)
+	retry := q.take()
+	if !retry.retryHandshake || stats.routes["vless/tcp"].tunnel != 1 {
+		t.Fatal("wrong timeout classification")
+	}
+	cfg := ProfileOptions{}
+	if !cfg.verifyVPN(context.Background(), retry, func(ctx context.Context, url string, n int64) probeReply {
+		if url == sampleURL {
+			return probeReply{body: strings.Repeat("x", int(n))}
+		}
+		return controlReply(url)
+	}) || !strings.Contains(retry.details, "лимит раунда=7s") {
+		t.Fatal(retry.details)
 	}
 }

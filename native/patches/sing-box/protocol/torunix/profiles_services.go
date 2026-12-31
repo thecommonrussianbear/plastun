@@ -308,11 +308,13 @@ func (c *candidate) measureSpeed(ctx context.Context, eco bool, fetch probeReque
 		for len(times) < 3 && ctx.Err() == nil {
 			budget := min(3*time.Second, max(1500*time.Millisecond, time.Duration(c.MS*2+500)*time.Millisecond))
 			t, cancel := context.WithTimeout(ctx, budget)
+			c.details += fmt.Sprintf(" | загрузка %d/3", len(times)+1)
 			reply := fetch(t, s.url, s.size)
 			late := t.Err() != nil
 			cancel()
 			c.details += reply.details
 			if ctx.Err() != nil {
+				c.details += " | замер прерван · " + ctx.Err().Error()
 				break
 			}
 			ok := !late && reply.reason == "" && s.validContent(reply.body)
@@ -340,6 +342,13 @@ func (c *candidate) measureSpeed(ctx context.Context, eco bool, fetch probeReque
 		if attempts >= 4 {
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		c.details += " | общий лимит или отмена · " + ctx.Err().Error()
+	} else if attempts == 0 {
+		c.details += " | нет доступной площадки для замера"
+	} else if eco {
+		c.details += " | экономия трафика · без дополнительных загрузок"
 	}
 	c.details += " | скорость не измерена"
 }
