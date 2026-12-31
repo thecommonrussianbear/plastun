@@ -3,33 +3,53 @@ name: Build
 on:
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Опубликовать подписанный релиз после проверок"
-        type: boolean
-        default: false
-      public_test:
-        description: "Пробы через публичные серверы, Tor и Android VPN (при публикации всегда включены)"
-        type: boolean
-        default: true
-      strict_checks:
-        description: "Считать сбои внешних проб, источников и Flatpak ошибкой сборки"
-        type: boolean
-        default: true
-      soak_minutes:
-        description: "Непрерывная локальная проверка ядра на Linux, Windows и Android, минут"
-        type: choice
-        default: '15'
-        options: ['180', '60', '15', '1']
       release:
-        description: "Версия X.Y.Z, обязательна при публикации"
+        description: "Версия X.Y.Z (необязательно)"
+        type: string
         required: false
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        required: true
+      public_test:
+        type: boolean
+        required: true
+      strict_checks:
+        type: boolean
+        required: true
+      soak_minutes:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        required: true
+      release:
+        type: string
+        required: false
+    secrets:
+      PLASTUN_KEYSTORE_BASE64:
+        required: false
+      PLASTUN_KEYSTORE_PASSWORD:
+        required: false
+      PLASTUN_KEY_ALIAS:
+        required: false
+      PLASTUN_KEY_PASSWORD:
+        required: false
+    outputs:
+      version:
+        value: ${{ jobs.version.outputs.apk }}
+      signed:
+        value: ${{ jobs.apk.outputs.signed }}
+      checks:
+        value: ${{ jobs.checks-summary.result }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: plastun-${{ inputs.full && 'full' || 'build' }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   version:
@@ -37,7 +57,7 @@ jobs:
     outputs:
       apk: ${{ steps.version.outputs.apk }}
       deb: ${{ steps.version.outputs.deb }}
-      tag: ${{ steps.version.outputs.tag }}
+      code: ${{ steps.version.outputs.code }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +68,13 @@ jobs:
           git archive --format=zip -o "snapshot/plastun-$GITHUB_SHA.zip" "$GITHUB_SHA"
           cd snapshot
           unzip -tq *.zip
-          unzip -Z1 *.zip | grep -Fx '.github/workflows/build.yml'
+          unzip -Z1 *.zip > entries
+          grep -Fx '.github/workflows/build.yml' entries
+          if [[ "${{ inputs.full }}" == true ]]; then
+            grep -Fx '.github/workflows/full-test.yml' entries
+            grep -Fx 'scripts/run-api37.py' entries
+          fi
+          rm entries
           sha256sum *.zip > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -60,16 +86,25 @@ jobs:
           python3 scripts/shared-policy.py --check
           git ls-files -z -- '*.sh' | xargs -0 -n1 bash -n
           python3 -m compileall -q debian portable scripts appimage windows
-          python3 -m unittest discover -s scripts/tests -v
+          # Buffer passing fixtures: their simulated ::warning::/::error:: messages
+          # must not be registered as live runner failures by Actions.
+          if [[ "${{ inputs.full }}" == true ]]; then
+            python3 -m unittest discover -s scripts/tests -v -b
+          else
+            python3 -m unittest -v -b scripts.tests.test_contracts scripts.tests.test_stage_desktop scripts.tests.test_linux_ci
+          fi
       - name: Resolve build versions
         id: version
         env:
           RELEASE_INPUT: ${{ inputs.release }}
         run: |
-          if [[ -z "$RELEASE_INPUT" && "${{ inputs.publish }}" != true ]]; then RELEASE_INPUT="0.0.$GITHUB_RUN_NUMBER"; fi
+          # GitHub run numbers belong to individual workflows. Use one clock for
+          # both APKs, with separate values for builds started in the same second.
+          code=$(( ( $(date -u +%s) - 1735689600 ) * 2 + ${{ inputs.full && 1 || 0 }} ))
+          (( code > 0 && code <= 2100000000 )) || exit 1
+          if [[ -z "$RELEASE_INPUT" && "${{ inputs.publish }}" != true ]]; then RELEASE_INPUT="0.$(( code / 1000000000 )).$(( code % 1000000000 ))"; fi
           [[ "$RELEASE_INPUT" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
           version="$RELEASE_INPUT"
-          tag="v$version"
           deb_version="$version"
           dpkg --validate-version "$deb_version"
 
@@ -77,7 +112,7 @@ jobs:
           {
             echo "apk=$version"
             echo "deb=$deb_version"
-            echo "tag=$tag"
+            echo "code=$code"
           } >> "$GITHUB_OUTPUT"
 
   apk:
@@ -89,7 +124,8 @@ jobs:
       resources: ${{ steps.sources.outcome }}
     env:
       PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
-      PLASTUN_VERSION_CODE: ${{ github.run_number }}
+      PLASTUN_VERSION_CODE: ${{ needs.version.outputs.code }}
+      PLASTUN_ANDROID_TARGET: arm
       NDK_VERSION: "28.2.13676358"
     steps:
       - uses: actions/checkout@v4
@@ -106,19 +142,19 @@ jobs:
           go-version: "1.25.x"
           cache: false
 
-      - name: Install Android NDK
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-
-      # Native components are rebuilt only when their pinned versions or Android build scripts
-      # change (the Linux/Windows scripts have their own caches). Same key in e2e-apks.
+      # Phone and emulator jobs produce different libraries and use separate caches.
       - name: Cache native components
         id: native-cache
         uses: actions/cache@v4
         with:
           path: native/build
-          key: native-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
+          key: native-${{ env.PLASTUN_ANDROID_TARGET }}-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
+
+      - name: Install Android NDK
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: Cache Go modules
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -162,10 +198,16 @@ jobs:
           fi
 
       - name: Unit tests and lint
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
+        run: |
+          if [[ "${{ inputs.full }}" == true ]]; then
+            ./gradlew --no-daemon testDebugUnitTest lintDebug
+          else
+            ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
+          fi
 
-      # Outside sites can be down for a while: a warning, not a broken build.
+      # Full Test records individual results and enforces strict checks in the summary.
       - name: Check resource sources
+        if: inputs.full
         id: sources
         timeout-minutes: 10
         continue-on-error: true
@@ -182,13 +224,14 @@ jobs:
             app/build/test-results/
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
+        if: inputs.full
         with:
           name: android-routing-config
           path: app/build/test-config/sing-box-strict.json
           if-no-files-found: error
           retention-days: 7
       - name: Build debug APK
-        run: ./gradlew --no-daemon assembleDebug
+        run: ./gradlew --no-daemon :app:assembleDebug
 
       - name: Build release APK
         if: steps.signing.outputs.available == 'true'
@@ -196,7 +239,7 @@ jobs:
           PLASTUN_KEYSTORE_PASSWORD: ${{ secrets.PLASTUN_KEYSTORE_PASSWORD }}
           PLASTUN_KEY_ALIAS: ${{ secrets.PLASTUN_KEY_ALIAS }}
           PLASTUN_KEY_PASSWORD: ${{ secrets.PLASTUN_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease
+        run: ./gradlew --no-daemon :app:assembleRelease
 
       - name: Collect APKs
         id: signatures
@@ -254,11 +297,11 @@ jobs:
         id: native_checks
         env:
           PLASTUN_TEST_ONLY: ${{ steps.linux-native.outputs.cache-hit == 'true' && '1' || '0' }}
-          PLASTUN_RACE: '1'
+          PLASTUN_RACE: ${{ inputs.full && '1' || '0' }}
         run: bash native/build-linux.sh
       - name: Linux VPN failover, 10% gain and Tor bridge and exit switching
         id: switches
-        if: always() && !cancelled()
+        if: inputs.full && always() && !cancelled()
         shell: bash
         run: bash scripts/check-switches.sh linux
       - name: Save Linux native components
@@ -275,6 +318,7 @@ jobs:
           retention-days: 7
 
   soak-linux:
+    if: inputs.full
     needs: core-linux
     runs-on: ubuntu-24.04
     container: debian:13
@@ -341,17 +385,21 @@ jobs:
         id: transports
         run: python3 scripts/check-transports.py native/build/linux/sing-box
       - name: Linux routing matrix
+        if: inputs.full
         id: combinations
         timeout-minutes: 10
         run: python3 scripts/check-matrix.py native/build/linux/sing-box build/debian-assets
       - name: Linux strict DNS, UDP, dual-stack traffic and outage recovery
+        if: inputs.full
         id: routing_live
         timeout-minutes: 3
         run: python3 scripts/check-routing-live.py native/build/linux/sing-box build/debian-assets
       - name: Linux ZIP merge and privacy
+        if: inputs.full
         id: scale
         run: python3 scripts/check-scale.py
       - name: Linux desktop controls
+        if: inputs.full
         id: desktop
         run: |
           set -e
@@ -359,29 +407,31 @@ jobs:
             xvfb-run -a -s "-screen 0 1920x1440x24" python3 scripts/check-dashboard.py "$scale"
           done
       - name: Linux transport round trips over loopback
+        if: inputs.full
         id: quic
         run: python3 scripts/check-quic.py native/build/linux/sing-box
       - name: Check all six public feeds without logging server details
         id: feeds
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         timeout-minutes: 3
         continue-on-error: true
         run: python3 scripts/check-feeds.py
       # The desktop resource list differs from Android's (e.g. Tor GeoIP for IPv6).
       - name: External HTTPS over MIXED without a working Tor endpoint
         id: mixed_live
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 4
         run: python3 scripts/mixed-live.py native/build/linux/sing-box
       - name: Record external test result
-        if: always()
+        if: always() && inputs.full
         run: |
           echo "MIXED external HTTPS — ${{ steps.mixed_live.outcome }}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.mixed_live.outcome }}" = failure ]; then
             echo "::warning::External MIXED check failed. Check network and public server availability."
           fi
       - name: Check desktop resource sources
+        if: inputs.full
         id: sources
         timeout-minutes: 10
         continue-on-error: true
@@ -417,12 +467,12 @@ jobs:
           rm -rf dist/plastun-system-data dist/plastun-data
       - name: Test Linux Tor before connecting
         id: tor_preview
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 10
         run: python3 scripts/check-tor-preview.py build/appimage
       - name: Report Tor preview
-        if: always()
+        if: always() && inputs.full
         shell: bash
         run: |
           echo "Linux Tor preview · ${{ steps.tor_preview.outcome }}" >> "$GITHUB_STEP_SUMMARY"
@@ -478,7 +528,7 @@ jobs:
         run: bash native/build-windows.sh
       - name: Windows VPN failover, 10% gain and Tor bridge and exit switching
         id: switches
-        if: always() && !cancelled()
+        if: inputs.full && always() && !cancelled()
         shell: bash
         run: bash scripts/check-switches.sh windows
       - name: Save Windows native components
@@ -495,6 +545,7 @@ jobs:
           retention-days: 7
 
   soak-windows:
+    if: inputs.full
     needs: core-windows
     runs-on: windows-2022
     timeout-minutes: 210
@@ -564,57 +615,63 @@ jobs:
           PLASTUN_VERSION_NAME: ${{ needs.version.outputs.apk }}
         run: python windows/build.py
       - name: Wintun traffic, forced termination and restart
+        if: inputs.full
         id: tun_restart
         timeout-minutes: 4
         run: python scripts/check-tun-restart.py build/windows-package/bin/sing-box.exe
       - name: Test Windows Tor before connecting
         id: tor_preview
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 10
         run: python scripts/check-tor-preview.py build/windows-package
       - name: Report Tor preview
-        if: always()
+        if: always() && inputs.full
         shell: bash
         run: |
           echo "Windows Tor preview · ${{ steps.tor_preview.outcome }}" >> "$GITHUB_STEP_SUMMARY"
           if [[ "${{ steps.tor_preview.outcome }}" == failure ]]; then echo "::warning::Tor preview failed or the bridges were unavailable"; fi
       - name: Windows first VPN and separate Tor HTTPS
         id: normal
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 12
         run: python scripts/cold-start.py mixed build/windows-package/bin/sing-box.exe build/windows-package/resources
       - name: Windows first VPN with Tor unavailable
         id: cold
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 4
         run: python scripts/cold-start.py build/windows-package/bin/sing-box.exe build/windows-package/resources
       - name: Windows public MIXED failover
         id: mixed_live
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         timeout-minutes: 4
         continue-on-error: true
         run: python scripts/mixed-live.py native/build/windows/sing-box.exe
       - name: Windows routing matrix
+        if: inputs.full
         id: combinations
         timeout-minutes: 10
         run: python scripts/check-matrix.py native/build/windows/sing-box.exe build/windows-package/resources
       - name: Windows strict DNS, UDP, dual-stack traffic and outage recovery
+        if: inputs.full
         id: routing_live
         timeout-minutes: 3
         run: python scripts/check-routing-live.py build/windows-package/bin/sing-box.exe build/windows-package/resources
       - name: Windows ZIP merge and privacy
+        if: inputs.full
         id: scale
         run: python scripts/check-scale.py
       - name: Tray controls and isolated autostart registry
+        if: inputs.full
         id: tray
         run: python windows/check-tray.py
       - name: Validate Windows transport configurations
         id: transports
         run: python scripts/check-transports.py native/build/windows/sing-box.exe
       - name: Windows transport round trips over loopback
+        if: inputs.full
         id: quic
         run: python scripts/check-quic.py native/build/windows/sing-box.exe
       - name: Windows country cache, empty VPN cache, search and progress
@@ -625,7 +682,7 @@ jobs:
         run: |
           python -m unittest -v test_profiles.ProfileTests.test_country_filter_keeps_recent_measurements_only test_profiles.ProfileTests.test_empty_cache_preview_and_connection_use_same_starter test_profiles.ProfileTests.test_search_by_code_and_russian_name test_profiles.ProfileTests.test_profile_progress_before_first_route
       - name: Exercise desktop controls
-        if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
+        if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: desktop
         run: |
           $failedScales = @()
@@ -635,14 +692,14 @@ jobs:
           }
           if ($failedScales.Count) { throw "Dashboard failed at scales $($failedScales -join ', ')" }
       - name: Check Windows proxy and process ownership
-        if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
+        if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         run: python windows/smoke_test.py
       - name: Restore Windows proxy after unexpected parent death
-        if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
+        if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: recovery
         run: python windows/windows-recovery.py
       - name: Launch packaged EXE in tray mode
-        if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
+        if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: duplicate
         shell: pwsh
         run: ./windows/tray-start.ps1
@@ -655,10 +712,12 @@ jobs:
           Copy-Item .\dist\windows\Plastun.exe $exe
           & $exe --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --smoke
-          if ($LASTEXITCODE -ne 0) {
-            Get-Content (Join-Path $unicode 'plastun-data\journal.log') -ErrorAction SilentlyContinue
-            exit $LASTEXITCODE
+          if ("${{ inputs.full }}" -eq "true") {
+            & $exe --smoke
+            if ($LASTEXITCODE -ne 0) {
+              Get-Content (Join-Path $unicode 'plastun-data\journal.log') -ErrorAction SilentlyContinue
+              exit $LASTEXITCODE
+            }
           }
           Remove-Item -Recurse -Force $unicode
           $digest = (Get-FileHash dist\windows\Plastun.exe -Algorithm SHA256).Hash
@@ -672,6 +731,7 @@ jobs:
           if-no-files-found: error
 
   systemd:
+    if: inputs.full
     outputs:
       tun_restart: ${{ steps.tun_restart.outcome }}
       service_restart: ${{ steps.service_restart.outcome }}
@@ -701,7 +761,7 @@ jobs:
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" python3 scripts/check-tun-restart.py cold-root/usr/lib/plastun/sing-box
       - name: Linux first VPN and separate Tor HTTPS
         id: normal
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 12
         run: |
@@ -716,7 +776,7 @@ jobs:
             '
       - name: Linux first VPN with Tor unavailable
         id: cold
-        if: inputs.public_test || inputs.publish
+        if: inputs.full && (inputs.public_test || inputs.publish)
         continue-on-error: true
         timeout-minutes: 4
         run: |
@@ -735,7 +795,7 @@ jobs:
         with:
           name: plastun-appimage-x86_64
           path: input
-      - name: Package and install Linux builds
+      - name: Package and verify Linux builds
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm flatpak ostree
@@ -743,11 +803,15 @@ jobs:
           input/*.AppImage --appimage-extract >/dev/null
           bash scripts/package-linux.sh "${{ needs.version.outputs.apk }}" squashfs-root
           bash scripts/verify-linux-packages.sh dist
+      - name: Install RPM and Flatpak
+        if: inputs.full
+        run: |
           docker run --rm -v "$PWD/dist:/packages:ro" fedora:43 bash -ec 'dnf install -y /packages/*.rpm && plastun --check'
           export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
           flatpak install --user --noninteractive --no-deps --bundle dist/*.flatpak
           flatpak info --user --show-location app.plastun.Client
       - name: Launch Flatpak with its declared runtime
+        if: inputs.full
         id: flatpak_runtime
         timeout-minutes: 10
         continue-on-error: true
@@ -757,7 +821,7 @@ jobs:
           flatpak install --user --noninteractive -y flathub org.freedesktop.Platform//25.08
           flatpak run --user app.plastun.Client --check
       - name: Record Flatpak result and remove temporary installation
-        if: always()
+        if: always() && inputs.full
         run: |
           export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
           echo "Flatpak runtime — ${{ steps.flatpak_runtime.outcome }}" >> "$GITHUB_STEP_SUMMARY"
@@ -774,7 +838,7 @@ jobs:
           if-no-files-found: error
 
   checks-summary:
-    if: always()
+    if: always() && inputs.full
     needs: [core-linux, core-windows, soak-linux, soak-windows, version, apk, deb, windows, systemd, linux-packages, e2e-apks, e2e, android35, android37, bundle]
     runs-on: ubuntu-24.04
     steps:
@@ -812,10 +876,12 @@ jobs:
           python3 ../scripts/check-bundle.py . "${{ needs.version.outputs.apk }}" "${{ needs.apk.outputs.signed }}"
           sha256sum -c SHA256SUMS
       - uses: actions/download-artifact@v4
+        if: inputs.full
         with:
           name: android-routing-config
           path: android-rules
       - name: Replay generated Android privacy rules on the Linux core
+        if: inputs.full
         id: android_rules
         timeout-minutes: 3
         run: |
@@ -827,42 +893,12 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  release:
-    needs: [version, apk, bundle, e2e, checks-summary]
-    if: inputs.publish && needs.apk.outputs.signed == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: Plastun-${{ needs.version.outputs.apk }}-all
-          path: dist
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-          SIGN_KEY: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}
-        run: |
-          cd dist
-          sha256sum -c SHA256SUMS
-          rm -- *-debug.apk SHA256SUMS
-          sha256sum *.apk *.exe *.deb *.AppImage *.rpm *.flatpak > SHA256SUMS.release
-          sha256sum --strict -c SHA256SUMS.release
-          if [[ -n "$SIGN_KEY" ]]; then
-            umask 077
-            key=$(mktemp)
-            trap 'rm -f "$key"' EXIT
-            echo "$SIGN_KEY" | base64 -d > "$key"
-            openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.release -out SHA256SUMS.release.sig
-          fi
-          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Plastun $RELEASE_TAG" ./*
-
   e2e-apks:
+    if: inputs.full
     needs: version
     runs-on: ubuntu-24.04
     env:
+      PLASTUN_ANDROID_TARGET: emulator
       NDK_VERSION: "28.2.13676358"
     steps:
       - uses: actions/checkout@v4
@@ -879,7 +915,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: native/build
-          key: native-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
+          key: native-${{ env.PLASTUN_ANDROID_TARGET }}-${{ env.NDK_VERSION }}-${{ hashFiles('native/versions.env', 'native/build-libbox.sh', 'native/build-lyrebird.sh', 'native/patches/**') }}
 
       # Only when the native cache is cold (a version or build script changed).
       - uses: actions/setup-go@v5
@@ -917,6 +953,7 @@ jobs:
           retention-days: 7
 
   e2e:
+    if: inputs.full
     needs: e2e-apks
     runs-on: ubuntu-24.04
     timeout-minutes: 330
@@ -958,6 +995,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          test -r /dev/kvm && test -w /dev/kvm || { echo "::error::KVM unavailable"; exit 1; }
 
       - name: Resolve Android SDK path
         id: sdk-path
@@ -971,7 +1010,7 @@ jobs:
           key: android-image-${{ runner.os }}-34-google_apis-x86_64-v1
 
       - name: Prepare emulator SDK with retries
-        timeout-minutes: 15
+        timeout-minutes: 27
         run: |
           python3 scripts/prepare-emulator.py
 
@@ -997,7 +1036,7 @@ jobs:
         id: device
         if: always()
         run: |
-          if test -f e2e-out/results.txt; then
+          if test -s e2e-out/results.txt; then
             grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
@@ -1008,6 +1047,7 @@ jobs:
           path: e2e-out/
 
   android35:
+    if: inputs.full
     needs: e2e-apks
     runs-on: ubuntu-24.04
     timeout-minutes: 330
@@ -1049,6 +1089,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          test -r /dev/kvm && test -w /dev/kvm || { echo "::error::KVM unavailable"; exit 1; }
 
       - name: Resolve Android SDK path
         id: sdk-path
@@ -1062,7 +1104,7 @@ jobs:
           key: android-image-${{ runner.os }}-35-google_apis-x86_64-v1
 
       - name: Prepare emulator SDK with retries
-        timeout-minutes: 15
+        timeout-minutes: 27
         run: |
           PLASTUN_API=35 python3 scripts/prepare-emulator.py
 
@@ -1088,7 +1130,7 @@ jobs:
         id: device
         if: always()
         run: |
-          if test -f e2e-out/results.txt; then
+          if test -s e2e-out/results.txt; then
             grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
@@ -1099,6 +1141,7 @@ jobs:
           path: e2e-out/
 
   android37:
+    if: inputs.full
     needs: e2e-apks
     runs-on: ubuntu-24.04
     timeout-minutes: 330
@@ -1140,6 +1183,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          test -r /dev/kvm && test -w /dev/kvm || { echo "::error::KVM unavailable"; exit 1; }
 
       - name: Resolve Android SDK path
         id: sdk-path
@@ -1153,7 +1198,7 @@ jobs:
           key: android-image-${{ runner.os }}-${{ steps.sdk-path.outputs.level }}-google_apis-x86_64-v2
 
       - name: Prepare emulator SDK with retries
-        timeout-minutes: 15
+        timeout-minutes: 27
         env:
           PLASTUN_API: '37'
           PLASTUN_PLATFORM: ${{ steps.sdk-path.outputs.platform }}
@@ -1182,7 +1227,7 @@ jobs:
         id: device
         if: always()
         run: |
-          if test -f e2e-out/results.txt; then
+          if test -s e2e-out/results.txt; then
             grep -Ex '((android_(ui|idle|preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 

@@ -19,7 +19,7 @@ def adb(*args):
             args[:2] == ("exec-out", "cat") or
             args[:2] == ("shell", "uiautomator"))
     try:
-        return subprocess.check_output(command, timeout=25)
+        return subprocess.check_output(command, timeout=25, stderr=subprocess.PIPE if safe else None)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         if not safe:
             raise
@@ -29,7 +29,12 @@ def adb(*args):
             subprocess.run(["adb","reconnect","offline"],timeout=10,check=True)
             subprocess.run(["adb","wait-for-device"],timeout=30,check=True)
         elif getattr(exc, "returncode", None) != 255:
-            raise
+            # The device can come back online between the command and get-state.
+            error = exc.stderr or b""
+            if b"device offline" not in error and b"no devices/emulators found" not in error:
+                if error:
+                    sys.stderr.buffer.write(error)
+                raise
         # ADB can briefly reconnect before the input method service responds.
         time.sleep(1)
         return subprocess.check_output(command, timeout=25)

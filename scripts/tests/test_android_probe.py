@@ -10,6 +10,26 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 
 class ProbeChecks(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Bash runner required")
+    def test_large_emulator_log_preserves_match_and_producer_status(self):
+        script = (SCRIPTS / "e2e.sh").read_text()
+        self.assertNotRegex(script, r"\|\s*grep\s+-[A-Za-z]*q")
+        # Use the real pipefail setting and stream reader, with no device calls.
+        fixture = script[:script.index("fail() {")] + r"""
+produce() { cat || return $?; return "$3"; }
+produce "$@" | stream_matches -E '^Bootstrapped (99|100)%'
+"""
+        large = b"ordinary log line\n" * 65536
+        match = b"Bootstrapped 100%\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for log, status, expected in ((match + large, 0, 0), (large + match, 0, 0),
+                                          (large, 0, 1), (match + large, 42, 42)):
+                with self.subTest(expected=expected):
+                    run = subprocess.run(["bash", "-c", fixture, "test", "app", "probe", str(status)],
+                                         cwd=tmp, input=log, capture_output=True, timeout=10)
+                    self.assertEqual(run.returncode, expected, run.stderr)
+                    self.assertEqual(run.stdout, b"")
+
     def test_both_clocks_start_before_activity_wait(self):
         android = runpy.run_path(str(SCRIPTS / "cold-start.py"))["android"]
 
@@ -121,6 +141,21 @@ class AndroidSessionTests(unittest.TestCase):
                         search("au")
                 self.assertEqual([c.args[0][1] for c in run.call_args_list],["get-state","reconnect","wait-for-device"])
                 self.assertEqual(commands.count(["adb","shell","input","text","au"]),int(shown))
+
+    def test_adb_recovers_before_state_check(self):
+        adb = runpy.run_path(str(SCRIPTS / "check-android-ui.py"))["adb"]
+        for msg in (b"adb: device offline", b"Permission denied"):
+            error = subprocess.CalledProcessError(1,["adb"],stderr=msg)
+            with patch("time.sleep"), patch("subprocess.check_output",side_effect=[error,b"1"]) as call, \
+                    patch("subprocess.run",return_value=subprocess.CompletedProcess([],0,b"device")) as run, \
+                    patch("sys.stderr"):
+                if msg.endswith(b"offline"):
+                    self.assertEqual(adb("shell","settings","get","secure","show_ime_with_hard_keyboard"), b"1")
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        adb("shell","settings","get","secure","show_ime_with_hard_keyboard")
+                    self.assertEqual(call.call_count,1)
+                self.assertEqual(run.call_count,1)
 
     def test_no_replay_of_uncertain_tap(self):
         adb = runpy.run_path(str(SCRIPTS / "check-android-ui.py"))["adb"]

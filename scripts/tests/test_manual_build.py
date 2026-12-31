@@ -29,6 +29,22 @@ class ManualBuildTests(unittest.TestCase):
         self.jobs["android37"]["result"]="failure"
         self.assertIn("android37",self.failures())
 
+    def test_android_setup_failures_do_not_invent_vpn_failures(self):
+        for job in ("e2e", "android35", "android37"):
+            for cause in ("sdk", "exited", "timeout", ""):
+                with self.subTest(job=job, cause=cause):
+                    outputs = dict.fromkeys(ci["ANDROID"], "skipped")
+                    outputs["boot"] = cause
+                    jobs = dict(self.jobs, **{job: {"result":"failure", "outputs":outputs}})
+                    summary, failed = ci["report"](jobs,True,True)
+                    self.assertEqual(failed,[job])
+                    self.assertIn("Не проверено",summary)
+            # Once the emulator is ready each individual result must still count.
+            self.jobs[job]["outputs"]["boot"] = "ready"
+            self.jobs[job]["outputs"]["android_ui"] = "failure"
+            self.assertEqual(self.failures(True),[job+"/android_ui"])
+            self.jobs[job]["outputs"]["android_ui"] = "success"
+
     def test_switch_checks_required_even_offline(self):
         for job in ("core-linux","core-windows","e2e","android35","android37"):
             for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit"):
@@ -105,15 +121,92 @@ class ManualBuildTests(unittest.TestCase):
     def test_manual_trigger_and_release(self):
         y=(ROOT/".github/workflows/build.yml").read_text()
         self.assertIn("workflow_dispatch:",y)
-        self.assertIn("needs: [version, apk, bundle, e2e, checks-summary]",y)
-        self.assertIn("if: inputs.publish && needs.apk.outputs.signed == 'true'",y)
-        self.assertEqual(y.count("contents: write"),1)
+        full=(ROOT/".github/workflows/full-test.yml").read_text()
+        self.assertNotRegex(full,r"(?m)^  (push|pull_request|schedule):")
+        self.assertIn("  workflow_dispatch:",full)
+        self.assertNotIn("publish:",y.split("  workflow_call:")[0])
+        self.assertNotIn("contents: write",y)
+        self.assertNotIn("gh release create",y)
+        self.assertIn("uses: ./.github/workflows/build.yml",full)
+        self.assertIn("      full: true",full)
+        self.assertIn("public_test: ${{ inputs.public_test || inputs.publish }}",full)
+        self.assertIn("strict_checks: ${{ inputs.strict_checks || inputs.publish }}",full)
+        self.assertIn("  release:\n    needs: validate",full)
+        self.assertIn("if: inputs.publish && needs.validate.result == 'success' && needs.validate.outputs.checks == 'success' && needs.validate.outputs.signed == 'true'",full)
+        self.assertIn("value: ${{ jobs.checks-summary.result }}",y)
+        self.assertEqual(full.count("contents: write"),1)
+        self.assertIn("sha256sum --strict -c SHA256SUMS.release",full)
         self.assertIn("PLASTUN_TEST_ONLY:",y)
         self.assertEqual(3,y.count("run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk"))
         self.assertNotIn("reactivecircus/android-emulator-runner",y)
         self.assertIn('"bash", "scripts/android-suite.sh"',(ROOT/"scripts/run-api37.py").read_text())
         self.assertIn("scripts/check-systemd.sh",y)
         self.assertIn("windows/check-tray.py",y)
+
+    def test_build_does_not_depend_on_device_or_network_checks(self):
+        import re
+        y=(ROOT/".github/workflows/build.yml").read_text()
+        jobs=dict(re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:|\Z)", y.split("\njobs:\n")[1]))
+        full={"e2e-apks","e2e","android35","android37","systemd","soak-linux","soak-windows","checks-summary"}
+        basic={"version","apk","deb","windows","core-linux","core-windows","linux-packages","bundle"}
+        self.assertEqual(set(jobs), basic | full)
+        for job in full:
+            expected="always() && inputs.full" if job=="checks-summary" else "inputs.full"
+            self.assertTrue(jobs[job].startswith("    if: "+expected+"\n"),job)
+        for job in basic:
+            for deps in re.findall(r"(?m)^    needs: (.+)$",jobs[job]):
+                self.assertLessEqual(set(re.findall(r"[a-z0-9-]+",deps)),basic)
+            for step in jobs[job].split("\n      - ")[1:]:
+                if any(t in step for t in ("scripts/check-switches.sh", "scripts/check-sources.sh",
+                         "scripts/cold-start.py","scripts/check-tor-preview.py","scripts/mixed-live.py",
+                         "scripts/check-routing-live.py","scripts/check-feeds.py","scripts/check-tun-restart.py",
+                         "scripts/check-dashboard.py","android-routing-config","flatpak run --user")):
+                    self.assertRegex(step,r"(?m)^        if: .*inputs\.full",step)
+        for job,target in (("apk","arm"),("e2e-apks","emulator")):
+            self.assertIn("PLASTUN_ANDROID_TARGET: "+target,jobs[job])
+            self.assertIn("key: native-${{ env.PLASTUN_ANDROID_TARGET }}-",jobs[job])
+        self.assertIn("scripts/check-apk.py",jobs["apk"])
+        self.assertIn("scripts/verify-linux-packages.sh",jobs["linux-packages"])
+        self.assertIn("scripts/check-bundle.py",jobs["bundle"])
+        self.assertIn("sha256sum --strict -c SHA256SUMS.txt",jobs["bundle"])
+
+    def test_publish_requires_all_probes_and_a_signed_apk(self):
+        self.jobs["windows"]["outputs"]["mixed_live"]="failure"
+        self.jobs["android35"]["outputs"]["cold_start"]="skipped"
+        self.assertEqual(self.failures(False,False),[])
+        errors=ci["report"](self.jobs,False,False,True)[1]
+        self.assertEqual(set(errors),{"windows/mixed_live","android35/cold_start","apk/signed"})
+        self.jobs["apk"]["outputs"]["signed"]="true"
+        self.assertNotIn("apk/signed",ci["report"](self.jobs,True,True,True)[1])
+
+    def test_android_target_selection(self):
+        import os, shutil, subprocess
+        if os.name != "posix" or not shutil.which("bash"):
+            self.skipTest("Linux runner required")
+        for mode,targets,abis in (
+            ("arm","android/arm64,android/arm",{"arm64-v8a","armeabi-v7a"}),
+            ("emulator","android/amd64",{"x86_64"}),
+            ("all","android/arm64,android/arm,android/amd64",{"arm64-v8a","armeabi-v7a","x86_64"})):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()
+                for name in ("build-libbox.sh","build-lyrebird.sh","versions.env"):
+                    shutil.copy(ROOT/"native"/name,root/name)
+                for folder in ("work/sing-box/.git","work/lyrebird/.git","patches/sing-box",
+                               "ndk/toolchains/llvm/prebuilt/test/bin","work/bin"):
+                    (root/folder).mkdir(parents=True)
+                for name in ("git","go","gomobile"):
+                    tool=root/"work/bin"/name
+                    tool.write_text('#!/bin/sh\necho "${0##*/} $*" >> "$LOG"\n')
+                    tool.chmod(0o755)
+                env=dict(os.environ,PATH=str(root/"work/bin")+os.pathsep+os.environ["PATH"],
+                         LOG=str(root/"log"),ANDROID_NDK_HOME=str(root/"ndk"),
+                         PLASTUN_ANDROID_TARGET=mode,GITHUB_ACTIONS="true")
+                for script in ("build-libbox.sh","build-lyrebird.sh"):
+                    subprocess.run(["bash",str(root/script)],env=env,check=True,capture_output=True,timeout=10)
+                commands=(root/"log").read_text()
+                self.assertIn(" -target "+targets+" ",commands)
+                self.assertEqual("switches.test" in commands,mode!="arm")
+                self.assertEqual({p.name for p in (root/"build/jniLibs").iterdir()},abis)
 
     def test_both_soaks_required_even_without_strict_mode(self):
         self.jobs["soak-linux"]["outputs"]["endurance"]="failure"
@@ -139,7 +232,6 @@ class ManualBuildTests(unittest.TestCase):
         self.assertIn("ro.build.version.sdk",(ROOT/"scripts/run-api37.py").read_text())
         self.assertIn("PLASTUN_API: '37'",api37)
         self.assertEqual(ci["EXPECTED"]["e2e"],ci["EXPECTED"]["android37"])
-        self.assertIn("sha256sum --strict -c SHA256SUMS.release",y)
         self.jobs["android35"]["outputs"].update({"android_idle":"failure"})
         self.jobs["windows"]["outputs"].update({"combinations":"skipped"})
         self.jobs["deb"]["outputs"].update({"combinations":"failure"})
@@ -255,7 +347,7 @@ run_probe(){ test "$mode" != bad; }
                 run=fixture.replace("echo cellular > link","echo none > link") if mode=="absent" else fixture
                 if mode=="restart":run=run.replace("echo 10;;",'if [[ $(cat link) == cellular ]]; then echo 20; else echo 10; fi;;')
                 if mode=="direct":run=run.replace('"IsTor":true','"IsTor":false')
-                subprocess.run(["bash","-c","mode="+mode+"\nsleep(){ :; }\n"+run+segment],cwd=tmp,check=True,timeout=10)
+                subprocess.run(["bash","-c","mode="+mode+"\nsleep(){ :; }\n"+run+segment],cwd=tmp,check=True,timeout=10,capture_output=True)
                 self.assertEqual((Path(tmp)/"results.txt").read_text().strip(),"android_handoff="+result)
                 self.assertEqual((Path(tmp)/"link").read_text().strip(),"wifi")
                 self.assertTrue((Path(tmp)/"restored").exists())

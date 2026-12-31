@@ -13,6 +13,10 @@ PKG=app.plastun.debug
 OUT=e2e-out
 mkdir -p "$OUT"
 
+# With pipefail, grep -q can turn a match near the start of a long log into
+# an upstream SIGPIPE. Read the whole stream and preserve real adb failures.
+stream_matches() { grep -a "$@" > /dev/null; }
+
 fail() { echo "E2E FAIL: $*"; collect; exit 1; }
 collect() {
   for f in tor.log tor-daemon.log sing-box.log; do
@@ -57,9 +61,9 @@ for _ in $(seq 1 96); do
   daemon=$(adb shell run-as $PKG cat files/logs/tor-daemon.log 2>/dev/null || true)
   ctl=$(adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null || true)
   echo "$daemon" | grep -E "Bootstrapped|\[err\]|\[warn\]" | tail -1
-  if echo "$ctl" | grep -qE "^[0-9:]+ ERROR "; then echo "$ctl" | grep -E "^[0-9:]+ ERROR "; break; fi
+  if echo "$ctl" | stream_matches -E "^[0-9:]+ ERROR "; then echo "$ctl" | grep -E "^[0-9:]+ ERROR "; break; fi
   if ! adb shell pidof $PKG:core > /dev/null; then echo "core process is not running"; break; fi
-  if echo "$daemon" | grep -q "Bootstrapped 100%"; then ok=1; break; fi
+  if echo "$daemon" | stream_matches "Bootstrapped 100%"; then ok=1; break; fi
 done
 if [ -z "$ok" ]; then
   echo "Last Tor bootstrap milestones and exit probe diagnostics:"
@@ -72,47 +76,47 @@ if [ -z "$ok" ]; then
 fi
 
 for _ in $(seq 1 12); do
-  adb shell run-as $PKG cat files/logs/tor.log | grep -q "VPN is up" && break
+  adb shell run-as $PKG cat files/logs/tor.log | stream_matches "VPN is up" && break
   sleep 5
 done
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "VPN is up" || fail "sing-box did not start"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "VPN is up" || fail "sing-box did not start"
 
 # The lifecycle (CoreMachine) logs every transition as "state: FROM → TO (event)".
 for _ in $(seq 1 12); do
-  adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: CONNECTING → CONNECTED" && break
+  adb shell run-as $PKG cat files/logs/tor.log | stream_matches "state: CONNECTING → CONNECTED" && break
   sleep 5
 done
 adb shell run-as $PKG cat files/logs/tor.log | grep "state: " || true
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: STARTING → CONNECTING" || fail "no STARTING → CONNECTING"
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: CONNECTING → CONNECTED" || fail "no CONNECTING → CONNECTED"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "state: STARTING → CONNECTING" || fail "no STARTING → CONNECTING"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "state: CONNECTING → CONNECTED" || fail "no CONNECTING → CONNECTED"
 
 # Resource refresh depends on external mirrors. Both starter files must ship in the APK.
 for _ in $(seq 1 12); do
-  adb shell run-as $PKG cat files/logs/tor.log | grep -qE "resources: tor-geoip (updated|up to date)|tor-geoip: no source" && break
+  adb shell run-as $PKG cat files/logs/tor.log | stream_matches -E "resources: tor-geoip (updated|up to date)|tor-geoip: no source" && break
   sleep 5
 done
-adb shell run-as $PKG cat files/logs/tor.log | grep -qE "resources: tor-geoip (updated|up to date)" \
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches -E "resources: tor-geoip (updated|up to date)" \
   && echo "TOR GEOIP UPDATE: OK" \
   || echo "::warning::tor GeoIP did not update: $(adb shell run-as $PKG cat files/logs/tor.log | grep 'tor-geoip' | tail -2 | tr '\n' ' ')"
 
 # Anti-DPI (on by default): lyrebird's bridge connections enter sing-box via pt-in.
 for _ in $(seq 1 20); do
-  adb shell run-as $PKG cat files/logs/sing-box.log | grep -q "inbound/mixed\[pt-in\]" && break
+  adb shell run-as $PKG cat files/logs/sing-box.log | stream_matches "inbound/mixed\[pt-in\]" && break
   sleep 3
 done
-adb shell run-as $PKG cat files/logs/sing-box.log | grep -q "inbound/mixed\[pt-in\]" \
+adb shell run-as $PKG cat files/logs/sing-box.log | stream_matches "inbound/mixed\[pt-in\]" \
   || fail "bridge connections did not go through the anti-DPI entry"
 
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "default network: tun" \
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "default network: tun" \
   && fail "the VPN's own tun0 became sing-box's default network"
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "bypasses the VPN" || fail "app not excluded from its VPN"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "bypasses the VPN" || fail "app not excluded from its VPN"
 
 # Resource updater: the bridge list must be fetched (or found up to date) from a mirror.
 for _ in $(seq 1 30); do
-  adb shell run-as $PKG cat files/logs/tor.log | grep -qE "resources: bridges.txt (updated|up to date)" && break
+  adb shell run-as $PKG cat files/logs/tor.log | stream_matches -E "resources: bridges.txt (updated|up to date)" && break
   sleep 3
 done
-adb shell run-as $PKG cat files/logs/tor.log | grep -qE "resources: bridges.txt (updated|up to date)" \
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches -E "resources: bridges.txt (updated|up to date)" \
   || fail "bridge list was not updated"
 adb shell run-as $PKG cat files/resources/state.json > "$OUT/resources-state.json" 2>&1 || true
 
@@ -122,7 +126,7 @@ run_probe() {
   adb shell am start -W -n app.plastun.probe/.ProbeActivity > /dev/null || fail "start probe"
   for _ in $(seq 1 70); do
     sleep 3
-    adb logcat -d -s PlastunProbe | grep -q "PROBE DONE" && return 0
+    adb logcat -d -s PlastunProbe | stream_matches "PROBE DONE" && return 0
   done
   return 1
 }
@@ -131,10 +135,10 @@ adb logcat -d -s PlastunProbe | tee "$OUT/probe.txt"
 collect
 
 grep -q 'PROBE tor OK 200 .*"IsTor":true' "$OUT/probe.txt" || fail "foreign site did not see a Tor exit"
-grep "PROBE ru " "$OUT/probe.txt" | grep -q "OK 200" || fail "Russian site unreachable"
+grep "PROBE ru " "$OUT/probe.txt" | stream_matches "OK 200" || fail "Russian site unreachable"
 # Russian names may resolve to IPv6 only when the physical network has IPv6.
-if adb shell run-as $PKG cat files/logs/tor.log | grep "default network:" | tail -1 | grep -q "ipv6 false"; then
-  grep "PROBE ru-dns " "$OUT/probe.txt" | grep -q "\[.*:.*\]" && fail "ya.ru resolved to IPv6 on a network without IPv6"
+if adb shell run-as $PKG cat files/logs/tor.log | grep "default network:" | tail -1 | stream_matches "ipv6 false"; then
+  grep "PROBE ru-dns " "$OUT/probe.txt" | stream_matches "\[.*:.*\]" && fail "ya.ru resolved to IPv6 on a network without IPv6"
 fi
 
 # Routing, from sing-box's own log: yandex.ru resolved by the Russian resolver
@@ -243,7 +247,7 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 adb shell pidof $PKG:core > /dev/null && fail "VPN process still running after disconnect"
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: STOPPING → STOPPED" || fail "no STOPPING → STOPPED"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "state: STOPPING → STOPPED" || fail "no STOPPING → STOPPED"
 sleep 3
 adb exec-out screencap -p > "$OUT/screen-disconnected.png" ||
   rm -f "$OUT/screen-disconnected.png"
@@ -251,12 +255,12 @@ adb logcat -c
 adb shell am start -n app.plastun.probe/.ProbeActivity || fail "start probe after disconnect"
 for _ in $(seq 1 60); do
   sleep 3
-  adb logcat -d -s PlastunProbe | grep -q "PROBE DONE" && break
+  adb logcat -d -s PlastunProbe | stream_matches "PROBE DONE" && break
 done
 adb logcat -d -s PlastunProbe | tee "$OUT/probe-after-disconnect.txt"
 grep -q 'PROBE tor OK 200 .*"IsTor":false' "$OUT/probe-after-disconnect.txt" \
   || fail "no direct internet after disconnect"
-grep "PROBE ru " "$OUT/probe-after-disconnect.txt" | grep -q "OK 200" || fail "Russian site unreachable after disconnect"
+grep "PROBE ru " "$OUT/probe-after-disconnect.txt" | stream_matches "OK 200" || fail "Russian site unreachable after disconnect"
 # Per-app "direct": the probe is excluded from the VPN, so even with the VPN on
 # a foreign site must see the runner's own address, not a Tor exit.
 printf '{"app.plastun.probe":"direct"}' > "$OUT/apps.json"
@@ -266,9 +270,9 @@ adb shell run-as $PKG cp /data/local/tmp/apps.json files/settings/apps.json || f
 adb shell am start -n $PKG/app.plastun.MainActivity --ez connect true > /dev/null || fail "reconnect"
 for _ in $(seq 1 60); do
   sleep 3
-  adb shell run-as $PKG cat files/logs/tor.log | grep -q "app.plastun.probe bypasses the VPN" && break
+  adb shell run-as $PKG cat files/logs/tor.log | stream_matches "app.plastun.probe bypasses the VPN" && break
 done
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "app.plastun.probe bypasses the VPN" || fail "probe not excluded"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "app.plastun.probe bypasses the VPN" || fail "probe not excluded"
 run_probe || fail "probe (direct mode) did not finish"
 adb logcat -d -s PlastunProbe | tee "$OUT/probe-app-direct.txt"
 grep -q 'PROBE tor OK 200 .*"IsTor":false' "$OUT/probe-app-direct.txt" || fail "per-app direct still went through tor"
@@ -289,12 +293,12 @@ wl=""
 for _ in $(seq 1 72); do
   sleep 5
   log=$(adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null || true)
-  if echo "$log" | grep -q "PROGRESS=100"; then wl=bootstrapped; break; fi
-  if echo "$log" | grep -qE "^[0-9:]+ ERROR "; then break; fi
+  if echo "$log" | stream_matches "PROGRESS=100"; then wl=bootstrapped; break; fi
+  if echo "$log" | stream_matches -E "^[0-9:]+ ERROR "; then break; fi
 done
 adb shell run-as $PKG cat files/logs/tor.log > "$OUT/tor-whitelist.log" 2>&1 || true
 adb shell run-as $PKG cat files/logs/sing-box.log > "$OUT/sing-box-whitelist.log" 2>&1 || true
-if [ -n "$wl" ] && run_probe && adb logcat -d -s PlastunProbe | grep -q '"IsTor":true'; then
+if [ -n "$wl" ] && run_probe && adb logcat -d -s PlastunProbe | stream_matches '"IsTor":true'; then
   echo "WHITE-LIST MODE: OK (tor through VLESS)"
 else
   echo "::warning::WHITE-LIST MODE: tor did not work through the VLESS servers (see tor-whitelist.log)"
@@ -312,24 +316,24 @@ ownok=""
 for _ in $(seq 1 96); do
   sleep 5
   log=$(adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null || true)
-  if echo "$log" | grep -q "PROGRESS=100"; then ownok=1; break; fi
-  if echo "$log" | grep -qE "^[0-9:]+ ERROR "; then break; fi
+  if echo "$log" | stream_matches "PROGRESS=100"; then ownok=1; break; fi
+  if echo "$log" | stream_matches -E "^[0-9:]+ ERROR "; then break; fi
 done
 adb shell run-as $PKG cat files/logs/tor.log > "$OUT/tor-own-bridges.log" 2>&1 || true
 grep -qE "custom bridges: [0-9]+ own sets first \(only own bridges\)" "$OUT/tor-own-bridges.log" || fail "own bridges not used"
 [ -n "$ownok" ] || fail "tor did not bootstrap with own bridges"
 run_probe || fail "probe (own bridges) did not finish"
-adb logcat -d -s PlastunProbe | grep -q '"IsTor":true' || fail "own bridges: traffic not through tor"
+adb logcat -d -s PlastunProbe | stream_matches '"IsTor":true' || fail "own bridges: traffic not through tor"
 echo "OWN BRIDGES: OK"
 # Hotspot proxy: listening on 3128, but a client outside 192.168.x.x (here the
 # runner through adb forward, seen as 127.0.0.1) must be refused.
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "hotspot proxy on port 3128" || fail "hotspot proxy not enabled"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "hotspot proxy on port 3128" || fail "hotspot proxy not enabled"
 adb forward tcp:13128 tcp:3128 > /dev/null || fail "adb forward"
 code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -x http://127.0.0.1:13128 http://example.com/ || true)
 adb forward --remove tcp:13128 || true
 echo "hotspot proxy from a non-LAN address: HTTP ${code:-none}"
 [ "$code" = "200" ] && fail "hotspot proxy served a non-192.168 client"
-adb shell run-as $PKG cat files/logs/sing-box.log | grep -q "proxy-in" || fail "hotspot proxy inbound not seen in sing-box log"
+adb shell run-as $PKG cat files/logs/sing-box.log | stream_matches "proxy-in" || fail "hotspot proxy inbound not seen in sing-box log"
 echo "HOTSPOT PROXY: refuses outsiders"
 adb shell am start -n $PKG/app.plastun.MainActivity --ez disconnect true > /dev/null
 for _ in $(seq 1 30); do adb shell pidof $PKG:core > /dev/null || break; sleep 2; done
@@ -339,11 +343,11 @@ for _ in $(seq 1 30); do adb shell pidof $PKG:core > /dev/null || break; sleep 2
 push_setting options.json '{}'
 adb shell am start -n $PKG/app.plastun.MainActivity --ez connect true > /dev/null
 for _ in $(seq 1 96); do
-  adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | grep -q "state: CONNECTING → CONNECTED" && break
+  adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | stream_matches "state: CONNECTING → CONNECTED" && break
   sleep 5
 done
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "starting sing-box.*(anti-DPI on)" || fail "reconnect: first connection without anti-DPI"
-adb shell run-as $PKG cat files/logs/tor.log | grep -q "state: CONNECTING → CONNECTED" || fail "reconnect: first connection did not connect"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "starting sing-box.*(anti-DPI on)" || fail "reconnect: first connection without anti-DPI"
+adb shell run-as $PKG cat files/logs/tor.log | stream_matches "state: CONNECTING → CONNECTED" || fail "reconnect: first connection did not connect"
 old_pid=$(adb shell pidof $PKG:core)
 adb shell am start -n $PKG/app.plastun.MainActivity --ez anti_dpi false > /dev/null
 reco=""
@@ -352,12 +356,12 @@ for _ in $(seq 1 96); do
   pid=$(adb shell pidof $PKG:core 2>/dev/null || true)
   [ -n "$pid" ] && [ "$pid" != "$old_pid" ] || continue
   log=$(adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null || true)
-  if echo "$log" | grep -q "state: CONNECTING → CONNECTED"; then reco=1; break; fi
+  if echo "$log" | stream_matches "state: CONNECTING → CONNECTED"; then reco=1; break; fi
 done
 adb shell run-as $PKG cat files/logs/tor.log > "$OUT/tor-reconnect.log" 2>&1 || true
 [ -n "$reco" ] || fail "reconnect: the VPN did not come back by itself"
 grep -q "starting sing-box" "$OUT/tor-reconnect.log" || fail "reconnect: no new start"
-grep "starting sing-box" "$OUT/tor-reconnect.log" | grep -q "anti-DPI on" && fail "reconnect: anti-DPI still on"
+grep "starting sing-box" "$OUT/tor-reconnect.log" | stream_matches "anti-DPI on" && fail "reconnect: anti-DPI still on"
 echo "AUTO-RECONNECT: OK"
 
 # "Connect" right after "disconnect", while the old process is still exiting:
@@ -370,7 +374,7 @@ for _ in $(seq 1 96); do
   sleep 5
   pid=$(adb shell pidof $PKG:core 2>/dev/null || true)
   [ -n "$pid" ] && [ "$pid" != "$old_pid" ] || continue
-  if adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | grep -q "state: CONNECTING → CONNECTED"; then again=1; break; fi
+  if adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | stream_matches "state: CONNECTING → CONNECTED"; then again=1; break; fi
 done
 adb shell run-as $PKG cat files/logs/tor.log > "$OUT/tor-connect-while-stopping.log" 2>&1 || true
 [ -n "$again" ] || fail "connect during stop: the VPN did not come back"
@@ -383,7 +387,7 @@ for _ in $(seq 1 30); do adb shell pidof $PKG:core > /dev/null || break; sleep 2
 push_setting options.json '{}'
 adb shell am start -n $PKG/app.plastun.MainActivity --ez connect true > /dev/null
 for _ in $(seq 1 40); do
-  adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | grep -q "state: IDLE → STARTING" && break
+  adb shell run-as $PKG cat files/logs/tor.log 2>/dev/null | stream_matches "state: IDLE → STARTING" && break
   sleep 0.5
 done
 adb shell am start -n $PKG/app.plastun.MainActivity --ez disconnect true > /dev/null
@@ -394,6 +398,6 @@ grep -q "state: IDLE → STARTING" "$OUT/tor-cancel.log" || fail "cancel: start 
 grep -qE "state: (STARTING|CONNECTING|CONNECTED) → STOPPING" "$OUT/tor-cancel.log" || fail "cancel: no move to STOPPING"
 grep -q "state: STOPPING → STOPPED" "$OUT/tor-cancel.log" || fail "cancel: did not end STOPPED"
 grep -q "→ FAILED" "$OUT/tor-cancel.log" && fail "cancel: a stop during start was reported as a failure"
-sed -n '/→ STOPPING/,$p' "$OUT/tor-cancel.log" | grep -qE "→ (CONNECTING|CONNECTED)" && fail "cancel: came back up after stop"
+sed -n '/→ STOPPING/,$p' "$OUT/tor-cancel.log" | stream_matches -E "→ (CONNECTING|CONNECTED)" && fail "cancel: came back up after stop"
 echo "CANCEL DURING START: OK"
 echo "VPN E2E PASS"

@@ -1,0 +1,77 @@
+name: Full Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Опубликовать подписанный релиз после проверок"
+        type: boolean
+        default: false
+      public_test:
+        description: "Пробы через публичные серверы, Tor и Android VPN (при публикации всегда включены)"
+        type: boolean
+        default: true
+      strict_checks:
+        description: "Строгая проверка внешних проб, источников и Flatpak (обязательна при публикации)"
+        type: boolean
+        default: true
+      soak_minutes:
+        description: "Непрерывная локальная проверка ядра на Linux, Windows и Android, минут"
+        type: choice
+        default: '15'
+        options: ['15', '1', '60', '180']
+      release:
+        type: string
+        description: "Версия X.Y.Z, обязательна при публикации"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: ./.github/workflows/build.yml
+    with:
+      full: true
+      publish: ${{ inputs.publish }}
+      public_test: ${{ inputs.public_test || inputs.publish }}
+      strict_checks: ${{ inputs.strict_checks || inputs.publish }}
+      soak_minutes: ${{ inputs.soak_minutes }}
+      release: ${{ inputs.release }}
+    secrets:
+      PLASTUN_KEYSTORE_BASE64: ${{ secrets.PLASTUN_KEYSTORE_BASE64 }}
+      PLASTUN_KEYSTORE_PASSWORD: ${{ secrets.PLASTUN_KEYSTORE_PASSWORD }}
+      PLASTUN_KEY_ALIAS: ${{ secrets.PLASTUN_KEY_ALIAS }}
+      PLASTUN_KEY_PASSWORD: ${{ secrets.PLASTUN_KEY_PASSWORD }}
+
+  release:
+    needs: validate
+    if: inputs.publish && needs.validate.result == 'success' && needs.validate.outputs.checks == 'success' && needs.validate.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Plastun-${{ needs.validate.outputs.version }}-all
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: v${{ needs.validate.outputs.version }}
+          SIGN_KEY: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          rm -- *-debug.apk SHA256SUMS
+          sha256sum *.apk *.exe *.deb *.AppImage *.rpm *.flatpak > SHA256SUMS.release
+          sha256sum --strict -c SHA256SUMS.release
+          if [[ -n "$SIGN_KEY" ]]; then
+            umask 077
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            echo "$SIGN_KEY" | base64 -d > "$key"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.release -out SHA256SUMS.release.sig
+          fi
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Plastun $RELEASE_TAG" ./*

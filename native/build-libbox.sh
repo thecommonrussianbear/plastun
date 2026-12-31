@@ -5,6 +5,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./versions.env
 
+case ${PLASTUN_ANDROID_TARGET:-all} in
+  arm)      targets=android/arm64,android/arm ;;
+  emulator) targets=android/amd64 ;;
+  all)      targets=android/arm64,android/arm,android/amd64 ;;
+  *) echo "Unknown PLASTUN_ANDROID_TARGET" >&2; exit 2 ;;
+esac
+
 ROOT="$PWD"
 WORK="$ROOT/work"
 OUT="$ROOT/build"
@@ -48,7 +55,7 @@ LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION#v} 
 
 gomobile bind -v \
   -o "$OUT/libbox.aar" \
-  -target android/arm64,android/arm,android/amd64 \
+  -target "$targets" \
   -androidapi "$ANDROID_API" \
   -javapkg=app.plastun.core \
   -libname=box \
@@ -57,8 +64,8 @@ gomobile bind -v \
   -tags "$SING_BOX_TAGS" \
   ./experimental/libbox
 
-# Both emulator jobs use this test executable, including on native cache hits.
-if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+# Only the emulator test jobs need the Go test executable.
+if [[ ${GITHUB_ACTIONS:-} == true && ${PLASTUN_ANDROID_TARGET:-all} != arm ]]; then
   CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android${ANDROID_API}-clang" \
     CGO_ENABLED=1 GOOS=android GOARCH=amd64 go test -c -trimpath -buildvcs=false \
     -ldflags "$LDFLAGS" -tags "$SING_BOX_TAGS" -o "$OUT/switches.test" ./protocol/torunix

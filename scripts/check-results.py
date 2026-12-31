@@ -65,9 +65,25 @@ COLD = {"systemd": "Linux · TUN", "windows": "Windows · TUN",
 
 
 def report(jobs, strict, public, publish=False):
-    timeouts={job for job in ("e2e","android35","android37") if (jobs.get(job,{}).get("outputs") or {}).get("boot")=="timeout"}
+    if publish:
+        strict = public = True
+    startup_failures = {}
+    reasons = {"timeout": "Истекло время загрузки эмулятора",
+               "exited": "Эмулятор завершился до загрузки",
+               "sdk": "Не удалось запустить инструменты Android SDK"}
+    for job in ("e2e", "android35", "android37"):
+        detail = jobs.get(job, {})
+        outputs = detail.get("outputs") or {}
+        boot = outputs.get("boot")
+        if boot in reasons:
+            startup_failures[job] = reasons[boot]
+        elif detail.get("result") == "failure" and not boot and not any(
+                outputs.get(k) in ("failure", "success") for k in ANDROID + ("cold_start", "mixed_start")):
+            startup_failures[job] = "Сбой до получения результатов тестов Android"
     summary=["## Plastun · проверки","", "| Платформа | Проверка | Статус |","|---|---|---|"]
     failed=[]
+    if publish and (jobs.get("apk",{}).get("outputs") or {}).get("signed")!="true":
+        failed.append("apk/signed")
     def add(job,key,status,optional=False):
         label=LABELS.get(key,"Всё задание")
         state=STATE.get(status,"Нет результата")
@@ -77,8 +93,8 @@ def report(jobs, strict, public, publish=False):
     for job in TITLES:
         detail=jobs.get(job,{})
         result=detail.get("result","")
-        if job in timeouts:
-            summary.append(f"| {TITLES[job]} | Эмулятор дважды не загрузился | Не проверено |")
+        if job in startup_failures:
+            summary.append(f"| {TITLES[job]} | {startup_failures[job]} | Не проверено |")
             failed.append(job)
             continue
         add(job,"job",result)
@@ -97,7 +113,7 @@ def report(jobs, strict, public, publish=False):
                 "| Платформа | VPN · первый HTTPS | HTTPS через Tor | Без Tor · первый HTTPS |",
                 "|---|---:|---|---:|"]
     for job, title in COLD.items():
-        if job in timeouts:continue
+        if job in startup_failures:continue
         outputs = jobs.get(job, {}).get("outputs") or {}
         def timing(key):
             if not public:

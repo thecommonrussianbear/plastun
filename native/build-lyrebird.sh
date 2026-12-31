@@ -8,6 +8,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./versions.env
 
+target=${PLASTUN_ANDROID_TARGET:-all}
+case "$target" in
+  arm|emulator|all) ;;
+  *) echo "Unknown PLASTUN_ANDROID_TARGET" >&2; exit 2 ;;
+esac
+
 ROOT="$PWD"
 WORK="$ROOT/work"
 OUT="$ROOT/build/jniLibs"
@@ -39,7 +45,10 @@ build() { # abi goarch cc [goarm]
   echo "Built $OUT/$abi/liblyrebird.so"
 }
 
-build arm64-v8a   arm64 "aarch64-linux-android${ANDROID_API}-clang"
-build armeabi-v7a arm   "armv7a-linux-androideabi${ANDROID_API}-clang" 7
-# x86_64 only for emulator tests; release APKs are filtered to ARM.
-build x86_64      amd64 "x86_64-linux-android${ANDROID_API}-clang"
+if [[ $target != emulator ]]; then
+  build arm64-v8a   arm64 "aarch64-linux-android${ANDROID_API}-clang"
+  build armeabi-v7a arm   "armv7a-linux-androideabi${ANDROID_API}-clang" 7
+fi
+if [[ $target != arm ]]; then
+  build x86_64      amd64 "x86_64-linux-android${ANDROID_API}-clang"
+fi
