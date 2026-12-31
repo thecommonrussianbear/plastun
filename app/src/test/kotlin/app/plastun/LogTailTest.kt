@@ -12,6 +12,37 @@ import java.time.ZoneId
 
 class LogTailTest {
     @Test
+    fun `VPN viewer searches both generations and copies the last fifty matches without endpoints`() {
+        val now = Instant.parse("2026-12-31T12:00:00Z").toEpochMilli()
+        val profiles = java.nio.file.Files.createTempDirectory("vpn-checks").toFile()
+        try {
+            assertTrue(LogTail.vpnChecks(profiles, now).isEmpty())
+            fun row(i: Int) = "2026-12-31T10:00:00Z #1 ID-$i vless | TLS таймаут"
+            fun local(i: Int) = row(i) + " | сервер=Private.Example:443 → 192.0.2.1\n"
+            profiles.resolve("vpn-checks.log.1").writeText(
+                "2026-12-30T23:59:59Z expired | сервер=old.example:443\n" +
+                    (1..40).joinToString("") { local(it) }
+            )
+            profiles.resolve("vpn-checks.log").writeText(
+                (41..55).joinToString("") { local(it) } + "2026-12-31T11:00:00Z #1 other | сервер=[2001:db8::1]:443\n"
+            )
+            val rows = LogTail.vpnChecks(profiles, now)
+            assertEquals(56, rows.size)
+            assertEquals(rows, LogTail.matchingChecks(rows, "  "))
+            assertTrue(LogTail.matchingChecks(rows, "no match").isEmpty())
+            assertEquals(listOf(local(12).trimEnd()), LogTail.matchingChecks(rows, " id-12 "))
+            val matched = LogTail.matchingChecks(rows, "private.example")
+            assertEquals(55, matched.size)
+            assertEquals(matched, LogTail.matchingChecks(rows, "ТАЙМАУТ"))
+            assertEquals((6..55).map { row(it) }, LogTail.safeCheckRows(matched))
+            assertEquals("2026-12-31T11:00:00Z #1 other", LogTail.safeCheckRows(rows).last())
+            assertEquals(listOf(row(1)), LogTail.safeCheckRows(listOf(row(1))))
+        } finally {
+            profiles.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `twelve hours includes the boundary and preserves an open append stream`() {
         val now = Instant.parse("2026-12-31T12:00:00Z").toEpochMilli()
         val f = File.createTempFile("log", ".txt")

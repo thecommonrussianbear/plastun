@@ -259,7 +259,7 @@ def state_text(mode, state):
     return STATE_TEXT.get(state, state)
 
 
-def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=None):
+def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=None, checks=False):
     height, width = screen.getmaxyx()
     teal, muted, green, red, selected = colors
     screen.erase()
@@ -347,21 +347,23 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
             put(body + 8, 2, "Новые данные применяются при переподключении", muted)
         actions = "U Скачать · E Зеркала · Q Выход"
     elif tab in (2, 4):
-        put(body, 2, ("Обновления" if tab == 4 else "Журнал") + " · последние 12 часов", teal)
+        title = "Проверки VPN" if checks else "Обновления" if tab == 4 else "Журнал"
+        put(body, 2, title + " · последние 12 часов", teal)
         body += 1
         rows = height - body - 3
         lines = settings_ui.wrap_updates(current.logs, width) if tab == 4 else current.logs
         offset = min(offset, max(0, len(lines) - rows))
         end = len(lines) - offset
         entries = lines[max(0, end - rows):end]
-        empty = "Обновлений пока нет" if tab == 4 else "Журнал пока пуст"
+        empty = "Проверок VPN пока нет" if checks else "Обновлений пока нет" if tab == 4 else "Журнал пока пуст"
         for i, line in enumerate(entries or (empty,)):
             lower = line.lower()
             color = red if "error" in lower or "failed" in lower else green if "bootstrapped" in lower else muted
             put(body + i, 2, line, color)
         actions = "[↑/↓] Листать   [End] В конец   [Q] Выход"
-        if tab == 4 and mode == "vpn":
-            actions = "Enter · Загрузить журнал VPN (sudo) · ↑/↓"
+        if tab == 4:
+            switch = "K Обновления" if checks else "K Проверки VPN"
+            actions = switch + (" · Enter (sudo) · ↑/↓" if mode == "vpn" else " · ↑/↓ · End В конец")
     else:
         page.draw(screen, body, height-3, teal, selected)
         put(height-1, 2, "[R] Переподключить  [1–5] Разделы", muted)
@@ -402,6 +404,7 @@ def terminal(screen, mode, profiles):
     pending = None
     next_poll = next_updates = 0.0
     updates = ()
+    checks = False
     with ThreadPoolExecutor(max_workers=1) as worker:
         while True:
             if rotation is not None and rotation.done():
@@ -443,10 +446,15 @@ def terminal(screen, mode, profiles):
             selected="tor" if policy.get("strict_privacy") else policy.get("profile_mode")
             banner=settings_ui.resources.type_label(selected)+" "+policy.get("exit_country","").upper()
             if tab == 4 and time.monotonic() >= next_updates:
-                updates = tuple(profiles.updates())
+                if checks and policy.get("strict_privacy"):
+                    updates = ("Проверки VPN скрыты в строгом режиме",)
+                elif checks and mode == "vpn" and profiles.system_checks is None:
+                    updates = ("Enter · Загрузить проверки VPN (sudo)",)
+                else:
+                    updates = tuple(profiles.vpn_checks() if checks else profiles.updates())
                 next_updates = time.monotonic() + 2
             visible = replace(current, logs=updates) if tab == 4 else current
-            offset = draw(screen, colors, mode, tab, visible, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy)
+            offset = draw(screen, colors, mode, tab, visible, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy, checks)
             key = settings_ui.keypress(screen)
             if tab==0:
                 msg=profiles.handle(screen,key)
@@ -470,6 +478,8 @@ def terminal(screen, mode, profiles):
             elif key in (curses.KEY_LEFT, curses.KEY_BTAB):
                 tab = (tab - 1) % len(TABS)
             if tab != old_tab:
+                checks = False
+                profiles.system_checks = None
                 offset, next_poll, notice = 0, 0.0, ""
                 next_updates = 0.0
             try:
@@ -508,9 +518,16 @@ def terminal(screen, mode, profiles):
                         lambda option, value: set_probe_option(mode, screen, option, value, current.state in RUNNING),
                         (lambda req: settings_ui.system_settings(screen, req)) if mode == "vpn" else None)
                     page.shortcut("mirrors")
+                elif tab == 4 and key in (ord("k"), ord("K")):
+                    checks = not checks
+                    profiles.system_checks = None
+                    next_updates, offset, notice = 0.0, 0, ""
                 elif tab == 4 and mode == "vpn" and key in settings_ui.ENTER:
-                    profiles.system_updates = settings_ui.system_settings(screen, ["updates"])
-                    next_updates, offset = 0.0, 0
+                    if checks:
+                        profiles.system_checks = settings_ui.system_settings(screen, ["vpn-checks"])
+                    else:
+                        profiles.system_updates = settings_ui.system_settings(screen, ["updates"])
+                    next_updates, offset, notice = 0.0, 0, ""
                 elif tab in (2, 4):
                     if key in (curses.KEY_UP, curses.KEY_PPAGE):
                         offset += 1 if key == curses.KEY_UP else max(1, screen.getmaxyx()[0] - 10)

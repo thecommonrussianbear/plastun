@@ -73,6 +73,9 @@ check vpn_reconnect vpn TestVPNReconnectTraffic
 sweep(){
   vpn TestVPNSweepContinuity && vpn TestDelayedSubscription &&
     vpn TestVPNBackgroundRecheck && vpn TestVPNRecheckDuringSweep && vpn TestVPNRecheckRequiresContent &&
+    vpn TestVPNPreviewHandoff && vpn TestVPNServerDiagnostics && vpn TestVPNRequestStages &&
+    vpn TestVPNRetryAddress && vpn TestVPNPartialDeadline && vpn TestVPNPartialFixedCountry &&
+    vpn TestVPNDeadlineRejectsLateData && vpn TestVLESSWebSocketShareLink && vpn TestVLESSWebSocketBoundaries &&
     vpn TestVPNPreviewDNS && vpn TestVPNPreviewIncrementalFeeds && vpn TestVPNUpdateJournal && vpn TestVPNLogRetention && vpn TestVPNLogLegacyMidnight && vpn TestVPNLogRotationAndConcurrentCleanup
 }
 traffic(){

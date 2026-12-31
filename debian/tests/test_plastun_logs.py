@@ -1,5 +1,7 @@
 import io
 import json
+import runpy
+import sys
 import subprocess
 import os
 import tempfile
@@ -8,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import plastun_logs as logs
 import resources
@@ -134,6 +136,73 @@ class LogTests(unittest.TestCase):
         self.assertIn("Plastun · не удалось", messages)
         self.assertNotIn("private.example", "\n".join(lines))
         self.assertNotIn("https://", "\n".join(lines))
+
+    def test_vpn_checks_local_filter_and_safe_copy_across_rotation(self):
+        (self.profiles/"vpn-checks.log.1").write_text(
+            entry(self.old, "expired") + entry(self.now - 60, "#A vless | сервер=first.invalid:443"), encoding="utf-8")
+        path = self.profiles/"vpn-checks.log"
+        path.write_text("".join(entry(self.now-i, f"#B vless {i} | DNS | сервер=peer.invalid:443 (192.0.2.1)")
+                                for i in range(55, 0, -1)), encoding="utf-8")
+        view = settings_ui.Profiles(None, self.profiles, portable_data=self.root)
+        lines = view.vpn_checks()
+        self.assertEqual(len(lines), 56)
+        self.assertEqual(len(settings_ui.filter_checks(lines, " #a ")), 1)
+        self.assertIn("first.invalid", lines[0])
+        self.assertEqual(len(settings_ui.filter_checks(lines, "dns")), 55)
+        shared = settings_ui.filter_checks(lines, "PEER.invalid", share=True)
+        self.assertEqual(len(shared), 50)
+        self.assertTrue(shared[0].endswith("#B vless 50 | DNS"))
+        self.assertTrue(shared[-1].endswith("#B vless 1 | DNS"))
+        self.assertFalse(any("сервер" in line or "invalid" in line or "192.0.2" in line for line in shared))
+        self.assertFalse(view.updates())
+        view.policy["strict_privacy"] = True
+        self.assertFalse(view.vpn_checks())
+
+    def test_protected_vpn_checks_are_separate_and_expire(self):
+        (self.profiles / "vpn-checks.log").write_text(entry(self.now, "user log"))
+        view = settings_ui.Profiles(None, self.profiles)
+        view.system = True
+        view.system_updates = [(self.now, "system update")]
+        self.assertFalse(view.vpn_checks())
+        view.system_checks = [(self.now, "system validation")]
+        self.assertIn("system validation", view.vpn_checks()[0])
+        self.assertNotIn("system validation", str(view.updates()))
+        with patch.object(logs.time, "time", return_value=self.now + logs.RETENTION + 1):
+            self.assertFalse(view.vpn_checks())
+
+    def test_debian_terminal_loads_protected_checks_only_on_enter(self):
+        ui = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plastun"))
+        view = settings_ui.Profiles(None, self.profiles)
+        view.system = True
+        screen = MagicMock()
+        screen.getmaxyx.return_value = (18, 60)
+        screen.get_wch.side_effect = iter("5K\nkq")
+        with patch.object(view, "sync"), patch.object(settings_ui, "system_settings",
+                return_value=[(self.now, "#AB | сервер=test.invalid:443")]) as helper, \
+             patch.dict(ui["terminal"].__globals__, palette=lambda: (0,)*5, status=lambda *args:ui["Status"]("inactive")):
+            ui["terminal"](screen, "vpn", view)
+        helper.assert_called_once_with(screen, ["vpn-checks"])
+        shown = [call.args[2] for call in screen.addnstr.call_args_list]
+        self.assertTrue(any("Загрузить проверки VPN" in line for line in shown))
+        self.assertTrue(any("test.invalid" in line for line in shown))
+        self.assertIsNone(view.system_checks)
+
+    def test_portable_terminal_opens_checks_and_returns_to_updates(self):
+        path = Path(__file__).resolve().parents[2] / "portable/client.py"
+        with patch.dict(sys.modules, core=MagicMock(), platform_win=MagicMock(), platform_linux=MagicMock()):
+            ui = runpy.run_path(str(path))
+        view = settings_ui.Profiles(None, self.profiles)
+        view.policy = resources.validate_settings({})
+        (self.profiles / "vpn-checks.log").write_text(entry(self.now, "#XYZ vless"))
+        screen = MagicMock()
+        screen.getmaxyx.return_value = (18, 60)
+        screen.get_wch.side_effect = iter("5kKq")
+        app = MagicMock(children=False, progress=0, message="")
+        with patch.object(view, "sync"), patch("curses.has_colors", return_value=False):
+            ui["terminal"](screen, app, view)
+        shown = [call.args[2] for call in screen.addnstr.call_args_list]
+        self.assertEqual(sum("#XYZ" in line for line in shown), 1)
+        self.assertEqual(sum("Обновления · последние" in line for line in shown), 2)
 
     def test_legacy_local_clock_across_midnight(self):
         midnight = datetime(2026, 10, 7).timestamp()

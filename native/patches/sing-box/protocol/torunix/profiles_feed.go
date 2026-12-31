@@ -49,13 +49,7 @@ func (g *profiles) readList(ctx context.Context, link, name, platform string, sy
 	// service. Never retry private subscription names through another DNS.
 	public := slices.Contains(feeds, link)
 	g.logUpdate(name + " · системный DNS Android")
-	dial := func(dialCtx context.Context, network, address string) (net.Conn, error) {
-		// net/http can detach its dial context from the request on cancellation.
-		// This transport handles one request and never reuses connections.
-		t, cancel := context.WithCancel(ctx)
-		defer cancel()
-		stop := context.AfterFunc(dialCtx, cancel)
-		defer stop()
+	dial := func(t context.Context, network, address string) (net.Conn, error) {
 		first := t
 		if public {
 			var done context.CancelFunc

@@ -150,6 +150,23 @@ object LogTail {
         return if (report.length <= 160_000) report else report.takeLast(160_000).substringAfter('\n')
     }
 
+    internal const val VPN_ENDPOINT = " | сервер="
+
+    /** Both generations are bounded by the native writer. Keep endpoints local to the viewer. */
+    internal fun vpnChecks(profiles: File, now: Long = System.currentTimeMillis()): List<String> =
+        listOf("vpn-checks.log.1", "vpn-checks.log").flatMap { name ->
+            runCatching { lines(profiles.resolve(name), 5_000, now = now) }.getOrDefault(emptyList())
+        }.filter { it.isNotBlank() }
+
+    internal fun matchingChecks(rows: List<String>, filter: String): List<String> {
+        val query = filter.trim()
+        return if (query.isEmpty()) rows else rows.filter { it.contains(query, ignoreCase = true) }
+    }
+
+    /** The native log adds the address, port and resolved IP after the final delimiter. */
+    internal fun safeCheckRows(matches: List<String>): List<String> =
+        matches.takeLast(50).map { it.substringBefore(VPN_ENDPOINT).take(6_000) }
+
     fun lines(file: File, maxLines: Int, maxBytes: Int = 256 * 1024,
               now: Long = System.currentTimeMillis()): List<String> {
         if (!file.isFile) return emptyList()

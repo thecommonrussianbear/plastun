@@ -35,8 +35,11 @@ func (g *profiles) logUpdate(line string) {
 	g.appendLog("updates.log", time.Now().Format(time.RFC3339Nano)+" "+line)
 }
 
-func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan listResult {
-	results := make(chan listResult, len(sources))
+func (g *profiles) fetchLists(ctx context.Context, sources []string, ready ...listResult) <-chan listResult {
+	results := make(chan listResult, len(sources)+len(ready))
+	for _, item := range ready {
+		results <- item
+	}
 	if len(sources) == 0 {
 		close(results)
 		return results
@@ -64,6 +67,7 @@ func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan list
 			}
 			lines := g.decodeList(name, data, why, time.Since(began))
 			if lines != nil {
+				g.offerFeed(link, lines, start)
 				loaded.Add(1)
 				results <- listResult{idOf(link), lines}
 			}
@@ -80,7 +84,7 @@ func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan list
 	return results
 }
 
-// why is a safe category or status code from getDiagnostic, never err.Error().
+// why is a safe category or status code from readHTTPS, never err.Error().
 func (g *profiles) decodeList(name, data, why string, elapsed time.Duration) []string {
 	if why != "" {
 		g.logUpdate(fmt.Sprintf("%s · сбой за %d мс · %s · список не заменён", name, elapsed.Milliseconds(), strings.TrimPrefix(why, "сервис проверки ")))
@@ -191,27 +195,29 @@ func (g *profiles) logIssues(pass int, issues probeIssues) {
 var probeNames = [...]string{"Firefox", "ipify", "ident", "GitHub", "jsDelivr"}
 
 type probeMarks [len(probeNames)]byte
-type serviceStats [len(probeNames)][5]int
+
+var timedStages = [...]string{"TCP", "туннель", "TLS", "запрос", "заголовки", "чтение", "DNS"}
+
+const timedMark = 6
+
+type serviceStats struct {
+	services [len(probeNames)][5]int
+	stages   [len(timedStages) + 1]int
+}
 
 func (m *probeMarks) note(reply probeReply) int {
-	var index int
-	switch reply.url {
-	case connectivityURL:
-		index = 0
-	case traceURL:
-		index = 1
-	case backupTraceURL:
-		index = 2
-	case sampleURL:
-		index = 3
-	case sampleMirror:
-		index = 4
-	default:
+	index := probeIndex(reply.url)
+	if index < 0 {
 		return -1
 	}
 	switch {
 	case strings.Contains(reply.reason, "таймаут"):
-		m[index] = 2
+		stage, _, _ := strings.Cut(reply.reason, " ")
+		code := slices.Index(timedStages[:], stage)
+		if code < 0 {
+			code = len(timedStages)
+		}
+		m[index] = byte(timedMark + code)
 	case strings.Contains(reply.reason, "EOF") || strings.Contains(reply.reason, "сброс соединения"):
 		m[index] = 3
 	case reply.reason != "":
@@ -225,16 +231,41 @@ func (m *probeMarks) note(reply probeReply) int {
 
 func (s *serviceStats) add(c *candidate) {
 	for i, mark := range c.services {
+		if mark >= timedMark {
+			s.stages[mark-timedMark]++
+			mark = 2
+		}
 		if mark != 0 {
-			s[i][mark-1]++
+			s.services[i][mark-1]++
 		}
 	}
 }
 func (g *profiles) logServices(pass int, stats serviceStats) {
-	for i, row := range stats {
+	var parts []string
+	for i, n := range stats.stages {
+		if n == 0 {
+			continue
+		}
+		label := "этап неизвестен"
+		if i < len(timedStages) {
+			label = timedStages[i]
+		}
+		parts = append(parts, fmt.Sprintf("%s %d", label, n))
+	}
+	if len(parts) > 0 {
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · таймауты запросов по этапам · %s", pass, strings.Join(parts, " · ")))
+	}
+	for i, row := range stats.services {
 		if row == [5]int{} {
 			continue
 		}
-		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · ответ принят %d · таймаутов %d · обрывов %d · других ошибок %d · неверных ответов %d", pass, probeNames[i], row[0], row[1], row[2], row[3], row[4]))
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · ответ принят %d · таймаутов %d · обрывов %d · других ошибок %d · неверных ответов %d", pass, probeNames[i], row[0], row[1], row[2], row[3], row[4]) + " · " + probeHost(i))
 	}
+}
+
+func probeHost(index int) string {
+	address := [...]string{connectivityURL, traceURL, backupTraceURL, sampleURL, sampleMirror}[index]
+	host, _, _ := strings.Cut(strings.TrimPrefix(address, "https://"), "/")
+	host, _, _ = strings.Cut(host, "?")
+	return host
 }

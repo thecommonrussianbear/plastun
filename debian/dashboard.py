@@ -6,7 +6,6 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import json
-import plastun_logs
 import resources
 import settings_ui
 
@@ -212,36 +211,78 @@ def run(app,folder,binary,hidden=False):
     save_row.pack(fill="x")
     button(save_row,"Сохранить","save")
     button(save_row,"Проверить обновления","check")
-    def updates():
+    def updates(vpn=False):
+        if vpn and cfg["strict_privacy"]:
+            error.set("Проверки VPN скрыты в строгом режиме")
+            return
         win=tk.Toplevel(root)
-        win.title("Обновления")
-        win.geometry("680x400")
+        title="Проверки VPN" if vpn else "Обновления"
+        win.title(title)
+        win.geometry("780x440")
         header=ttk.Frame(win)
         header.pack(fill="x",padx=10,pady=8)
-        ttk.Label(header,text="Обновления · последние 12 часов").pack(side="left")
-        def copy_updates():
-            root.clipboard_clear()
-            root.clipboard_append(text.get("1.0","end-1c"))
-        ttk.Button(header,text="Копировать обновления",command=copy_updates).pack(side="right")
+        ttk.Label(header,text=title+" · последние 12 часов").pack(side="left")
+        search=tk.StringVar()
+        status=tk.StringVar()
+        def copy_log(event=None):
+            lines=settings_ui.filter_checks(history,search.get(),share=True) if vpn else history
+            if lines:
+                root.clipboard_clear()
+                root.clipboard_append("\n".join(lines))
+                status.set(f"Скопировано строк без адресов серверов · {len(lines)}" if vpn else "Обновления скопированы")
+            else:
+                status.set("Нет строк для копирования")
+            return "break"
+        ttk.Button(header,text="Копировать проверки VPN" if vpn else "Копировать обновления",command=copy_log).pack(side="right")
+        if not vpn:
+            ttk.Button(header,text="Проверки VPN",command=lambda:updates(True)).pack(side="right",padx=8)
+        else:
+            bar=ttk.Frame(win)
+            bar.pack(fill="x",padx=10,pady=(0,6))
+            ttk.Label(bar,text="Поиск по ID, адресу, протоколу или причине").pack(side="left")
+            ttk.Entry(bar,textvariable=search).pack(side="left",expand=True,fill="x",padx=(8,0))
+            status.set("При копировании скрываем адреса серверов и берём до 50 последних строк")
+        ttk.Label(win,textvariable=status).pack(side="bottom",anchor="w",padx=10,pady=4)
         scroll=ttk.Scrollbar(win,orient="vertical")
         scroll.pack(side="right",fill="y")
-        text=tk.Text(win,state="disabled",wrap="word",padx=8,pady=8,yscrollcommand=scroll.set)
+        text=tk.Text(win,state="disabled",wrap="word",padx=8,pady=8,yscrollcommand=scroll.set,exportselection=False)
         scroll.configure(command=text.yview)
         text.pack(fill="both",expand=True)
+        if vpn:
+            text.bind("<<Copy>>",copy_log)
         win.bind("<Escape>",lambda event:win.destroy())
         last=None
-        def refresh():
+        history=[]
+        def render(*_):
             nonlocal last
-            if not win.winfo_exists():return
-            lines=preview.updates() or ["Обновлений пока нет"]
+            lines=settings_ui.filter_checks(history,search.get()) if vpn else history
+            if not lines:
+                lines=["Ничего не найдено" if search.get().strip() else "Проверок VPN пока нет" if vpn else "Обновлений пока нет"]
             if lines!=last:
                 first,end=text.yview()
                 text.configure(state="normal")
                 text.delete("1.0",tk.END)
-                text.insert("1.0","\n".join(lines))
+                if vpn:
+                    def display_check(line):
+                        detail,_,endpoint=line.partition(" | сервер=")
+                        return ((endpoint+"\n") if endpoint else "")+detail.replace(" | ","\n  ")
+                    text.insert("1.0","\n\n".join(map(display_check,lines)))
+                else:
+                    text.insert("1.0","\n".join(lines))
                 text.configure(state="disabled")
                 text.yview_moveto(1.0 if last is None or end>=.999 else first)
                 last=lines
+        if vpn:
+            trace=search.trace_add("write",render)
+            def release(event):
+                if event.widget is win:
+                    search.trace_remove("write",trace)
+            win.bind("<Destroy>",release)
+        def refresh():
+            nonlocal history
+            if not win.winfo_exists():return
+            history=preview.vpn_checks() if vpn else preview.updates()
+            render()
             win.after(2000,refresh)
         refresh()
     ttk.Button(save_row,text="Обновления",command=updates).pack(side="left",fill="x",expand=True,padx=2)
@@ -258,7 +299,7 @@ def run(app,folder,binary,hidden=False):
         summary=tk.StringVar()
         ttk.Label(win,textvariable=summary,wraplength=650).pack()
         def copy_checks():
-            lines=plastun_logs.display(plastun_logs.recent(folder/"vpn-checks.log"),limit=50)
+            lines=settings_ui.filter_checks(preview.vpn_checks(),share=True)
             if lines:
                 root.clipboard_clear()
                 root.clipboard_append("\n".join(lines))

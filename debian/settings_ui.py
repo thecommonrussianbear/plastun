@@ -37,6 +37,19 @@ def update_records(folder, resource_dir):
             *plastun_logs.recent(folder / "updates.log")]
 
 
+def check_records(folder):
+    return list(plastun_logs.recent(folder / "vpn-checks.log"))
+
+
+def filter_checks(lines, query="", *, share=False):
+    # Match locally before removing the endpoint, including any resolved IP.
+    term = query.strip().casefold()
+    matches = [line for line in lines if term in line.casefold()] if term else lines
+    if share:
+        return [line.partition(" | сервер=")[0] for line in matches[-50:]]
+    return matches
+
+
 ROWS = {
     "mode": "Подключение",
     "fixed_exit": "Выход Tor",
@@ -551,6 +564,10 @@ if __name__ == "__main__":
         if request == ["updates"]:
             rows=update_records(folder, folder.parent / "resources")
             print(json.dumps(sorted(rows, key=lambda row: row[0])[-2000:]))
+        elif request == ["vpn-checks"]:
+            if resources.settings(config)["strict_privacy"]:
+                raise ValueError("Проверки VPN скрыты в строгом режиме")
+            print(json.dumps(check_records(folder)[-2000:]))
         elif request==["preview"]:
             values=read_values(config)
             start_preview(values)
@@ -835,6 +852,14 @@ class Profiles:
             portable_data / "journal.log" if portable_data else None)
         self.system=False
         self.system_updates=None
+        self.system_checks=None
+        self.policy={}
+
+    def vpn_checks(self):
+        if self.policy.get("strict_privacy"):
+            return []
+        rows = (self.system_checks or []) if self.system else check_records(self.folder)
+        return plastun_logs.display(rows, limit=2000)
 
     def updates(self):
         rows=list(plastun_logs.recent(self.folder / "app-updates.log"))
@@ -882,6 +907,7 @@ class Profiles:
         import time,threading
         if not system:
             self.system_updates=None
+            self.system_checks=None
         self.path,self.system,self.active=path,system,active
         if not system:
             try:prune_personal(path,self.folder)
@@ -965,6 +991,7 @@ class Profiles:
                 "M       Режим системы",
                 "F8 / F9 Открыть обновление / отложить",
                 "1–5     Разделы · 5 Обновления",
+                "5 → K   Проверки VPN",
                 "Q       Выход из приложения"])
             return " "
         if k=="r" and not self.system:

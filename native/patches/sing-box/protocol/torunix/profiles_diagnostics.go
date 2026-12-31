@@ -3,52 +3,176 @@ package torunix
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 var legacyVPNLog string
 
-func (c *candidate) check(ctx context.Context, target string, limit int64) (string, string) {
-	start := time.Now()
-	body, why := getDiagnostic(ctx, c.live, target, limit)
-	label, status := "HTTPS", why
+func serviceResult(target, body, why string, limit int64) string {
+	if why != "" {
+		switch why {
+		case "сервис проверки HTTP 401":
+			return "HTTP 401 · сервис требует авторизацию"
+		case "сервис проверки HTTP 403":
+			return "HTTP 403 · сервис отклонил запрос"
+		case "сервис проверки HTTP 429":
+			return "HTTP 429 · превышен лимит запросов сервиса"
+		case "сервис проверки HTTP 502":
+			return "HTTP 502 · ошибка шлюза"
+		case "сервис проверки HTTP 503":
+			return "HTTP 503 · сервис временно недоступен"
+		case "сервис проверки HTTP 504":
+			return "HTTP 504 · шлюз не дождался ответа"
+		case "ответ превышает лимит":
+			return fmt.Sprintf("чтение ответа · лимит %d Б превышен", limit)
+		}
+		if strings.HasPrefix(why, "сервис проверки HTTP 3") {
+			return why + " · ожидался HTTP 200, перенаправления отключены"
+		}
+		stage, reason, _ := strings.Cut(why, " ")
+		switch stage {
+		case "TCP", "DNS":
+			stage += " сервера"
+		case "туннель":
+			stage = "установка туннеля"
+		case "TLS":
+			stage = "TLS к сервису"
+		case "запрос":
+			stage = "отправка GET"
+		case "заголовки":
+			stage = "ожидание заголовков HTTP"
+		case "чтение":
+			stage = "чтение ответа"
+		default:
+			return why
+		}
+		if reason == "EOF" {
+			reason = "EOF · соединение закрыто без объяснения"
+		}
+		return stage + " · " + reason
+	}
 	switch target {
 	case connectivityURL:
-		label = "Firefox"
-		if status == "" && strings.TrimSpace(body) != "success" {
-			status = "неверный ответ"
+		if strings.TrimSpace(body) != "success" {
+			return "проверка текста · ожидалось success, получен другой ответ"
 		}
+		return "текст success · OK"
 	case traceURL, backupTraceURL:
-		label = "ipify"
-		if target == backupTraceURL {
-			label = "ident"
+		ip, cc := traceResult(body)
+		if ip == "" {
+			return "проверка ответа · нет допустимого публичного IP"
 		}
-		if status == "" {
-			ip, cc := traceResult(body)
-			if ip == "" {
-				status = "нет IP"
-			} else if cc == "" {
-				status = "IP без страны"
-			}
+		if cc == "" {
+			return "IP получен · страна не указана"
 		}
+		return "IP получен · страна " + cc
 	case sampleURL, sampleMirror:
-		label = "скорость"
-		if target == sampleMirror {
-			label = "зеркало"
+		if int64(len(body)) != limit {
+			return fmt.Sprintf("проверка размера · %d из %d Б", len(body), limit)
 		}
-		if status == "" && int64(len(body)) != limit {
-			status = "неполный ответ"
-		}
+		return fmt.Sprintf("размер %d Б · OK", limit)
 	}
-	if status == "" {
-		status = "OK"
+	return "OK"
+}
+
+func (c *candidate) check(ctx context.Context, target string, limit int64) (string, string) {
+	var req requestTimes
+	var budget string
+	if end, ok := ctx.Deadline(); ok {
+		budget = fmt.Sprintf(" · доступно %d мс", max(0, time.Until(end).Round(time.Millisecond).Milliseconds()))
 	}
-	c.details += fmt.Sprintf(" | %s=%s/%dмс", label, status, time.Since(start).Milliseconds())
+	body, why := req.read(ctx, outboundDial(c.live), target, limit, false)
+	status := serviceResult(target, body, why, limit)
+	c.details += fmt.Sprintf(" | %s%s · %s%s · всего %d мс", probeLabel(target), budget, req.describe(), status, time.Since(req.start).Milliseconds())
 	return body, why
 }
+
+// Endpoint is always the LAST field so that the copy action can drop it
+// without parsing any hostnames. Never log a raw URI, path, SNI or credential.
+func (c *candidate) endpoint() string {
+	if c.parent != nil {
+		c = c.parent
+	}
+	server, _ := c.options["server"].(string)
+	port, _ := c.options["server_port"].(int)
+	host := c.originalHost
+	if host == "" {
+		host = server
+	}
+	if port < 1 || port > 65535 {
+		return ""
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		if a.Zone() != "" {
+			return ""
+		}
+		host = a.String()
+	} else if !M.IsDomainName(host) {
+		return ""
+	}
+	value := net.JoinHostPort(host, strconv.Itoa(port))
+	if a, err := netip.ParseAddr(server); err == nil && a.Zone() == "" && a.String() != host {
+		value += " → " + a.String()
+	}
+	return " | сервер=" + value
+}
+
+func checkSource(source string) string {
+	switch source {
+	case "starter":
+		return "комплект"
+	case "personal":
+		return "личный"
+	case "subscription":
+		return "подписка"
+	case "cache":
+		return "сохранённый"
+	case "import":
+		return "импорт"
+	}
+	for i, link := range feeds {
+		if source != "" && (strings.Contains(link, "/"+source+"/") || source == "Nyrokume" && strings.HasPrefix(link, "https://nyrokume.github.io/")) {
+			return fmt.Sprintf("список №%d", i+1)
+		}
+	}
+	return "список"
+}
+
+func (c *candidate) transportLabel() string {
+	if c.parent != nil {
+		c = c.parent
+	}
+	name := "tcp"
+	if c.Protocol == "hysteria2" || c.Protocol == "tuic" {
+		name = "quic"
+	}
+	tr, _ := c.options["transport"].(fields)
+	switch tr["type"] {
+	case "ws", "httpupgrade", "http", "grpc":
+		name = tr["type"].(string)
+	}
+	if opts, _ := c.options["tls"].(fields); opts != nil {
+		if opts["reality"] != nil {
+			name += "/Reality"
+		} else {
+			name += "/TLS"
+		}
+	}
+	return name
+}
+
+func (c *candidate) logID() string {
+	return idOf("journal:" + c.ID)[:10]
+}
+
 func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time.Duration, ok, paused bool) {
-	if g.cfg.Dir == "" || c.Protocol == "tor" || g.cfg.Preview {
+	if g.cfg.Dir == "" || c.Protocol == "tor" {
 		return
 	}
 	protocol := c.Protocol
@@ -60,23 +184,55 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	state := "отказ"
 	if paused {
 		state = "Перепроверка · пауза после обрыва"
-	} else if c.uncertain {
+	} else if c.uncertain && !ok {
 		state = "Перепроверка · " + c.problem
+		if c.recheck {
+			state += " · повтор завершён без подтверждения"
+		}
 	} else if ok {
 		state = "работает"
-		if c.Country == "" {
+		if validCode(c.Country) {
+			state += " · " + c.Country
+		} else {
 			state += " без страны"
 		}
+		if c.MS > 0 {
+			state += fmt.Sprintf(" · %d мс", c.MS)
+		}
+		if !g.cfg.Preview && !g.eligible(c) {
+			if g.cfg.Country != "" && !strings.EqualFold(c.Country, g.cfg.Country) {
+				state += " · не совпадает с выбранной страной"
+			} else {
+				state += " · ограничение выбора"
+			}
+		}
+	} else if c.problem != "" && total != 0 {
+		state += " · " + c.problem
 	} else if c.details == "" {
 		state += " при подготовке"
 	}
+	attempt := "первая проверка"
 	if c.recheck {
-		state = "повтор · " + state
+		attempt = "повтор"
 	}
-	line := fmt.Sprintf("%s #%d %d/%d %s %s %dмс%s\n", time.Now().Format(time.RFC3339), pass, checked, total, protocol, state, elapsed.Milliseconds(), c.details)
+	mode := "VPN"
+	if g.cfg.Preview {
+		mode = "до подключения"
+	}
+	position := fmt.Sprintf("обход %d · %d/%d", pass, checked, total)
+	if total == 0 {
+		position = "активный маршрут"
+		attempt = "контроль"
+	}
 	name := "vpn-checks.log"
+	endpoint := c.endpoint()
 	if legacyVPNLog == "1" {
 		name = "switches.log"
+		endpoint = ""
 	}
-	g.appendLog(name, line)
+	// The same opaque alias links a first attempt to its retry even after
+	// a profile is discarded or the list order changes.
+	alias := c.logID()
+	g.appendLog(name, fmt.Sprintf("%s %s · %s · ID %s · %s · %s/%s · %s · %s · %d мс%s%s",
+		time.Now().Format(time.RFC3339Nano), mode, position, alias, checkSource(c.Source), protocol, c.transportLabel(), attempt, state, elapsed.Milliseconds(), c.details, endpoint))
 }

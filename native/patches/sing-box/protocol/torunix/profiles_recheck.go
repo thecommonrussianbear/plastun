@@ -1,13 +1,14 @@
 package torunix
 
 import (
+	"net/netip"
 	"slices"
 	"sort"
 	"time"
 )
 
 // A second attempt belongs to the same sweep. Keep only the immutable link
-// metadata, never reuse a closed outbound or a previously resolved DNS address.
+// metadata. Resolve again and prefer a different public address on retry.
 type recheckEntry struct {
 	at       time.Time
 	original *candidate
@@ -34,9 +35,16 @@ func (q *recheckQueue) take() *candidate {
 	*q = (*q)[1:]
 	c := entry.original
 	_, options := parseServer(c.raw)
+	var previous netip.Addr
+	if host, ok := options["server"].(string); ok && (!c.private || c.Source == "subscription") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			pinned, _ := c.options["server"].(string)
+			previous, _ = netip.ParseAddr(pinned)
+		}
+	}
 	return &candidate{
 		result: result{ID: c.ID, Protocol: c.Protocol, Source: c.Source},
 		raw:    c.raw, options: options, private: c.private, manual: c.manual,
-		origins: c.origins, recheck: true,
+		origins: c.origins, recheck: true, previousAddr: previous,
 	}
 }

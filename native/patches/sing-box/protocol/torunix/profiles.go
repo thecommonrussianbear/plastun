@@ -59,6 +59,8 @@ type candidate struct {
 	problem                               string
 	onVerified                            func(result)
 	previousMS                            int64
+	previousAddr                          netip.Addr
+	originalHost                          string
 	qualityAt                             time.Time
 	users                                 atomic.Int64
 	retired                               atomic.Bool
@@ -209,10 +211,6 @@ func readData(path string, v any) {
 		json.NewDecoder(io.LimitReader(f, 160<<20)).Decode(v)
 	}
 }
-func get(ctx context.Context, d adapter.Outbound, target string, limit int64) string {
-	body, _ := getDiagnostic(ctx, d, target, limit)
-	return body
-}
 
 type httpsDial func(context.Context, string, string) (net.Conn, error)
 
@@ -222,40 +220,45 @@ func outboundDial(d adapter.Outbound) httpsDial {
 	}
 }
 
-func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit int64) (string, string) {
-	return readHTTPS(ctx, outboundDial(d), target, limit, false)
-}
-
 func readHTTPS(ctx context.Context, dial httpsDial, target string, limit int64, feed bool) (string, string) {
+	return new(requestTimes).read(ctx, dial, target, limit, feed)
+}
+func (t *requestTimes) read(ctx context.Context, dial httpsDial, target string, limit int64, feed bool) (string, string) {
+	t.start = time.Now()
 	req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if e != nil || req.URL.Scheme != "https" {
 		return "", "некорректная конфигурация"
 	}
-	var stage atomic.Int32
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { stage.Store(2) }, WroteRequest: func(httptrace.WroteRequestInfo) { stage.Store(3) }}))
-	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := dial(ctx, "tcp", address)
+	req = req.WithContext(httptrace.WithClientTrace(ctx, t.outer()))
+	// A nested WebSocket/HTTP transport can emit its own GotConn and
+	// WroteRequest. Only observe socket events on the inner dial.
+	dialCtx := httptrace.WithClientTrace(ctx, t.inner())
+	// Each probe owns a single-use transport. net/http normally detaches
+	// dial deadlines so other requests could reuse a pending connection.
+	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(dialCtx, "tcp", address)
 		if err == nil {
-			stage.Store(1)
+			t.stamp(&t.dial)
 		}
 		return conn, err
 	}}
 	defer tr.CloseIdleConnections()
 	res, e := tr.RoundTrip(req)
 	if e != nil {
-		phase := stage.Load()
-		if feed && phase == 0 {
+		if feed && t.dial.Load() == 0 {
 			return "", feedDialFailure(e)
 		}
-		return "", [...]string{"туннель ", "TLS ", "запрос ", "заголовки "}[phase] + failureClass(e)
+		return "", t.failure(e)
 	}
 	defer res.Body.Close()
+	t.status = res.StatusCode
 	if res.StatusCode != 200 {
 		return "", "сервис проверки HTTP " + fmt.Sprint(res.StatusCode)
 	}
 	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	t.size = len(b)
 	if e != nil {
-		return "", "чтение " + failureClass(e)
+		return "", "чтение " + probeError(e)
 	}
 	if int64(len(b)) > limit {
 		return "", "ответ превышает лимит"
@@ -266,49 +269,84 @@ func safeIP(a netip.Addr) bool {
 	a = a.Unmap()
 	return a.IsGlobalUnicast() && !a.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a) && !netip.MustParsePrefix("198.18.0.0/15").Contains(a)
 }
+
+// Pin only a public address. DNS can return the same set in a new order,
+// so a retry must compare addresses, not simply use the second entry.
+func probeAddress(ips []netip.Addr, previous netip.Addr) netip.Addr {
+	var fallback netip.Addr
+	for _, ip := range ips {
+		if ip.Zone() != "" || !safeIP(ip) {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip != previous.Unmap() {
+			return ip
+		}
+		fallback = ip
+	}
+	return fallback
+}
+
 func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 	if c.live != nil {
 		return true
 	}
+	c.configureVLESSWebSocket()
 	p := c.options
+	host, _ := p["server"].(string)
+	if host == "" {
+		c.details = " | конфигурация · отсутствует адрес сервера"
+		return false
+	}
+	c.originalHost = host
 	if !c.private || c.Source == "subscription" {
-		host := p["server"].(string)
 		a, e := netip.ParseAddr(host)
 		if e != nil {
+			at := time.Now()
 			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 			if err != nil || len(ips) == 0 {
 				c.uncertain = true
-				c.details = " | DNS"
+				c.details = fmt.Sprintf(" | DNS сервера · %s/%d мс", dnsReason(err), time.Since(at).Milliseconds())
 				c.problem = "DNS"
 				return false
 			}
-			a = ips[0]
+			a = probeAddress(ips, c.previousAddr)
+			c.details = fmt.Sprintf(" | DNS сервера · адресов %d/%d мс", len(ips), time.Since(at).Milliseconds())
 		}
-		if !safeIP(a) {
-			c.details = " | адрес отклонён"
+		if !safeIP(a) || a.Zone() != "" {
+			c.details += " | фильтр адресов · нет допустимого публичного IP"
 			return false
 		}
 		p["server"] = a.String()
+		if e == nil {
+			c.details += " | DNS сервера · указан IP"
+		}
+	} else if _, err := netip.ParseAddr(host); err == nil {
+		c.details += " | DNS сервера · указан IP"
+	} else {
+		c.details += " | DNS сервера · разрешение имени при подключении"
 	}
 	registry := service.FromContext[adapter.OutboundRegistry](g.ctx)
 	opts, ok := registry.CreateOptions(c.Protocol)
 	if !ok {
+		c.details += " | конфигурация · протокол недоступен в этой сборке"
 		return false
 	}
 	b, _ := json.Marshal(p)
 	if json.Unmarshal(b, opts) != nil {
-		c.details = " | параметры"
+		c.details += " | конфигурация · неверные параметры протокола"
 		return false
 	}
 	ob, err := registry.CreateOutbound(g.ctx, g.router, g.logger, "profile-"+c.ID, c.Protocol, opts)
 	if err != nil {
+		c.details += " | создание клиента · " + setupError(err)
 		return false
 	}
 	s := adapter.NewScope(g.ctx, g.logger)
 	if obj, ok := ob.(adapter.Lifecycle); ok {
 		for _, stage := range adapter.ListStartStages {
-			if s.Start(c.ID, obj, stage) != nil {
-				c.details = " | запуск протокола"
+			if err := s.Start(c.ID, obj, stage); err != nil {
+				c.details += " | запуск протокола · " + setupError(err)
 				s.Close()
 				return false
 			}
@@ -343,6 +381,7 @@ func (c *candidate) close() {
 func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 	c.problem = ""
 	c.details = ""
+	c.services = probeMarks{}
 	c.uncertain, c.confirmed, c.slow = false, false, false
 	start := time.Now()
 	if !g.activate(ctx, c) {
@@ -354,7 +393,12 @@ func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 		}
 		return false
 	}
-	c.details = fmt.Sprintf(" | подготовка=%dмс", time.Since(start).Milliseconds())
+	c.details += fmt.Sprintf(" | подготовка=OK/%d мс", time.Since(start).Milliseconds())
+	if c.previousAddr.IsValid() {
+		if addr, _ := c.options["server"].(string); addr != c.previousAddr.String() {
+			c.details += " | другой IP из DNS"
+		}
+	}
 	if c.Protocol != "tor" {
 		return g.cfg.verifyVPN(ctx, c, func(t context.Context, url string, n int64) probeReply {
 			w := candidate{live: c.live}
@@ -395,8 +439,13 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if !g.trace(ctx, c) {
+		c.details = " | лимит профиля=" + timeout.String() + c.details
+		if ctx.Err() == context.DeadlineExceeded {
+			c.details += " | истёк общий лимит проверки " + timeout.String()
+		}
 		return false
 	}
+	c.details = " | лимит профиля=" + timeout.String() + c.details
 	if c.onVerified != nil {
 		c.onVerified(c.result)
 	}
@@ -407,6 +456,7 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 		}
 	}
 	if time.Since(c.qualityAt) >= 5*time.Minute {
+		c.details += " | замер скорости · 3 загрузки по 57609 Б"
 		c.qualityAt = time.Now()
 		c.SpeedKbps, c.Stability = 0, 0
 		var times []int64
@@ -429,6 +479,9 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
 			c.SpeedKbps = size * 8 / times[1]
 			c.Stability = 100 * times[0] / times[2]
+			c.details += fmt.Sprintf(" | %d кбит/с · стабильность %d%%", c.SpeedKbps, c.Stability)
+		} else {
+			c.details += fmt.Sprintf(" | скорость не измерена · полных загрузок %d/3", len(times))
 		}
 	}
 	if c.SpeedKbps > 0 {
@@ -677,6 +730,7 @@ func (g *profiles) logVPN(line string) {
 func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	g.mu.Lock()
 	old := g.active
+	traffic := g.traffic
 	g.active = c
 	if old != nil && c == nil && g.firstRoute == nil {
 		// Bound new dials during recovery just like the initial connection.
@@ -697,6 +751,9 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 		if len(cause) > 0 {
 			reason = cause[0]
 		}
+		if reason == "массовые обрывы трафика" {
+			reason += fmt.Sprintf(" · обрывов %d · с данными %d · окно до 10 с", traffic.failed, traffic.received)
+		}
 		describe := func(x *candidate) string {
 			if x == nil {
 				return "нет маршрута"
@@ -705,7 +762,7 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 			if x.SpeedKbps > 0 {
 				speed = fmt.Sprintf("%d кбит/с", x.SpeedKbps)
 			}
-			return fmt.Sprintf("%s %s %s %d мс", x.Protocol, x.Country, speed, x.MS)
+			return fmt.Sprintf("%s %s %s %d мс · ID %s", x.Protocol, x.Country, speed, x.MS, x.logID())
 		}
 		line := fmt.Sprintf("%s VPN %s: %s → %s", time.Now().Format(time.RFC3339), reason, describe(old), describe(c))
 		g.logVPN(line)
@@ -909,14 +966,7 @@ func (g *profiles) readStarter() {
 	}
 }
 func (g *profiles) runRanking(ctx context.Context, measure, trace func(context.Context, *candidate) bool) {
-	var lists <-chan listResult
-	// Watching previews can start with the local candidates while individual
-	// sources arrive, just like an active connection.
-	if trace != nil && (!g.cfg.Preview || g.cfg.Watch) {
-		sources, _ := g.sources()
-		lists = g.fetchLists(ctx, sources)
-	}
-	g.scan(ctx, measure, trace, lists, 0)
+	g.scan(ctx, measure, trace, nil, 0)
 }
 func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context, *candidate) bool, lists <-chan listResult, firstOnly int) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -1010,6 +1060,12 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		g.excluded = map[string]bool{}
 	}
 	g.readStarter()
+	// Stream fresh downloads and any one-hop public lists through the same
+	// addFeed path, preserving local candidates and the current policy.
+	var previewStarted time.Time
+	if lists == nil && firstOnly == 0 && trace != nil && (!preview || g.cfg.Watch) {
+		lists, previewStarted = g.startupLists(ctx)
+	}
 	if lists != nil || firstOnly > 0 {
 		refreshAt = time.Now().Add(g.refreshDelay())
 	}
@@ -1070,11 +1126,21 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		}
 		healthAt = time.Now().Add(period)
 		old := g.active
+		at := time.Now()
 		ok := !burst && measure(ctx, old)
+		if !burst && ctx.Err() == nil {
+			g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
+		}
 		// A failed IP lookup alone does not mean the tunnel stopped working.
 		if !burst && !ok && !old.confirmed && !old.uncertain && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
 			score := old.Score
-			ok = trace(ctx, old)
+			at = time.Now()
+			t, cancel := context.WithTimeout(ctx, 9*time.Second)
+			ok = trace(t, old)
+			cancel()
+			if ctx.Err() == nil {
+				g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
+			}
 			old.Score = score
 		}
 		burst = burst || g.broken.Load()
@@ -1087,8 +1153,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if !burst && !ok && !old.confirmed && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
 				old.live != nil && g.failures.Load() < 3 && g.eligible(old) {
 				t, cancel := context.WithTimeout(ctx, 5*time.Second)
-				body := get(t, old.live, sampleURL, 57609)
+				at = time.Now()
+				old.details = " | резервная проверка действующего маршрута"
+				body, _ := old.check(t, sampleURL, 57609)
 				cancel()
+				if ctx.Err() == nil {
+					g.logCheck(old, 0, 0, 0, time.Since(at), len(body) == 57609, false)
+				}
 				if len(body) == 57609 {
 					g.failures.Store(0)
 					return
@@ -1161,7 +1232,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 	}
 	for ctx.Err() == nil {
 		now := time.Now()
-		if os.Remove(g.path("refresh")) == nil {
+		if lists == nil && os.Remove(g.path("refresh")) == nil {
 			g.logUpdate("Списки VPN · запрошено внеплановое обновление")
 			refreshAt = time.Time{}
 		}
@@ -1218,7 +1289,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		rows := []result{}
 		pass++
 		if len(pool) > 0 {
-			g.logUpdate(fmt.Sprintf("VPN · обход %d · в очереди на старте %d · адресов из комплекта %d · сохранено ранее %d", pass, len(pool), len(g.starters), len(g.retained)))
+			g.logUpdate(fmt.Sprintf("VPN · обход %d · в очереди на старте %d · адресов из комплекта %d · сохранено ранее %d · подробности в разделе «Проверки VPN»", pass, len(pool), len(g.starters), len(g.retained)))
 		}
 		// Cached measurements are display-only. Never dial an unverified cached row.
 		pending := map[string]result{}
@@ -1266,12 +1337,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		lastLog := time.Time{}
 		nextSummary := time.Now().Add(time.Minute)
 		counters := func(n int) fields {
-			return fields{"Preview": preview, "PublicLoaded": publicLoaded, "PublicQueued": publicQueued, "Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
+			return fields{"Preview": preview, "PublicLoaded": publicLoaded, "PublicQueued": publicQueued, "Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "RecheckQueued": len(retries), "RecheckRunning": retrying, "RecheckUnresolved": max(0, unstable-len(retries)-retrying), "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
 		}
 		progress := func(n int) {
 			saveData(g.path("progress.json"), counters(n))
 			if (n < len(pool) || !rechecksDone()) && !time.Now().Before(nextSummary) {
 				g.logUpdate(fmt.Sprintf("VPN · обход %d · проверено %d/%d · работают %d · Перепроверка %d · повторно проверено %d, из них заработали %d", pass, n, len(pool), passed, unstable, retried, recovered))
+				g.logUpdate(fmt.Sprintf("VPN · обход %d · в очереди повтора %d · повторяются сейчас %d · без результата после повтора %d", pass, len(retries), retrying, max(0, unstable-len(retries)-retrying)))
 				g.logIssues(pass, issues)
 				g.logServices(pass, services)
 				nextSummary = time.Now().Add(5 * time.Minute)
@@ -1460,6 +1532,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		endFeeds := func() {
 			lists = nil
 			refreshAt = time.Now().Add(g.refreshDelay())
+			if !previewStarted.IsZero() {
+				refreshAt = previewStarted.Add(g.refreshDelay())
+			}
 			if sources, _ := g.sources(); len(sources) > 0 {
 				g.logUpdate(fmt.Sprintf("Списки VPN · всего на проверку %d · из публичных списков %d · принято публичных источников %d · следующее обновление в %s", len(pool), publicQueued, publicLoaded, refreshAt.Format("15:04:05")))
 			}

@@ -669,7 +669,7 @@ jobs:
         env:
           PYTHONPATH: ..
         run: |
-          python -m unittest -v test_profiles.ProfileTests.test_country_filter_keeps_recent_measurements_only test_profiles.ProfileTests.test_empty_cache_preview_and_connection_use_same_starter test_profiles.ProfileTests.test_search_by_code_and_russian_name test_profiles.ProfileTests.test_profile_progress_before_first_route
+          python -m unittest -v test_profiles.ProfileTests.test_country_filter_keeps_recent_measurements_only test_profiles.ProfileTests.test_empty_cache_preview_and_connection_use_same_starter test_profiles.ProfileTests.test_search_by_code_and_russian_name test_profiles.ProfileTests.test_profile_progress_before_first_route test_plastun_logs.LogTests.test_vpn_checks_local_filter_and_safe_copy_across_rotation test_plastun_logs.LogTests.test_protected_vpn_checks_are_separate_and_expire
       - name: Exercise desktop controls
         if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: desktop

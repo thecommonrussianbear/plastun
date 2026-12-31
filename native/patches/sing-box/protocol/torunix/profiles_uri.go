@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type fields = map[string]any
@@ -24,6 +26,59 @@ func decode64(s string) string {
 	return ""
 }
 func canonical(raw string) string { s, _, _ := strings.Cut(raw, "#"); return strings.TrimSpace(s) }
+
+// Apply share-link conventions only at dial time. Changing the fields used
+// for the profile ID would invalidate existing pins, blocks and private IDs.
+func (c *candidate) configureVLESSWebSocket() {
+	tr, _ := c.options["transport"].(fields)
+	if c.Protocol != "vless" || tr["type"] != "ws" {
+		return
+	}
+	tls, _ := c.options["tls"].(fields)
+	if u, err := url.Parse(c.raw); err == nil && tls != nil {
+		q := u.Query()
+		host := q.Get("host")
+		if q.Get("sni") == "" && q.Get("serverName") == "" && len(q["host"]) == 1 &&
+			strings.Contains(strings.TrimSuffix(host, "."), ".") && !strings.Contains(host, "_") && M.IsDomainName(host) {
+			tls["server_name"] = strings.TrimSuffix(host, ".")
+		}
+	}
+
+	// ed is a decimal early-data limit inside the decoded WS path. Avoid
+	// unescaping, normalising or reordering the other query parameters.
+	path, _ := tr["path"].(string)
+	base, query, ok := strings.Cut(path, "?")
+	if !ok || tr["max_early_data"] != nil {
+		return
+	}
+	params := strings.Split(query, "&")
+	index, size := -1, 0
+	for i, param := range params {
+		value, found := strings.CutPrefix(param, "ed=")
+		if !found {
+			continue
+		}
+		n, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || len(value) > 5 || index != -1 {
+			return
+		}
+		index, size = i, int(n)
+	}
+	if index == -1 {
+		return
+	}
+	if base == "" {
+		base = "/"
+	}
+	params = append(params[:index], params[index+1:]...)
+	if len(params) > 0 {
+		base += "?" + strings.Join(params, "&")
+	}
+	tr["path"] = base
+	tr["max_early_data"] = size
+	tr["early_data_header_name"] = "Sec-WebSocket-Protocol"
+}
+
 func parseServer(raw string) (string, fields) {
 	raw = canonical(raw)
 	vm := strings.HasPrefix(raw, "vmess://")

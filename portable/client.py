@@ -558,6 +558,7 @@ def terminal(screen, app,profiles):
     selected = curses.A_REVERSE | curses.A_BOLD
     tab, offset = 0, 0
     state, lines = {}, ["Журнал пока пуст"]
+    checks = False
     next_disk_read = 0.0
     page = None
     settings_ui.enable_mouse()
@@ -638,9 +639,15 @@ def terminal(screen, app,profiles):
         elif tab in (2, 4):
             now = time.monotonic()
             if now >= next_disk_read:
-                lines = log_tail(DATA / "journal.log") if tab == 2 else profiles.updates() or ["За последние 12 часов обновлений нет"]
+                if tab == 2:
+                    lines = log_tail(DATA / "journal.log")
+                elif checks:
+                    lines = ["Проверки VPN скрыты в строгом режиме"] if effective.get("strict_privacy") else profiles.vpn_checks() or ["Проверок VPN пока нет"]
+                else:
+                    lines = profiles.updates() or ["За последние 12 часов обновлений нет"]
                 next_disk_read = now + 1
-            put(5, ("Обновления" if tab == 4 else "Журнал") + " · последние 12 часов", colors[0])
+            title = "Проверки VPN" if checks else "Обновления" if tab == 4 else "Журнал"
+            put(5, title + " · последние 12 часов", colors[0])
             count = max(1, height - 10)
             visible = settings_ui.wrap_updates(tuple(lines), width) if tab == 4 else lines
             offset = min(offset, max(0, len(visible) - count))
@@ -653,6 +660,8 @@ def terminal(screen, app,profiles):
             put(height - 4, profiles.message or app.message, colors[0])
             hint=(settings_ui.network_keys(bool(app.children),width-4) if tab==0 else
                   "U Скачать · E Зеркала · M Режим" if tab==1 else "↑/↓ Листать · End В конец")
+            if tab == 4:
+                hint = ("K Обновления" if checks else "K Проверки VPN") + " · " + hint
             put(height - 2,hint)
         put(height - 1,"[1–5] Разделы  [Q] Выход",colors[1])
         screen.refresh()
@@ -673,6 +682,10 @@ def terminal(screen, app,profiles):
                 return
             if ord("1") <= key <= ord("5"):
                 tab, offset = key - ord("1"), 0
+                checks = False
+                next_disk_read = 0.0
+            elif tab == 4 and key in (ord("k"), ord("K")):
+                checks, offset = not checks, 0
                 next_disk_read = 0.0
             elif key in (10, 13) and tab == 0:
                 if app.children or app.reconnect_at is not None:

@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,8 +27,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -44,6 +48,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -561,7 +566,8 @@ private fun ResourcesScreen(status: CoreStatus) {
 // ---------------------------------------------------------------- log
 
 private enum class LogKind(val label: String) {
-    TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD"), UPDATES("Обновления")
+    CHECKS("Проверки VPN"), UPDATES("Обновления"),
+    TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD")
 }
 
 @Composable
@@ -572,14 +578,15 @@ private fun LogScreen() {
     var kind by rememberSaveable { mutableStateOf(LogKind.TOR) }
     var text by remember(kind) { mutableStateOf("") }
     LaunchedEffect(kind) {
+        val file = when (kind) {
+            LogKind.CHECKS -> return@LaunchedEffect
+            LogKind.TOR -> paths.torLog
+            LogKind.DAEMON -> paths.torDaemonLog
+            LogKind.SINGBOX -> paths.singBoxLog
+            LogKind.PT -> File(paths.lyrebirdState, "lyrebird.log")
+            LogKind.UPDATES -> null
+        }
         while (true) {
-            val file = when (kind) {
-                LogKind.TOR -> paths.torLog
-                LogKind.DAEMON -> paths.torDaemonLog
-                LogKind.SINGBOX -> paths.singBoxLog
-                LogKind.PT -> File(paths.lyrebirdState, "lyrebird.log")
-                LogKind.UPDATES -> null
-            }
             text = withContext(Dispatchers.IO) {
                 runCatching {
                     val lines = if (file == null) LogTail.updates(paths, 400) else LogTail.lines(file, 150)
@@ -596,22 +603,34 @@ private fun LogScreen() {
     LaunchedEffect(scroll.isScrollInProgress) {
         if (!scroll.isScrollInProgress) followEnd = scroll.value >= scroll.maxValue - 32
     }
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        for (group in LogKind.entries.chunked(3)) {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (group in listOf(LogKind.entries.take(2), LogKind.entries.drop(2))) {
+            val primary = LogKind.CHECKS in group
+            Row(
+                if (primary) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 for (k in group) {
                     val selected = k == kind
                     Box(
-                        Modifier
+                        (if (primary) Modifier.weight(1f) else Modifier)
                             .border(2.dp, if (selected) Px.Green else Px.Border)
                             .background(if (selected) Px.Green else Px.Bg)
                             .clickable { kind = k; followEnd = true }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 6.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(k.label, style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
+                        Text(k.label, textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
                     }
                 }
             }
+        }
+        if (kind == LogKind.CHECKS) {
+            if (remember(paths) { Options(paths).strictPrivacy }) {
+                Text("Проверки VPN скрыты в строгом режиме", style = MaterialTheme.typography.bodyMedium)
+            } else VpnCheckLog(paths)
+            return@Column
         }
         Box(
             Modifier
@@ -641,17 +660,6 @@ private fun LogScreen() {
                 }
             }, Modifier.fillMaxWidth())
         } else {
-            PixelButton("Копировать проверки VPN", {
-                val rows = listOf("vpn-checks.log.1", "vpn-checks.log").flatMap { name ->
-                    runCatching { LogTail.lines(File(paths.singBox, "profiles/$name"), 50) }.getOrDefault(emptyList())
-                }.takeLast(50)
-                if (rows.isEmpty()) Toast.makeText(context, "Пока нет проверок. Запустите VPN.", Toast.LENGTH_SHORT).show()
-                else {
-                    val report = "Plastun " + BuildConfig.VERSION_NAME + " · Android API " + Build.VERSION.SDK_INT + " · VPN\n" + rows.joinToString("\n")
-                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun VPN", report))
-                    Toast.makeText(context, "Скопировано проверок VPN: " + rows.size, Toast.LENGTH_SHORT).show()
-                }
-            }, Modifier.fillMaxWidth())
             PixelButton("Копировать журнал", { scope.launch { copyLogs(context, paths) } }, Modifier.fillMaxWidth())
         }
     }
@@ -659,9 +667,71 @@ private fun LogScreen() {
 
 private val Color0 = androidx.compose.ui.graphics.Color(0xFF000000)
 
+@Composable
+private fun ColumnScope.VpnCheckLog(paths: Paths) {
+    val context = LocalContext.current
+    // Hostnames and the user's filter should not be persisted in the activity state.
+    var query by remember { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<String>?>(null) }
+    LaunchedEffect(paths) {
+        while (true) {
+            rows = withContext(Dispatchers.IO) { LogTail.vpnChecks(paths.singBox.resolve("profiles")) }
+            delay(2_000)
+        }
+    }
+    val matches = remember(rows, query) { LogTail.matchingChecks(rows.orEmpty(), query) }
+    BasicTextField(
+        value = query,
+        onValueChange = { query = it.take(250) },
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Px.Text),
+        cursorBrush = SolidColor(Px.Green),
+        modifier = Modifier.fillMaxWidth().border(2.dp, Px.Border).padding(10.dp),
+        decorationBox = { inner ->
+            if (query.isEmpty()) Text("Поиск по ID, адресу или причине", style = MaterialTheme.typography.bodyMedium)
+            inner()
+        },
+    )
+    val list = rememberLazyListState()
+    LaunchedEffect(query) { list.scrollToItem(0) }
+    val frame = Modifier.fillMaxWidth().weight(1f).border(2.dp, Px.Border).background(Color0)
+    if (matches.isEmpty()) {
+        Box(frame.padding(10.dp)) {
+            Text(when {
+                rows == null -> "Загрузка проверок…"
+                rows.isNullOrEmpty() -> "Проверок пока нет. Выберите VPN для фоновой проверки или нажмите «Подключить»."
+                else -> "Совпадений нет. Измените фильтр."
+            }, style = MaterialTheme.typography.bodyMedium)
+        }
+    } else {
+        LazyColumn(frame, state = list, reverseLayout = true) {
+            items(matches.size) { index ->
+                val line = matches[matches.lastIndex - index]
+                val address = line.substringAfter(LogTail.VPN_ENDPOINT, "")
+                val detail = line.substringBefore(LogTail.VPN_ENDPOINT).replace(" | ", "\n")
+                Column(Modifier.fillMaxWidth().padding(8.dp)) {
+                    if (address.isNotEmpty()) Text(address,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Green))
+                    Text(detail, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Text))
+                }
+            }
+        }
+    }
+    Text("В копию попадут последние ${minOf(50, matches.size)} из ${matches.size} · без адресов VPN",
+        style = MaterialTheme.typography.bodySmall)
+    PixelButton("Копировать проверки VPN", {
+        val safe = LogTail.safeCheckRows(matches)
+        val report = "Plastun ${BuildConfig.VERSION_NAME} · Android API ${Build.VERSION.SDK_INT} · VPN\n" + safe.joinToString("\n")
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun VPN", report))
+        Toast.makeText(context, "Скопировано без адресов · ${safe.size}", Toast.LENGTH_SHORT).show()
+    }, Modifier.fillMaxWidth(), enabled = matches.isNotEmpty())
+}
+
 private suspend fun copyLogs(context: Context, paths: Paths) {
     fun tail(file: File, n: Int, filter: (String) -> Boolean = { true }) =
-        runCatching { LogTail.lines(file, 5_000).filter(filter).takeLast(n).joinToString("\n") }.getOrDefault("нет")
+        runCatching {
+            LogTail.lines(file, 5_000).filter(filter).takeLast(n).joinToString("\n") { it.substringBefore(LogTail.VPN_ENDPOINT) }
+        }.getOrDefault("нет")
     val text = withContext(Dispatchers.IO) {
         buildString {
             appendLine("Plastun ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
