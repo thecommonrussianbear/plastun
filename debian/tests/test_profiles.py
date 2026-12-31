@@ -10,6 +10,12 @@ import resources
 
 
 class ProfileTests(unittest.TestCase):
+    def test_limited_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/"route.json").write_text(json.dumps(dict(Protocol="vmess",Limited=True,Country="US",MS=3878,IP="192.0.2.1")))
+            self.assertTrue(resources.profile_status(folder).startswith("Ограниченное соединение · VMESS"))
+
     def test_country_filter_keeps_recent_measurements_only(self):
         from test_run import run
         from contextlib import nullcontext

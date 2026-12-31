@@ -33,7 +33,9 @@ data class StatusView(
                 "TOR ${s.torBootstrap}%", Lamp.BUSY, Action.STOP, "Отменить", "Tor ${s.torBootstrap}%",
                 "Tor ${s.torBootstrap}%: ${s.torSummary}".trimEnd(':', ' '),
             )
-            CorePhase.CONNECTED -> if(s.profileMode!="tor") StatusView(
+            CorePhase.CONNECTED -> if (s.profileMode != "tor" && s.torSummary.startsWith("Ограниченное соединение")) StatusView(
+                "ОГРАНИЧЕНО", Lamp.BUSY, Action.STOP, "Отключить", "Ограниченное соединение", s.torSummary
+            ) else if(s.profileMode!="tor") StatusView(
                 "ПОДКЛЮЧЕНО",Lamp.OK,Action.STOP,"Отключить",s.torSummary.substringBefore(" мс").take(35),s.torSummary
             ) else StatusView("ПОДКЛЮЧЕНО", Lamp.OK, Action.STOP, "Отключить", "Tor", "Подключено")
             CorePhase.STOPPING -> StatusView("ОСТАНОВКА", Lamp.BUSY, Action.NONE, "Отключение…", "Остановка", "Отключение…")

@@ -422,7 +422,7 @@ def run(app,folder,binary,hidden=False):
             text=resources.profile_status(folder) if using_vpn else app.exit_label
             if using_vpn:
                 text=text.replace(" · Проверено ","\nПроверено ").replace(" · Без страны · ","\nБез страны · ")
-            ready=" | IP " in text if using_vpn else text and text!="Подключение…" and not text.startswith("Проверка")
+            ready=(" | IP " in text and not text.startswith("Ограниченное соединение")) if using_vpn else text and text!="Подключение…" and not text.startswith("Проверка")
             state.set((("Подключено · "+text) if ready else (text if using_vpn else "Подключение…")) if active else "Отключено")
             if preview.url:
                 url=preview.url

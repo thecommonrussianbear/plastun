@@ -277,9 +277,10 @@ def profile_status(folder):
             if row.get("Recovering"):
                 return "Восстановление соединения"+profile_progress(folder,True)
             return profile_progress(folder)
+        prefix="Ограниченное соединение · " if row.get("Limited") else ""
         if not row.get("IP"):
-            return f"{row['Protocol'].upper()} | IP уточняется…" + profile_progress(folder,True)
-        return f"{row['Protocol'].upper()} · {row['Country'] or 'Без страны'} · {row['MS']} мс | IP {row['IP']}" + profile_progress(folder,True)
+            return prefix+f"{row['Protocol'].upper()} | IP уточняется…" + profile_progress(folder,True)
+        return prefix+f"{row['Protocol'].upper()} · {row['Country'] or 'Без страны'} · {row['MS']} мс | IP {row['IP']}" + profile_progress(folder,True)
     except (OSError,ValueError,KeyError,AttributeError):
         return profile_progress(folder)
 

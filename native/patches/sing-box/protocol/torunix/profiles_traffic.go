@@ -29,6 +29,7 @@ type trafficWindow struct {
 type deliveryClock struct {
 	start time.Time
 	last  atomic.Int64
+	bulk  atomic.Int64
 }
 
 func (d *deliveryClock) received() {
@@ -135,6 +136,7 @@ func (g *profiles) observe(c *candidate, host string, success bool) {
 type observedConn struct {
 	*poolConn
 	delivery *deliveryClock
+	bytes    atomic.Int64
 	first    sync.Once
 	report   func(bool)
 }
@@ -143,6 +145,10 @@ func (c *observedConn) Read(b []byte) (int, error) {
 	n, err := c.poolConn.Read(b)
 	if n > 0 {
 		c.delivery.received()
+		if c.delivery != nil && c.bytes.Add(int64(n)) >= 16384 {
+			c.bytes.Store(0)
+			c.delivery.bulk.Store(time.Since(c.delivery.start).Nanoseconds() + 1)
+		}
 		c.first.Do(func() { c.report(true) })
 	} else if streamEnded(err) {
 		c.first.Do(func() { c.report(false) })

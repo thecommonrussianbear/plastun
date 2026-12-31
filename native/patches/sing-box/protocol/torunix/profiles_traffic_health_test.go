@@ -18,6 +18,8 @@ import (
 // After admission, every monitoring origin disappears. A real application
 // exchange still succeeds. Losing the peer itself must still force failover.
 func TestVPNActiveProbeOutage(t *testing.T) {
+	t.Run("limited transfer", TestVPNLimitedTransfer)
+	t.Run("slow download", TestVPNDownloadDeadline)
 	t.Run("network handoff", TestVPNNetworkRatings)
 	t.Run("network selection", TestVPNNetworkCountry)
 	t.Run("application traffic", checkVPNActiveTrafficEvidence)
@@ -66,7 +68,9 @@ func TestVPNActiveProbeOutage(t *testing.T) {
 				}
 			}
 			exchange(10)
+			g.mu.RLock()
 			active := g.active
+			g.mu.RUnlock()
 			for _, fresh := range []bool{true, false} {
 				time.Sleep(21 * time.Second)
 				synctest.Wait()

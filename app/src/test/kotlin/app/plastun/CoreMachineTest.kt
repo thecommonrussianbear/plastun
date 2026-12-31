@@ -19,6 +19,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreMachineTest {
+    @org.junit.Test fun limitedVpnRemainsStoppable() {
+        val view = StatusView.of(CoreStatus(CorePhase.CONNECTED, profileMode="auto", torSummary="Ограниченное соединение · VMESS"))
+        assertEquals("ОГРАНИЧЕНО", view.title)
+        assertEquals(StatusView.Action.STOP, view.action)
+    }
+
     @Test fun routeRecoveryKeepsTunnel(){
         val status=CoreStatus(CONNECTING,profileMode="auto",torSummary="Восстановление соединения")
         assertTrue(status.phase.vpnUp)

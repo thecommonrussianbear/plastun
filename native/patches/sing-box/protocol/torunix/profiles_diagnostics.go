@@ -247,8 +247,22 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 		started = time.Now().Add(-elapsed)
 	}
 	extra := " | начало проверки " + started.Format(time.RFC3339Nano)
+	if c.ServerFamily != "" {
+		extra += " | до сервера " + c.ServerFamily
+	}
+	if c.previousAddr.IsValid() {
+		extra += " · ранее " + family(c.previousAddr)
+	}
+	if ok {
+		if a, e := netip.ParseAddr(c.IP); e == nil {
+			extra += " | выход " + family(a)
+		}
+	}
 	if !ok && c.uncertain {
 		extra += " | причина недоступности не установлена"
+	}
+	if c.Limited {
+		extra += " | ограниченное соединение · проверка передачи данных"
 	}
 	if ok && c.SpeedKbps == 0 {
 		extra += " | результат замера скорости отсутствует"
@@ -265,7 +279,9 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 		} else {
 			extra += fmt.Sprintf(" · оценка %d → %d", current.Score, c.Score)
 		}
-		if g.shouldSwitch(c, current) {
+		if current.Limited && !g.useful(current) && (current.SpeedKbps == 0 || c.SpeedKbps == 0) {
+			extra += fmt.Sprintf(" · ограниченное соединение · стабильность %d → %d · смена %t", current.Stability, c.Stability, g.shouldSwitch(c, current))
+		} else if g.shouldSwitch(c, current) {
 			extra += " · проходит порог 10%"
 		} else {
 			extra += " · нет подтверждённого преимущества от 10%"

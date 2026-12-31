@@ -307,7 +307,15 @@ func (c *candidate) measureSpeed(ctx context.Context, eco bool, fetch probeReque
 		times := make([]int64, 0, 3)
 		for len(times) < 3 && ctx.Err() == nil {
 			budget := min(3*time.Second, max(1500*time.Millisecond, time.Duration(c.MS*2+500)*time.Millisecond))
-			t, cancel := context.WithTimeout(ctx, budget)
+			var t context.Context
+			var cancel context.CancelFunc
+			if c.Protocol == "tor" {
+				t, cancel = context.WithTimeout(ctx, budget)
+			} else {
+				budget = max(budget, min(5500*time.Millisecond, time.Duration(c.MS+1000)*time.Millisecond))
+				t, cancel = downloadContext(ctx, budget)
+				c.details += fmt.Sprintf(" | до заголовков %d мс · чтение до 5000 мс", budget.Milliseconds())
+			}
 			c.details += fmt.Sprintf(" | загрузка %d/3", len(times)+1)
 			reply := fetch(t, s.url, s.size)
 			late := t.Err() != nil
@@ -327,6 +335,9 @@ func (c *candidate) measureSpeed(ctx context.Context, eco bool, fetch probeReque
 				break
 			}
 			c.speedOK[i]++
+			if c.Protocol != "tor" && s.size >= 16384 {
+				c.bulkAt = time.Now()
+			}
 			times = append(times, max(int64(1), reply.ms))
 		}
 		if len(times) == 3 {

@@ -45,7 +45,9 @@ type ProfileOptions struct {
 	Interval int      `json:"interval,omitempty"`
 }
 type result struct {
-	Recovering                        bool `json:",omitempty"`
+	ServerFamily                      string `json:",omitempty"`
+	Limited                           bool   `json:",omitempty"`
+	Recovering                        bool   `json:",omitempty"`
 	ID, Protocol, Country, IP, Source string
 	SpeedKbps, Stability              int64
 	MS, Score                         int64
@@ -64,9 +66,10 @@ type candidate struct {
 	problem                               string
 	onVerified                            func(result)
 	previousMS                            int64
+	preferredFamily                       string
 	previousAddr                          netip.Addr
 	originalHost                          string
-	qualityAt                             time.Time
+	qualityAt, bulkAt                     time.Time
 	users                                 atomic.Int64
 	retired                               atomic.Bool
 	once                                  sync.Once
@@ -261,6 +264,9 @@ func (t *requestTimes) read(ctx context.Context, dial httpsDial, target string, 
 		return "", t.failure(e)
 	}
 	defer res.Body.Close()
+	if !beginDownloadBody(ctx) {
+		return "", "таймаут заголовков"
+	}
 	t.status = res.StatusCode
 	if res.StatusCode != 200 {
 		return "", "сервис проверки HTTP " + fmt.Sprint(res.StatusCode)
@@ -283,16 +289,38 @@ func safeIP(a netip.Addr) bool {
 // Pin only a public address. DNS can return the same set in a new order,
 // so a retry must compare addresses, not simply use the second entry.
 func probeAddress(ips []netip.Addr, previous netip.Addr) netip.Addr {
-	var fallback netip.Addr
+	return selectFamily(ips, previous, "")
+}
+func family(a netip.Addr) string {
+	if a.Unmap().Is4() {
+		return "IPv4"
+	}
+	if a.Is6() {
+		return "IPv6"
+	}
+	return ""
+}
+func selectFamily(ips []netip.Addr, previous netip.Addr, preferred string) netip.Addr {
+	var fallback, other netip.Addr
+	previous = previous.Unmap()
 	for _, ip := range ips {
 		if ip.Zone() != "" || !safeIP(ip) {
 			continue
 		}
 		ip = ip.Unmap()
-		if ip != previous.Unmap() {
+		if ip == previous {
+			fallback = ip
+			continue
+		}
+		if previous.IsValid() && ip.Is4() != previous.Is4() || !previous.IsValid() && (preferred == "" || preferred == family(ip)) {
 			return ip
 		}
-		fallback = ip
+		if !other.IsValid() {
+			other = ip
+		}
+	}
+	if other.IsValid() {
+		return other
 	}
 	return fallback
 }
@@ -320,7 +348,7 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 				c.problem = "DNS"
 				return false
 			}
-			a = probeAddress(ips, c.previousAddr)
+			a = selectFamily(ips, c.previousAddr, c.preferredFamily)
 			c.details = fmt.Sprintf(" | DNS сервера · адресов %d/%d мс", len(ips), time.Since(at).Milliseconds())
 		}
 		if !safeIP(a) || a.Zone() != "" {
@@ -335,6 +363,11 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 		c.details += " | DNS сервера · указан IP"
 	} else {
 		c.details += " | DNS сервера · разрешение имени при подключении"
+	}
+	if c.Protocol != "tor" {
+		pinned, _ := p["server"].(string)
+		addr, _ := netip.ParseAddr(pinned)
+		c.ServerFamily = family(addr)
 	}
 	registry := service.FromContext[adapter.OutboundRegistry](g.ctx)
 	opts, ok := registry.CreateOptions(c.Protocol)
@@ -441,6 +474,7 @@ func (g *profiles) recordTorTrace(c *candidate, ip string) {
 }
 
 func (g *profiles) probe(ctx context.Context, c *candidate) bool {
+	parent := ctx
 	timeout := 9 * time.Second
 	if c.recheck {
 		timeout = 12 * time.Second
@@ -455,6 +489,9 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 		return false
 	}
 	c.details = " | лимит профиля=" + timeout.String() + c.details
+	if c.Protocol != "tor" {
+		c.Limited = c.SpeedKbps == 0 && time.Since(c.bulkAt) > time.Minute
+	}
 	if c.onVerified != nil {
 		c.onVerified(c.result)
 	}
@@ -465,9 +502,21 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 			c.Score = (ms*3 + past) / 4
 		}
 	}
-	if time.Since(c.qualityAt) >= 5*time.Minute {
+	interval := 5 * time.Minute
+	if c.Protocol != "tor" && c.SpeedKbps == 0 {
+		interval = time.Minute
+	}
+	if time.Since(c.qualityAt) >= interval {
 		c.qualityAt = time.Now()
-		c.measureSpeed(ctx, g.cfg.Strategy == "eco", c.request)
+		if c.Protocol == "tor" {
+			c.measureSpeed(ctx, g.cfg.Strategy == "eco", c.request)
+		} else {
+			quality, stop := context.WithTimeout(parent, 18*time.Second)
+			c.details += " | отдельный лимит замера 18 с"
+			c.measureSpeed(quality, g.cfg.Strategy == "eco", c.request)
+			stop()
+			c.Limited = c.SpeedKbps == 0 && time.Since(c.bulkAt) > time.Minute
+		}
 	} else {
 		c.details += fmt.Sprintf(" | замер скорости отложен · предыдущий %d с назад", int(time.Since(c.qualityAt).Seconds()))
 	}
@@ -732,7 +781,9 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	g.mu.Lock()
 	old := g.active
 	traffic := g.traffic
-	g.active = c
+	if old != c {
+		g.active = c
+	}
 	if old != nil && c == nil && g.firstRoute == nil {
 		// Bound new dials during recovery just like the initial connection.
 		g.firstRoute = make(chan struct{})
@@ -775,6 +826,9 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	var info result
 	if c != nil {
 		info = c.result
+		if c.Protocol != "tor" && g.useful(c) {
+			info.Limited = false
+		}
 	} else if old != nil && len(cause) > 0 {
 		info.Recovering = true
 	}
@@ -796,6 +850,9 @@ func (g *profiles) faster(a, b *candidate) bool {
 }
 
 func (g *profiles) shouldSwitch(next, current *candidate) bool {
+	if current.Limited && current.Protocol != "tor" && next.Protocol != "tor" && current != next && !g.useful(current) && (current.SpeedKbps <= 0 || next.SpeedKbps <= 0) {
+		return next.SpeedKbps > 0 || latencyGain(next, current)
+	}
 	if next == current || !g.faster(next, current) {
 		return false
 	}
@@ -1164,7 +1221,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			// Only a previously admitted VPN can stay online without a fresh
 			// quorum. A failed control service alone is not a broken tunnel.
 			if !ok && g.keepDuringOutage(old) {
+				old.Limited = !g.useful(old)
+				g.selectRoute(old)
+				if old.Limited {
+					old.details += " | ограниченное соединение · проверяем резерв"
+				}
 				g.logCheck(old, 0, 0, 0, time.Since(at), false, false)
+				g.rescue(ctx, old, top, trace)
 				return
 			}
 			g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
@@ -1214,6 +1277,10 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		} else {
 			g.failures.Store(0)
 			g.selectRoute(old)
+			if old.Limited && !g.useful(old) {
+				g.rescue(ctx, old, top, trace)
+				return
+			}
 		}
 		choose()
 	}
@@ -1633,6 +1700,8 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			limit := parallel
 			if trace != nil && !preview && g.cfg.Strategy != "eco" && g.active == nil {
 				limit = width
+			} else if g.active != nil && g.active.Limited && !g.useful(g.active) {
+				limit = max(1, parallel/3)
 			} else if congested {
 				limit = max(1, parallel/2)
 			} else if trace != nil && !preview && g.active != nil && len(top) < 2 && g.cfg.Strategy != "eco" {
@@ -1663,6 +1732,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 				running++
 				c.previousMS = g.previous[c.ID]
+				if !c.recheck && c.Protocol != "tor" {
+					c.preferredFamily = pending[c.ID].ServerFamily
+				}
 				c.congested = congested
 				workers.Add(1)
 				go func(c *candidate) {
@@ -1878,13 +1950,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 				if same {
 					current.result = c.result
-					current.qualityAt = c.qualityAt
+					current.qualityAt, current.bulkAt = c.qualityAt, c.bulkAt
 					g.selectRoute(current)
 					c.close()
 					return
 				}
 				top = append(top, c)
-				if firstOnly > 0 || c.SpeedKbps > 0 || recovering || len(top) > 6 {
+				if firstOnly > 0 || c.SpeedKbps > 0 || g.active != nil && g.active.Limited || recovering || len(top) > 6 {
 					choose()
 				}
 

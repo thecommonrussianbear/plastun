@@ -1221,8 +1221,9 @@ class CoreService : VpnService() {
                 runCatching {
                     val r = org.json.JSONObject(file.readText())
                     if (r.getString("Protocol").isEmpty()) return@runCatching if (r.optBoolean("Recovering")) "RECOVERING" else ""
-                    if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
+                    val routeLabel = if (r.optString("IP").isBlank()) "${r.getString("Protocol").uppercase()} · IP уточняется…"
                     else "${r.getString("Protocol").uppercase()} · ${r.optString("Country").ifBlank { "Страна не определена" }} · ${r.getLong("MS")} мс · ${r.getString("IP")}"
+                    if (r.optBoolean("Limited")) "Ограниченное соединение · $routeLabel" else routeLabel
                 }.getOrNull()
             }
             if (snapshot == null && phase == CorePhase.CONNECTED) {
