@@ -222,6 +222,16 @@ def run(app,folder,binary,hidden=False):
         win.geometry("840x460")
         summary=tk.StringVar()
         ttk.Label(win,textvariable=summary,wraplength=650).pack()
+        def copy_checks():
+            lines=[]
+            for name in ("vpn-checks.log.1","vpn-checks.log"):
+                try: lines.extend((folder/name).read_text(encoding="utf8",errors="replace").splitlines()[-50:])
+                except OSError: pass
+            if lines:
+                root.clipboard_clear()
+                root.clipboard_append("\n".join(lines[-50:]))
+            summary.set("Проверки скопированы" if lines else "Пока нет проверок VPN")
+        ttk.Button(win,text="Копировать проверки VPN",command=copy_checks).pack()
         table=ttk.Frame(win)
         table.pack(fill="both",expand=True)
         box=ttk.Treeview(table,columns=("country","protocol","ms","speed","stability","ip","source"),show="headings")

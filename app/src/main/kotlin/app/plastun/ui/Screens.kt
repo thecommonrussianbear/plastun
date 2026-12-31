@@ -592,6 +592,17 @@ private fun LogScreen() {
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Text),
             )
         }
+        PixelButton("Копировать проверки VPN", {
+            val rows = listOf("vpn-checks.log.1", "vpn-checks.log").flatMap { name ->
+                runCatching { LogTail.lines(File(paths.singBox, "profiles/$name"), 50) }.getOrDefault(emptyList())
+            }.takeLast(50)
+            if (rows.isEmpty()) Toast.makeText(context, "Пока нет проверок. Запустите VPN.", Toast.LENGTH_SHORT).show()
+            else {
+                val report = "Plastun " + BuildConfig.VERSION_NAME + " · Android API " + Build.VERSION.SDK_INT + " · VPN\n" + rows.joinToString("\n")
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun VPN", report))
+                Toast.makeText(context, "Скопировано проверок VPN: " + rows.size, Toast.LENGTH_SHORT).show()
+            }
+        }, Modifier.fillMaxWidth())
         PixelButton("Копировать журнал", { copyLogs(context, paths) }, Modifier.fillMaxWidth())
     }
 }

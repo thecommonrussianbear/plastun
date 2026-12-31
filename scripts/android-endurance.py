@@ -22,9 +22,10 @@ def sample(pid):
         raise RuntimeError("Missing PSS measurement")
     data = json.loads(adb("run-as", PKG, "cat", "files/sing-box/profiles/progress.json"))
     row = {k: data[k] for k in ("Pass", "Checked", "Total", "Working", "Failed", "Countries")}
+    row["Unstable"]=data.get("Unstable",0)
     if any(type(v) is not int or v < 0 for v in row.values()) or not (
             row["Pass"] and row["Checked"] <= row["Total"] and
-            row["Working"] + row["Failed"] == row["Checked"]):
+            row["Working"] + row["Failed"] + row["Unstable"] == row["Checked"]):
         raise RuntimeError("Invalid VPN counters")
     route = json.loads(adb("run-as", PKG, "cat", "files/sing-box/profiles/route.json"))
     protocol = route.get("Protocol")

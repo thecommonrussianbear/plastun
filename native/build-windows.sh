@@ -19,11 +19,8 @@ git -C "$work/sing-box" apply "$patches/registry.patch"
 (
   cd "$work/sing-box"
   go vet -tags "$SING_BOX_TAGS" ./protocol/torunix
-  if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    mkdir -p "$root/work"
-    go test -c -trimpath -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" -o "$root/work/switches.test.exe" ./protocol/torunix
-  fi
-  go test -count=1 -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix
+  mkdir -p "$root/work"
+  go test -v -count=1 -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix | tee "$root/work/torunix.log"
   if [[ ${PLASTUN_TEST_ONLY:-0} == 1 ]]; then exit 0; fi
   go build -trimpath -buildvcs=false -tags "$SING_BOX_TAGS" \
     -ldflags "-checklinkname=0 -s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION#v}" \

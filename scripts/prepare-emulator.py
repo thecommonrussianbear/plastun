@@ -91,8 +91,7 @@ def main():
         image = os.environ["PLASTUN_IMAGE"]
         if not all(re.fullmatch(r"37(?:\.[0-9]+)?", v) for v in (platform, image)):
             raise ValueError("API 37 required")
-    # Also prepare the packages installed by android-emulator-runner so its
-    # own setup has no large downloads left. sdkmanager validates the archives.
+    # Install the tools before creating a fresh virtual device.
     install(root, manager, {
         "platform-tools": ["adb"],
         f"platforms;android-{platform}": ["android.jar"],

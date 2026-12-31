@@ -42,8 +42,16 @@ if [[ ${PLASTUN_COLD_TEST:-false} == true ]]; then
     record mixed_start success
   else
     record mixed_start failure
+    if [[ ${PLASTUN_STRICT:-true} == true ]]; then failed=1; fi
     diagnose_vpn mixed_start
     echo "::warning::Android VPN or Tor HTTPS failed"
+  fi
+  if timeout "$((60 * ${PLASTUN_SOAK:-15} + 120))" python3 scripts/android-endurance.py; then
+    record android_endurance success
+  else
+    record android_endurance failure
+    diagnose_vpn android_endurance
+    echo "::warning::VPN endurance or final HTTPS failed"
   fi
   if timeout 150 bash scripts/android-screen-vpn.sh; then
     record android_screen success
@@ -52,19 +60,12 @@ if [[ ${PLASTUN_COLD_TEST:-false} == true ]]; then
     diagnose_vpn android_screen
     echo "::warning::No verified HTTPS through VPN while screen off"
   fi
-  if timeout "$((60 * ${PLASTUN_SOAK:-15} + 120))" python3 scripts/android-endurance.py &&
-     timeout 150 bash scripts/android-screen-vpn.sh; then
-    record android_endurance success
-  else
-    record android_endurance failure
-    diagnose_vpn android_endurance
-    echo "::warning::VPN endurance or final HTTPS failed"
-  fi
   # The second pass clears both apps again before configuring the outage.
   if timeout 270 python3 scripts/cold-start.py android-offline "$2"; then
     record cold_start success
   else
     record cold_start failure
+    if [[ ${PLASTUN_STRICT:-true} == true ]]; then failed=1; fi
     diagnose_vpn cold_start
     echo "::warning::Android first VPN HTTPS without Tor failed"
   fi

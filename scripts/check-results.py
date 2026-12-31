@@ -27,7 +27,7 @@ LABELS={
     "service_restart":"systemd · запуск, блокировки и восстановление после аварии",
     "tun_restart":"TUN · обмен данными, аварийное завершение и повторный запуск",
     "routing_live":"Передача пакетов · DNS, IPv4/IPv6, блокировка UDP и восстановление",
-    "android_endurance":"VPN в фоне · процесс, память, обход и повторный HTTPS",
+    "android_endurance":"VPN в фоне · процесс, память и обход",
     "android_screen":"HTTPS через VPN с выключенным экраном",
     "resources":"Доступность источников", "signatures":"Состав APK и подписи", "signed":"Ключ релизной подписи",
     "feeds":"Доступность и содержимое публичных списков",
@@ -54,7 +54,7 @@ EXPECTED = {
     "soak-linux": ("endurance",), "soak-windows": ("endurance",),
     "apk": ("signatures", "resources"),
     "deb": ("routing_live", "combinations", "feeds", "scale", "desktop", "quic", "transports", "tor_preview", "resources", "mixed_live"),
-    "windows": ("routing_live","tun_restart","combinations", "feeds", "scale", "desktop", "quic", "transports", "tray", "duplicate", "recovery", "tor_preview", "mixed_live"),
+    "windows": ("routing_live","tun_restart","combinations", "scale", "desktop", "quic", "transports", "tray", "duplicate", "recovery", "tor_preview", "mixed_live"),
     "linux-packages": ("flatpak",),
     "e2e": ANDROID, "android35": ANDROID, "android37": ANDROID,
 }
@@ -64,7 +64,8 @@ COLD = {"systemd": "Linux · TUN", "windows": "Windows · TUN",
         "e2e": "Android 14 · VPN", "android35": "Android 15 · VPN", "android37": "Android 17 · VPN"}
 
 
-def report(jobs, strict, public):
+def report(jobs, strict, public, publish=False):
+    timeouts={job for job in ("e2e","android35","android37") if (jobs.get(job,{}).get("outputs") or {}).get("boot")=="timeout"}
     summary=["## Plastun · проверки","", "| Платформа | Проверка | Статус |","|---|---|---|"]
     failed=[]
     def add(job,key,status,optional=False):
@@ -76,6 +77,10 @@ def report(jobs, strict, public):
     for job in TITLES:
         detail=jobs.get(job,{})
         result=detail.get("result","")
+        if job in timeouts:
+            summary.append(f"| {TITLES[job]} | Эмулятор дважды не загрузился | Не проверено |")
+            failed.append(job)
+            continue
         add(job,"job",result)
         if result!="success":failed.append(job)
         outputs = dict.fromkeys(EXPECTED.get(job, ()), "")
@@ -92,6 +97,7 @@ def report(jobs, strict, public):
                 "| Платформа | VPN · первый HTTPS | HTTPS через Tor | Без Tor · первый HTTPS |",
                 "|---|---:|---|---:|"]
     for job, title in COLD.items():
+        if job in timeouts:continue
         outputs = jobs.get(job, {}).get("outputs") or {}
         def timing(key):
             if not public:
@@ -118,6 +124,6 @@ def report(jobs, strict, public):
 
 
 if __name__=="__main__":
-    md,failed=report(json.loads(os.environ["RESULTS"]),os.getenv("STRICT")=="true",os.getenv("PUBLIC")=="true")
+    md,failed=report(json.loads(os.environ["RESULTS"]),os.getenv("STRICT")=="true",os.getenv("PUBLIC")=="true",os.getenv("PUBLISH")=="true")
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as stream:stream.write(md)
     if failed:raise SystemExit(1)

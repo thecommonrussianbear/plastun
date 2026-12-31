@@ -166,6 +166,7 @@ def profile_options(policy,folder,preview=False,*,packaged=None,updated=None):
 def progress_text(data):
     text=(f"Проверено {data.get('Checked',0)}/{data.get('Total',0)} · Работают {data.get('Working',0)}"
           f" · Стран {data.get('Countries',0)} · Ошибок {data.get('Failed',0)}")
+    if data.get("Unstable"): text+=f" · Нестабильных {data['Unstable']}"
     if data.get("Unknown"):
         text+=f" · Без страны · {data['Unknown']}"
     return text

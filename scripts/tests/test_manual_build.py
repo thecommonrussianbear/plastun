@@ -19,6 +19,16 @@ class ManualBuildTests(unittest.TestCase):
     def failures(self,strict=False,public=True):
         return ci["report"](self.jobs,strict,public)[1]
 
+    def test_api37_boot_timeout(self):
+        self.jobs["android37"]["outputs"]={"boot":"timeout"}
+        md,errors=ci["report"](self.jobs,False,True)
+        self.assertIn("Не проверено",md)
+        self.assertEqual(["android37"],errors)
+        self.assertIn("android37",self.failures(True))
+        self.assertIn("android37",ci["report"](self.jobs,False,True,True)[1])
+        self.jobs["android37"]["result"]="failure"
+        self.assertIn("android37",self.failures())
+
     def test_switch_checks_required_even_offline(self):
         for job in ("core-linux","core-windows","e2e","android35","android37"):
             for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit"):
@@ -99,7 +109,9 @@ class ManualBuildTests(unittest.TestCase):
         self.assertIn("if: inputs.publish && needs.apk.outputs.signed == 'true'",y)
         self.assertEqual(y.count("contents: write"),1)
         self.assertIn("PLASTUN_TEST_ONLY:",y)
-        self.assertIn("bash scripts/android-suite.sh",y)
+        self.assertEqual(3,y.count("run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk"))
+        self.assertNotIn("reactivecircus/android-emulator-runner",y)
+        self.assertIn('"bash", "scripts/android-suite.sh"',(ROOT/"scripts/run-api37.py").read_text())
         self.assertIn("scripts/check-systemd.sh",y)
         self.assertIn("windows/check-tray.py",y)
 
@@ -117,11 +129,14 @@ class ManualBuildTests(unittest.TestCase):
         y=(ROOT/".github/workflows/build.yml").read_text()
         self.assertEqual(y.count("scripts/check-matrix.py"),2)
         self.assertEqual(y.count("scripts/check-bundle.py"),1)
-        self.assertIn("api-level: 35",y)
+        for job,api in (("e2e",34),("android35",35)):
+            block=y.split("  "+job+":\n")[1].split("      - name: Capture individual")[0]
+            self.assertIn(f"PLASTUN_IMAGE: '{api}'",block)
+            self.assertIn(f"PLASTUN_API: '{api}'",block)
         api37=y.split("  android37:\n")[1]
-        self.assertIn("api-level: ${{ steps.sdk-path.outputs.platform }}",api37)
-        self.assertIn("system-image-api-level: ${{ steps.sdk-path.outputs.level }}",api37)
-        self.assertIn("ro.build.version.sdk",api37)
+        self.assertIn("PLASTUN_IMAGE: ${{ steps.sdk-path.outputs.level }}",api37)
+        self.assertIn("scripts/run-api37.py",api37)
+        self.assertIn("ro.build.version.sdk",(ROOT/"scripts/run-api37.py").read_text())
         self.assertIn("PLASTUN_API: '37'",api37)
         self.assertEqual(ci["EXPECTED"]["e2e"],ci["EXPECTED"]["android37"])
         self.assertIn("sha256sum --strict -c SHA256SUMS.release",y)
@@ -268,11 +283,12 @@ class ColdStartTests(unittest.TestCase):
 
     def test_device_clock_and_route_required(self):
         from unittest.mock import patch
-        def adb(*args):
+        def adb(*args, timeout=30):
             if "clear" in args:
                 return "Success"
             if args[0] == "shell" and args[1].startswith("cat /proc/uptime"):
-                return "80.25 12.0\nStarting"
+                return "80.25 12.0\nStatus: ok"
+            if "-W" in args: return "Status: ok"
             if "-d" in args:
                 return "COLD_OK 83000"
             if "run-as" in args:
@@ -314,14 +330,15 @@ class ColdStartTests(unittest.TestCase):
         from unittest.mock import patch
         import json
         calls = []
-        def adb(*args):
+        def adb(*args, timeout=30):
             calls.append(args)
             if "clear" in args:
                 return "Success"
             if args[0] == "push":
                 self.assertEqual(json.loads(Path(args[1]).read_text()), {"custom_bridges_only":True})
             if args[0] == "shell" and args[1].startswith("cat /proc/uptime"):
-                return "80.25 12.0"
+                return "80.25 12.0\nStatus: ok"
+            if "-W" in args: return "Status: ok"
             if "-d" in args:
                 return "COLD_OK 83000"
             return files.get(args[-1], "")

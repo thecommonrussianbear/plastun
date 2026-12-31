@@ -12,7 +12,27 @@ OUT=Path("e2e-out")
 
 
 def adb(*args):
-    return subprocess.check_output(["adb", *map(str,args)],timeout=25)
+    command = ["adb", *map(str,args)]
+    # Never replay taps, text, launches or installs after a transport error.
+    safe = (args[:2] == ("shell", "dumpsys") or
+            args[:2] == ("shell", "settings") or
+            args[:2] == ("exec-out", "cat") or
+            args[:2] == ("shell", "uiautomator"))
+    try:
+        return subprocess.check_output(command, timeout=25)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not safe:
+            raise
+        state = subprocess.run(["adb", "get-state"], capture_output=True, timeout=5)
+        if state.returncode or state.stdout.strip() != b"device":
+            print("ADB disconnected, restoring emulator connection", flush=True)
+            subprocess.run(["adb","reconnect","offline"],timeout=10,check=True)
+            subprocess.run(["adb","wait-for-device"],timeout=30,check=True)
+        elif getattr(exc, "returncode", None) != 255:
+            raise
+        # ADB can briefly reconnect before the input method service responds.
+        time.sleep(1)
+        return subprocess.check_output(command, timeout=25)
 
 
 def shell(*args):

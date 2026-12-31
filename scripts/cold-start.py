@@ -171,8 +171,8 @@ def normal_desktop(binary, resources):
 
 
 
-def adb(*args):
-    return subprocess.check_output(["adb", *args], timeout=30, text=True).strip()
+def adb(*args, timeout=30):
+    return subprocess.check_output(["adb", *args], timeout=timeout, text=True).strip()
 
 
 def disable_android_tor():
@@ -243,16 +243,27 @@ def android(probe, started=None, offline=False):
         disable_android_tor()
     adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
     adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+    # The preceding screen-off test may leave Android waking or locked.
+    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    adb("shell", "wm", "dismiss-keyguard")
     adb("logcat", "-c")
     start = time.monotonic()
     if started is not None:
         started.append(start)
+    def timed(*args):
+        remaining = LIMIT - (time.monotonic() - start)
+        if remaining <= 0:
+            raise TimeoutError("Android cold start exceeded the HTTPS deadline")
+        return adb(*args, timeout=remaining)
+
     # /proc/uptime and elapsedRealtime both include device suspend time.
-    stamp = adb("shell", f"cat /proc/uptime; am start -W -n {PKG}/app.plastun.MainActivity --ez connect true")
-    if "Error:" in stamp or "Status: timeout" in stamp:
+    stamp = timed("shell", f"cat /proc/uptime; am start -W -n {PKG}/app.plastun.MainActivity --ez connect true")
+    if "Error:" in stamp or "Status: ok" not in stamp:
         raise RuntimeError("Android failed to start the VPN activity")
     origin = round(float(stamp.split()[0]) * 1000)
-    adb("shell", "am", "start", "-W", "-n", PROBE + "/.ProbeActivity", "--ez", "cold", "true")
+    result = timed("shell", "am", "start", "-W", "-n", PROBE + "/.ProbeActivity", "--ez", "cold", "true")
+    if "Status: ok" not in result or "Error:" in result:
+        raise RuntimeError("Android failed to start the HTTPS probe")
     while time.monotonic() - start < LIMIT + 3:
         log = adb("logcat", "-d", "-v", "raw", "-s", "PlastunProbe:I")
         match = re.search(r"^COLD_OK ([0-9]+)$", log, re.M)

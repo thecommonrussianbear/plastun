@@ -7,8 +7,7 @@ failed=0
 case "$platform" in
   linux|windows)
     export TMPDIR="$PWD/native/work"
-    binary="native/work/switches.test"
-    if [[ $platform == windows ]]; then binary+=.exe; fi
+    results=native/work/torunix.log
     ;;
   android)
     out=e2e-out/results.txt
@@ -28,7 +27,7 @@ vpn(){
   if [[ $platform == android ]]; then
     command=(adb shell env TMPDIR=/data/local/tmp "$remote")
   else
-    command=("$binary")
+    grep -E "^--- PASS: ${test} [(]" "$results"; return $?
   fi
   log=$("${command[@]}" -test.v -test.timeout=40s "-test.run=^${test}$" 2>&1) || {
     printf '%s\n' "$log"; return 1;
@@ -75,7 +74,7 @@ sweep(){
   vpn TestVPNSweepContinuity && vpn TestDelayedSubscription
 }
 traffic(){
-  vpn TestVPNRealTraffic && vpn TestIndependentStreamFailures && vpn TestFirstConfirmedFailure
+  vpn TestVPNRealTraffic && vpn TestIndependentStreamFailures && vpn TestFirstConfirmedFailure && vpn TestVPNPhoneFailures && vpn TestVPNFakeIPRestart && vpn TestCheckReportPrivacy && vpn TestVPNUncertainRetention
 }
 check vpn_sweep sweep
 check vpn_countries vpn TestVPNIncrementalCountries

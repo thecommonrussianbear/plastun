@@ -81,6 +81,12 @@ func failureClass(err error) string {
 	var cert *tls.CertificateVerificationError
 	var ca x509.UnknownAuthorityError
 	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "отказ в соединении"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "сброс соединения"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "сеть недоступна"
 	case errors.As(err, &dns):
 		return "DNS"
 	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout():

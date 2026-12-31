@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -50,15 +51,16 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
-	urgent     bool
-	parent     *candidate
-	problem    string
-	onVerified func(result)
-	previousMS int64
-	qualityAt  time.Time
-	users      atomic.Int64
-	retired    atomic.Bool
-	once       sync.Once
+	details                               string
+	uncertain, confirmed, slow, congested bool
+	parent                                *candidate
+	problem                               string
+	onVerified                            func(result)
+	previousMS                            int64
+	qualityAt                             time.Time
+	users                                 atomic.Int64
+	retired                               atomic.Bool
+	once                                  sync.Once
 	result
 	raw     string
 	options fields
@@ -199,13 +201,19 @@ func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit
 	if e != nil || req.URL.Scheme != "https" {
 		return "", "некорректная конфигурация"
 	}
+	var stage atomic.Int32
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { stage.Store(2) }, WroteRequest: func(httptrace.WroteRequestInfo) { stage.Store(3) }}))
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		return d.DialContext(ctx, "tcp", M.ParseSocksaddr(address))
+		conn, err := d.DialContext(ctx, "tcp", M.ParseSocksaddr(address))
+		if err == nil {
+			stage.Store(1)
+		}
+		return conn, err
 	}}
 	defer tr.CloseIdleConnections()
 	res, e := tr.RoundTrip(req)
 	if e != nil {
-		return "", failureClass(e)
+		return "", [...]string{"туннель ", "TLS ", "запрос ", "заголовки "}[stage.Load()] + failureClass(e)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
@@ -213,10 +221,10 @@ func getDiagnostic(ctx context.Context, d adapter.Outbound, target string, limit
 	}
 	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if e != nil {
-		return "", failureClass(e)
+		return "", "чтение " + failureClass(e)
 	}
 	if int64(len(b)) > limit {
-		return "", "неполный ответ сервиса"
+		return "", "ответ превышает лимит"
 	}
 	return string(b), ""
 }
@@ -235,12 +243,15 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 		if e != nil {
 			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 			if err != nil || len(ips) == 0 {
+				c.uncertain = true
+				c.details = " | DNS"
 				c.problem = "DNS"
 				return false
 			}
 			a = ips[0]
 		}
 		if !safeIP(a) {
+			c.details = " | адрес отклонён"
 			return false
 		}
 		p["server"] = a.String()
@@ -252,6 +263,7 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 	}
 	b, _ := json.Marshal(p)
 	if json.Unmarshal(b, opts) != nil {
+		c.details = " | параметры"
 		return false
 	}
 	ob, err := registry.CreateOutbound(g.ctx, g.router, g.logger, "profile-"+c.ID, c.Protocol, opts)
@@ -262,6 +274,7 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 	if obj, ok := ob.(adapter.Lifecycle); ok {
 		for _, stage := range adapter.ListStartStages {
 			if s.Start(c.ID, obj, stage) != nil {
+				c.details = " | запуск протокола"
 				s.Close()
 				return false
 			}
@@ -295,52 +308,30 @@ func (c *candidate) close() {
 
 func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 	c.problem = ""
+	c.details = ""
+	c.uncertain, c.confirmed, c.slow = false, false, false
+	start := time.Now()
 	if !g.activate(ctx, c) {
+		if c.details == "" {
+			c.details = " | конфигурация протокола"
+		}
 		if c.problem == "" {
 			c.problem = "некорректная конфигурация"
 		}
 		return false
 	}
-	// In Auto, publish the first verified HTTPS exchange immediately.
-	// Continue IP and country discovery without a second canary request.
-	var canary string
-	var canaryMS int64
-	if c.urgent && c.onVerified != nil {
-		start := time.Now()
-		t, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		canary, c.problem = getDiagnostic(t, c.live, connectivityURL, 8192)
-		cancel()
-		if strings.TrimSpace(canary) == "success" && ctx.Err() == nil {
-			canaryMS = max(1, time.Since(start).Milliseconds())
-			r := c.result
-			r.MS = canaryMS
-			r.Score = r.MS
-			c.onVerified(r)
-		}
+	c.details = fmt.Sprintf(" | подготовка=%dмс", time.Since(start).Milliseconds())
+	if c.Protocol != "tor" {
+		return g.cfg.verifyVPN(ctx, c, func(t context.Context, url string, n int64) probeReply {
+			w := candidate{live: c.live}
+			at := time.Now()
+			b, r := w.check(t, url, n)
+			return probeReply{body: b, reason: r, details: w.details, ms: time.Since(at).Milliseconds()}
+		})
 	}
-	ip, loc, ms := g.cfg.verifyRoute(ctx, func(t context.Context, url string) string {
-		if url == connectivityURL && c.urgent && c.onVerified != nil {
-			return canary
-		}
-		body, why := getDiagnostic(t, c.live, url, 8192)
-		if why == "" {
-			why = "неожиданный ответ сервиса"
-		}
-		if c.problem == "" || c.problem == "таймаут" {
-			c.problem = why
-		}
-		return body
-	})
-	if ip == "" && canaryMS > 0 && ctx.Err() == nil {
-		ms = canaryMS
-	}
-	if ms == 0 || c.Protocol == "tor" && (ip == "" || loc == "") {
-		if c.problem == "" {
-			c.problem = "нет подтверждения HTTPS"
-		}
-		if ctx.Err() != nil {
-			c.problem = "таймаут проверки"
-		}
+	ip, loc, ms := g.cfg.verifyRoute(ctx, func(t context.Context, url string) string { body, _ := c.check(t, url, 8192); return body })
+	if ms == 0 || ip == "" || loc == "" {
+		c.problem = "нет подтверждения Tor"
 		return false
 	}
 	// Record only the first validated HTTPS trace over the actual Tor outbound.
@@ -385,11 +376,11 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 		target := sampleURL
 		for i := 0; i < 3 && ctx.Err() == nil; i++ {
 			t := time.Now()
-			sample := get(ctx, c.live, target, size)
+			sample, _ := c.check(ctx, target, size)
 			if i == 0 && int64(len(sample)) != size && ctx.Err() == nil && g.cfg.Strategy != "eco" {
 				target = sampleMirror
 				t = time.Now()
-				sample = get(ctx, c.live, target, size)
+				sample, _ = c.check(ctx, target, size)
 			}
 			if int64(len(sample)) != size {
 				break
@@ -1042,7 +1033,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		old := g.active
 		ok := !burst && measure(ctx, old)
 		// A failed IP lookup alone does not mean the tunnel stopped working.
-		if !burst && !ok && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
+		if !burst && !ok && !old.confirmed && !old.uncertain && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
 			score := old.Score
 			ok = trace(ctx, old)
 			old.Score = score
@@ -1054,7 +1045,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			}
 			// If both location providers failed, verify actual HTTPS transfer
 			// before discarding the last usable automatic VPN route.
-			if !burst && !ok && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
+			if !burst && !ok && !old.confirmed && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
 				old.live != nil && g.failures.Load() < 3 && g.eligible(old) {
 				t, cancel := context.WithTimeout(ctx, 5*time.Second)
 				body := get(t, old.live, sampleURL, 57609)
@@ -1085,7 +1076,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			g.selectRoute(backup, reason)
 			old.close()
 			delete(g.previous, old.ID)
-			if forget != nil {
+			if forget != nil && (!old.uncertain || burst) {
 				forget(old)
 			}
 			if backup == nil {
@@ -1201,13 +1192,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 			}
 		}
-		passed, unknown := 0, 0
+		passed, unknown, unstable := 0, 0, 0
 		found := map[string]int{}
 		completed := 0
 		problems := map[string]int{}
 		lastLog := time.Time{}
 		counters := func(n int) fields {
-			return fields{"Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Failed": max(0, n-passed), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
+			return fields{"Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
 		}
 		progress := func(n int) {
 			saveData(g.path("progress.json"), counters(n))
@@ -1217,7 +1208,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					causes = append(causes, fmt.Sprintf("%s — %d", why, count))
 				}
 				sort.Strings(causes)
-				g.logVPN(fmt.Sprintf("%s VPN обход %d, %d/%d · %s", time.Now().Format(time.RFC3339), pass, n, len(pool), strings.Join(causes, " · ")))
+				g.logVPN(fmt.Sprintf("%s VPN обход %d, %d/%d · работают %d · нестабильных %d · ошибок %d · %s", time.Now().Format(time.RFC3339), pass, n, len(pool), passed, unstable, max(0, n-passed-unstable), strings.Join(causes, " · ")))
 				lastLog = time.Now()
 				clear(problems)
 			}
@@ -1227,6 +1218,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		var persist time.Time
 		var failed []string
 		personalFailed := map[string]string{}
+		confirmedFailures := map[string]bool{}
 		vpnOK := false
 		publicOK := false
 		var published, progressAt time.Time
@@ -1378,13 +1370,16 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		// The owner alone changes the pool and the route. A slow peer never
 		// blocks dispatch into another worker's free slot.
 		type outcome struct {
-			c  *candidate
-			ok bool
+			elapsed time.Duration
+			c       *candidate
+			ok      bool
 		}
 		ready := make(chan outcome)
 		verified := make(chan result)
 		launched, running := 0, 0
 		width := 8
+		slowCount, window := 0, 0
+		congested := false
 		if firstOnly > 0 {
 			parallel = firstOnly
 		}
@@ -1446,13 +1441,17 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			limit := parallel
 			if trace != nil && !preview && g.cfg.Strategy != "eco" && g.active == nil {
 				limit = width
+			} else if congested {
+				limit = max(1, parallel/2)
+			} else if trace != nil && !preview && g.active != nil && len(top) < 2 && g.cfg.Strategy != "eco" {
+				limit = 8
 			}
 			for running < limit && launched < len(pool) {
 				c := pool[launched]
 				launched++
 				running++
 				c.previousMS = g.previous[c.ID]
-				c.urgent = g.active == nil && !preview && g.cfg.Country == "" && c.Protocol != "tor"
+				c.congested = congested
 				workers.Add(1)
 				go func(c *candidate) {
 					defer workers.Done()
@@ -1462,10 +1461,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						case <-ctx.Done():
 						}
 					}
+					began := time.Now()
 					ok := measure(ctx, c)
 					c.onVerified = nil
 					select {
-					case ready <- outcome{c, ok}:
+					case ready <- outcome{time.Since(began), c, ok}:
 					case <-ctx.Done():
 						c.close()
 					}
@@ -1499,22 +1499,35 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 							live.result = early
 							g.selectRoute(live)
 						}
-						if !preview && trace != nil && g.active == nil && owner.live != nil && g.eligible(&candidate{result: early}) {
+						if !preview && trace != nil && len(top) < 2 && !slices.ContainsFunc(top, func(other *candidate) bool { return other.ID == early.ID }) && owner.live != nil && g.eligible(&candidate{result: early}) {
 							// Hold a reference while quality measurements return on the worker.
 							owner.users.Add(1)
 							live := &candidate{result: early, live: owner.live, parent: owner, manual: owner.manual}
 							top = append(top, live)
-							choose()
+							if g.active == nil {
+								choose()
+							}
 						}
 					case <-g.checkNow:
 						health()
 					}
 				}
-				if (!r.ok || !g.eligible(r.c)) && g.active == nil && (start+1)%width == 0 {
+				window++
+				if r.c.slow {
+					slowCount++
+				}
+				if window == 8 {
+					congested = slowCount >= 5
+					if congested {
+						width = max(4, width/2)
+					}
+					slowCount, window = 0, 0
+				}
+				if !congested && (!r.ok || !g.eligible(r.c)) && g.active == nil && (start+1)%width == 0 {
 					width = min(32, width*2)
 				}
 				c := r.c
-				_, cached := pending[c.ID]
+				cachedRow, cached := pending[c.ID]
 				delete(pending, c.ID)
 				// A manual rotation may have changed the active route mid-sweep.
 				// Keep the live instance if it already owns this identity.
@@ -1529,12 +1542,35 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						}
 					}
 				}
-				if time.Now().Before(g.cooldown[c.ID]) {
+				paused := time.Now().Before(g.cooldown[c.ID])
+				if ctx.Err() == nil {
+					if legacyVPNLog == "1" && (paused || c.uncertain) {
+						c.details += fmt.Sprintf(" | нестабильных %d", unstable+1)
+					}
+					g.logCheck(c, pass, end, len(pool), r.elapsed, r.ok, paused)
+				}
+				if paused {
+					unstable++
 					problems["временная пауза после обрыва"]++
 					c.close()
 					return
 				}
 				if !r.ok || ctx.Err() != nil {
+					if c.uncertain && ctx.Err() == nil {
+						unstable++
+						problems[c.problem]++
+						if cached {
+							pending[c.ID] = cachedRow
+						}
+						if same {
+							healthAt = time.Time{}
+						}
+						c.close()
+						return
+					}
+					if c.confirmed && !same {
+						confirmedFailures[c.ID] = true
+					}
 					if ctx.Err() == nil {
 						if !c.private {
 							failed = append(failed, c.ID)
@@ -1590,7 +1626,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					return
 				}
 				top = append(top, c)
-				if firstOnly > 0 || c.SpeedKbps > 0 || recovering {
+				if firstOnly > 0 || c.SpeedKbps > 0 || recovering || len(top) > 6 {
 					choose()
 				}
 
@@ -1694,7 +1730,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					continue
 				}
 				personalMisses[hash]++
-				if personalMisses[hash] >= 2 {
+				if confirmedFailures[id] || personalMisses[hash] >= 2 {
 					g.removed[hash] = true
 					delete(personalMisses, hash)
 				}
@@ -1705,14 +1741,14 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			saveData(g.path("personal-misses.json"), personalMisses)
 		}
 		// An outage is not evidence that every cached endpoint expired.
-		// Only retire after two independent failed sweeps with a working public peer.
+		// Require a working peer and either a definite failure or two failed sweeps.
 		if publicOK {
 			for _, id := range failed {
 				if _, stored := g.retained[id]; !stored {
 					continue
 				}
 				misses[id]++
-				if misses[id] >= 2 {
+				if confirmedFailures[id] || misses[id] >= 2 {
 					delete(g.retained, id)
 					delete(misses, id)
 				}

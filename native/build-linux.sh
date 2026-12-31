@@ -19,11 +19,8 @@ git -C "$work/sing-box" apply "$patches/registry.patch"
 (
   cd "$work/sing-box"
   go vet -tags "$SING_BOX_TAGS" ./protocol/torunix
-  if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    mkdir -p "$root/work"
-    go test -c -trimpath -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" -o "$root/work/switches.test" ./protocol/torunix
-  fi
-  go test -count=1 -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix
+  mkdir -p "$root/work"
+  go test -v -count=1 -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix | tee "$root/work/torunix.log"
   if [[ "${PLASTUN_RACE:-0}" == 1 ]]; then
     CGO_ENABLED=1 go test -race -count=1 -ldflags="-checklinkname=0" -tags "$SING_BOX_TAGS" ./protocol/torunix
   fi

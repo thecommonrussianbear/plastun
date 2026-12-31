@@ -19,3 +19,85 @@ index 9bb9220..b65c0f1 100644
  	http.RegisterOutbound(registry)
  	shadowsocks.RegisterOutbound(registry)
  	snell.RegisterOutbound(registry)
+diff --git a/experimental/cachefile/fakeip.go b/experimental/cachefile/fakeip.go
+--- a/experimental/cachefile/fakeip.go
++++ b/experimental/cachefile/fakeip.go
+@@ -23,7 +23,7 @@
+ 
+ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
+ 	var metadata adapter.FakeIPMetadata
+-	err := c.batch(func(tx *bbolt.Tx) error {
++	err := c.view(func(tx *bbolt.Tx) error {
+ 		bucket := tx.Bucket(bucketFakeIP)
+ 		if bucket == nil {
+ 			return os.ErrNotExist
+@@ -31,10 +31,6 @@
+ 		metadataBinary := bucket.Get(keyMetadata)
+ 		if len(metadataBinary) == 0 {
+ 			return os.ErrInvalid
+-		}
+-		err := bucket.Delete(keyMetadata)
+-		if err != nil {
+-			return err
+ 		}
+ 		return metadata.UnmarshalBinary(metadataBinary)
+ 	})
+@@ -77,10 +73,24 @@
+ }
+ 
+ func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
++	return c.StoreFakeIPMapping(address, domain, nil)
++}
++
++// Commit the address, reverse index and allocation cursor together.
++func (c *CacheFile) StoreFakeIPMapping(address netip.Addr, domain string, metadata *adapter.FakeIPMetadata) error {
+ 	return c.batch(func(tx *bbolt.Tx) error {
+ 		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+ 		if err != nil {
+ 			return err
++		}
++		if metadata != nil {
++			data, err := metadata.MarshalBinary()
++			if err != nil {
++				return err
++			}
++			if err = bucket.Put(keyMetadata, data); err != nil {
++				return err
++			}
+ 		}
+ 		oldDomain := bucket.Get(address.AsSlice())
+ 		err = bucket.Put(address.AsSlice(), []byte(domain))
+diff --git a/dns/transport/fakeip/store.go b/dns/transport/fakeip/store.go
+--- a/dns/transport/fakeip/store.go
++++ b/dns/transport/fakeip/store.go
+@@ -139,16 +139,24 @@
+ 		s.inet6Current = nextAddress
+ 		address = nextAddress
+ 	}
+-	err := s.storage.FakeIPStore(address, domain)
+-	if err != nil {
+-		s.logger.Warn("save FakeIP cache: ", err)
+-	}
+-	s.storage.FakeIPSaveMetadataAsync(&adapter.FakeIPMetadata{
++	metadata := &adapter.FakeIPMetadata{
+ 		Inet4Range:   s.inet4Range,
+ 		Inet6Range:   s.inet6Range,
+ 		Inet4Current: s.inet4Current,
+ 		Inet6Current: s.inet6Current,
+-	})
++	}
++	if persistent, ok := s.storage.(interface {
++		StoreFakeIPMapping(netip.Addr, string, *adapter.FakeIPMetadata) error
++	}); ok {
++		if err := persistent.StoreFakeIPMapping(address, domain, metadata); err != nil {
++			return netip.Addr{}, err
++		}
++	} else {
++		if err := s.storage.FakeIPStore(address, domain); err != nil {
++			return netip.Addr{}, err
++		}
++		s.storage.FakeIPSaveMetadataAsync(metadata)
++	}
+ 	return address, nil
+ }
+ 

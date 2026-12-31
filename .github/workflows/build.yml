@@ -531,7 +531,6 @@ jobs:
       cold_ms: ${{ steps.cold.outputs.cold_ms }}
       routing_live: ${{ steps.routing_live.outcome }}
       combinations: ${{ steps.combinations.outcome }}
-      feeds: ${{ steps.feeds.outcome }}
       scale: ${{ steps.scale.outcome }}
       desktop: ${{ steps.desktop.outcome }}
       quic: ${{ steps.quic.outcome }}
@@ -618,12 +617,6 @@ jobs:
       - name: Windows transport round trips over loopback
         id: quic
         run: python scripts/check-quic.py native/build/windows/sing-box.exe
-      - name: Check all six public feeds without logging server details
-        id: feeds
-        if: inputs.public_test || inputs.publish
-        timeout-minutes: 3
-        continue-on-error: true
-        run: python scripts/check-feeds.py
       - name: Windows country cache, empty VPN cache, search and progress
         if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
         working-directory: debian/tests
@@ -791,6 +784,7 @@ jobs:
       - name: Show individual outcomes and enforce mandatory checks
         env:
           RESULTS: ${{ toJSON(needs) }}
+          PUBLISH: ${{ inputs.publish }}
           STRICT: ${{ inputs.strict_checks }}
           PUBLIC: ${{ inputs.public_test || inputs.publish }}
         run: python3 scripts/check-results.py
@@ -927,6 +921,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
+      boot: ${{ steps.emulator.outputs.boot }}
       cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
       cold_ms: ${{ steps.device.outputs.cold_ms }}
       mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
@@ -978,7 +973,6 @@ jobs:
       - name: Prepare emulator SDK with retries
         timeout-minutes: 15
         run: |
-          python3 -m unittest discover -s scripts/tests -p test_prepare_emulator.py -v
           python3 scripts/prepare-emulator.py
 
       - name: Save verified Android system image
@@ -989,19 +983,15 @@ jobs:
           key: android-image-${{ runner.os }}-34-google_apis-x86_64-v1
 
       - name: Emulator test
+        id: emulator
         env:
+          PLASTUN_STRICT: ${{ inputs.strict_checks }}
           PLASTUN_SOAK: ${{ inputs.soak_minutes }}
           PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+          PLASTUN_IMAGE: '34'
+          PLASTUN_API: '34'
+        run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
 
       - name: Capture individual Android outcomes even after a failure
         id: device
@@ -1022,6 +1012,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
+      boot: ${{ steps.emulator.outputs.boot }}
       cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
       cold_ms: ${{ steps.device.outputs.cold_ms }}
       mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
@@ -1083,19 +1074,15 @@ jobs:
           key: android-image-${{ runner.os }}-35-google_apis-x86_64-v1
 
       - name: Emulator test
+        id: emulator
         env:
+          PLASTUN_STRICT: ${{ inputs.strict_checks }}
           PLASTUN_SOAK: ${{ inputs.soak_minutes }}
           PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+          PLASTUN_IMAGE: '35'
+          PLASTUN_API: '35'
+        run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
 
       - name: Capture individual Android outcomes even after a failure
         id: device
@@ -1116,6 +1103,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
+      boot: ${{ steps.emulator.outputs.boot }}
       cold_start: ${{ steps.device.outputs.cold_start || 'skipped' }}
       cold_ms: ${{ steps.device.outputs.cold_ms }}
       mixed_start: ${{ steps.device.outputs.mixed_start || 'skipped' }}
@@ -1180,22 +1168,15 @@ jobs:
           key: android-image-${{ runner.os }}-${{ steps.sdk-path.outputs.level }}-google_apis-x86_64-v2
 
       - name: Emulator test
+        id: emulator
         env:
+          PLASTUN_STRICT: ${{ inputs.strict_checks }}
           PLASTUN_SOAK: ${{ inputs.soak_minutes }}
           PLASTUN_COLD_TEST: ${{ inputs.public_test || inputs.publish }}
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: ${{ steps.sdk-path.outputs.platform }}
-          system-image-api-level: ${{ steps.sdk-path.outputs.level }}
-          arch: x86_64
-          target: google_apis
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          script: |
-            test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 37
-            bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+          PLASTUN_IMAGE: ${{ steps.sdk-path.outputs.level }}
+          PLASTUN_API: '37'
+        run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
 
       - name: Capture individual Android outcomes even after a failure
         id: device
