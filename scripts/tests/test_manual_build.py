@@ -47,7 +47,9 @@ class ManualBuildTests(unittest.TestCase):
 
     def test_switch_checks_required_even_offline(self):
         for job in ("core-linux","core-windows","e2e","android35","android37"):
-            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit"):
+            for key in ("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage",
+                        "vpn_probe_partial","vpn_probe_total","vpn_probe_recovery","vpn_probe_active",
+                        "vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit"):
                 outputs=self.jobs[job]["outputs"]
                 self.assertEqual("success",outputs.pop(key))
                 self.assertEqual([job+"/"+key],self.failures(False,False))
@@ -55,6 +57,29 @@ class ManualBuildTests(unittest.TestCase):
                     outputs[key]=state
                     self.assertEqual([job+"/"+key],self.failures(False,False))
                 outputs[key]="success"
+
+    def test_service_outages_are_reported_per_platform_and_preserved_by_android_filter(self):
+        import re
+        y = (ROOT / ".github/workflows/build.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:|\Z)", y.split("\njobs:\n")[1]))
+        summary, failed = ci["report"](self.jobs, False, False)
+        self.assertFalse(failed)
+        for job in ("core-linux", "core-windows", "e2e", "android35", "android37"):
+            block = jobs[job]
+            src = "switches" if job.startswith("core-") else "device"
+            if src == "switches":
+                self.assertIn(f"scripts/check-switches.sh {job[5:]} --probe-results", block)
+            else:
+                allowed = re.search(r"grep -Ex '([^']+)' e2e-out/results.txt", block).group(1)
+            for key in ("vpn_probe_partial", "vpn_probe_total", "vpn_probe_recovery", "vpn_probe_active"):
+                with self.subTest(job=job, key=key):
+                    basic = f"steps.probes.outputs.{key} || " if src == "switches" else ""
+                    self.assertIn(f"{key}: ${{{{ steps.{src}.outputs.{key} || {basic}'skipped' }}}}", block)
+                    self.assertIn(f"| {ci['TITLES'][job]} | {ci['LABELS'][key]} | Пройдено |", summary)
+                    if src == "device":
+                        for result in ("success", "failure", "skipped"):
+                            self.assertIsNotNone(re.fullmatch(allowed, f"{key}={result}"))
+                        self.assertIsNone(re.fullmatch(allowed, f"{key}=untrusted"))
 
     def test_cold_start(self):
         summary, failures = ci["report"](self.jobs,True,True)

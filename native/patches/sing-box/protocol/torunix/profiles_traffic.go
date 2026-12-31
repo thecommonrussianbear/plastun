@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -16,9 +17,80 @@ import (
 // Keep only a small, short-lived in-memory sample. Never persist destinations.
 type trafficWindow struct {
 	since            time.Time
+	lastFailure      time.Time
 	first            string
 	failed, received int
 	multiple         bool
+}
+
+// Each route selection gets a separate clock. A late read on a retired
+// connection cannot make its replacement look healthy, even for the same ID.
+// Only the application dial path supplies this clock, never a probe.
+type deliveryClock struct {
+	start time.Time
+	last  atomic.Int64
+}
+
+func (d *deliveryClock) received() {
+	if d == nil {
+		return
+	}
+	// Refresh long-lived downloads without locking on every packet.
+	now := time.Since(d.start).Nanoseconds() + 1
+	last := d.last.Load()
+	if last == 0 || now-last >= int64(time.Second) {
+		d.last.CompareAndSwap(last, now)
+	}
+}
+
+func (g *profiles) recentTraffic(c *candidate) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if c == nil || g.active != c || g.delivery == nil || g.broken.Load() {
+		return false
+	}
+	n := g.delivery.last.Load()
+	if n == 0 {
+		return false
+	}
+	when := g.delivery.start.Add(time.Duration(n - 1))
+	return time.Since(when) <= 30*time.Second && when.After(g.traffic.lastFailure)
+}
+
+func (g *profiles) keepDuringOutage(c *candidate) bool {
+	if c == nil || c != g.active || c.live == nil || c.Protocol == "tor" || g.broken.Load() || !g.eligible(c) {
+		return false
+	}
+	failures := g.failures.Load()
+	recent := g.recentTraffic(c)
+	if c.confirmed || !c.uncertain {
+		// Three silent closes can also be a block on the control sites.
+		// Require positive live evidence for this narrow exception.
+		if !c.onlyEOF || !recent {
+			return false
+		}
+		c.confirmed, c.uncertain = false, true
+	}
+	if recent {
+		// A long-running transfer can demonstrate recovery even if no new
+		// connection was opened. Never clear a newer failure or a burst.
+		g.failures.CompareAndSwap(failures, 0)
+		c.details += " | маршрут сохранён · приложения получали данные за последние 30 с"
+	} else if failures < 3 {
+		c.details += " | маршрут сохранён до перепроверки · нет подтверждения обрыва"
+	} else {
+		return false
+	}
+	return !g.broken.Load()
+}
+
+// Never infer a new location from user traffic. Carry metadata only on an
+// already verified route if the new check could not resolve its location.
+func keepVerifiedLocation(previous result, current *result) {
+	if previous.ID != current.ID || current.Country != "" || current.IP != "" && current.IP != previous.IP {
+		return
+	}
+	current.IP, current.Country = previous.IP, previous.Country
 }
 
 func (g *profiles) observe(c *candidate, host string, success bool) {
@@ -44,6 +116,7 @@ func (g *profiles) observe(c *candidate, host string, success bool) {
 		w.multiple = true
 	}
 	w.failed++
+	w.lastFailure = now
 	// One busy destination cannot disqualify a working tunnel. Require a
 	// burst across different destinations, even if a control URL still works.
 	if w.multiple && w.failed >= 3 && w.failed > 2*w.received {
@@ -61,13 +134,15 @@ func (g *profiles) observe(c *candidate, host string, success bool) {
 // one result per flow and ignore an ordinary EOF after delivering data.
 type observedConn struct {
 	*poolConn
-	first  sync.Once
-	report func(bool)
+	delivery *deliveryClock
+	first    sync.Once
+	report   func(bool)
 }
 
 func (c *observedConn) Read(b []byte) (int, error) {
 	n, err := c.poolConn.Read(b)
 	if n > 0 {
+		c.delivery.received()
 		c.first.Do(func() { c.report(true) })
 	} else if streamEnded(err) {
 		c.first.Do(func() { c.report(false) })

@@ -15,31 +15,6 @@ type probeRequest func(context.Context, string, int64) probeReply
 
 const probeSatisfied = "отменено · достаточно ответов"
 
-func probeIndex(target string) int {
-	switch target {
-	case connectivityURL:
-		return 0
-	case traceURL:
-		return 1
-	case backupTraceURL:
-		return 2
-	case sampleURL:
-		return 3
-	case sampleMirror:
-		return 4
-	}
-	return -1
-}
-
-func probeLabel(target string) string {
-	if index := probeIndex(target); index >= 0 {
-		// Only the five built-in HTTPS checks can reach this branch.
-		purpose := [...]string{"проверка текста", "выходной IP", "выходной IP и страна", "контрольная загрузка", "зеркало загрузки"}
-		return target + " · " + purpose[index] + " · " + probeNames[index]
-	}
-	return "HTTPS"
-}
-
 func probeBudget(previous int64, congested bool) time.Duration {
 	budget := min(int64(5500), max(int64(3000), previous*2+1000))
 	if congested {
@@ -51,6 +26,16 @@ func probeBudget(previous int64, congested bool) time.Duration {
 // Require valid replies from two services, including a content check.
 func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch probeRequest) bool {
 	c.services = probeMarks{}
+	c.limited, c.serviceFailure = [serviceCount]bool{}, [serviceCount]bool{}
+	c.onlyEOF = false
+	c.uncertain, c.confirmed, c.slow, c.problem = false, false, false, ""
+	plan := c.plan()
+	defer func() {
+		if ctx.Err() != context.Canceled {
+			c.recordServices()
+		}
+	}()
+	eof, earlyTimeouts := 0, 0
 	budget := probeBudget(max(c.previousMS, c.MS), c.congested || c.recheck)
 	c.details += " | лимит раунда=" + budget.String()
 	hits, hard, timeouts := 0, 0, 0
@@ -59,16 +44,32 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	content := false
 	roundNumber := 0
 	round := func(urls ...string) {
+		active := urls[:0]
+		for _, target := range urls {
+			if target != "" {
+				active = append(active, target)
+			}
+		}
+		urls = active
+		if len(urls) == 0 || ctx.Err() != nil {
+			return
+		}
 		roundNumber++
 		c.details += fmt.Sprintf(" | раунд %d · запросов %d", roundNumber, len(urls))
-		t, cancel := context.WithTimeout(ctx, budget)
+		// With one valid reply, leave time for a different origin if both
+		// complementary requests stall. Never extend the profile deadline.
+		limit := budget
+		if deadline, ok := ctx.Deadline(); ok && roundNumber > 1 && hits < 2 {
+			limit = min(limit, max(time.Second, time.Until(deadline)/2))
+		}
+		t, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		out := make(chan probeReply, len(urls))
 		for _, url := range urls {
 			go func() {
 				n := int64(8192)
-				if url == sampleURL || url == sampleMirror {
-					n = 57609
+				if size := probeServices[probeIndex(url)].size; size > 0 {
+					n = size
 				}
 				v := fetch(t, url, n)
 				v.url = url
@@ -97,38 +98,45 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 				continue
 			}
 			serviceIndex := c.services.note(v)
+			if serviceIndex < 0 {
+				continue
+			}
+			c.serviceFailure[serviceIndex] = serviceFailure(v.reason)
+			c.limited[serviceIndex] = v.reason == "сервис проверки HTTP 429"
 			if v.reason != "" {
 				if strings.Contains(v.reason, "таймаут") {
 					timeouts++
+					if !serviceFailure(v.reason) {
+						earlyTimeouts++
+					}
 				}
 				if hardProbeFailure(v.reason) {
 					hard++
+					if strings.HasSuffix(v.reason, " EOF") {
+						eof++
+					}
 				}
 				continue
 			}
-			switch v.url {
-			case connectivityURL:
-				if strings.TrimSpace(v.body) != "success" {
+			service := probeServices[serviceIndex]
+			switch service.kind {
+			case textCheck, sampleCheck:
+				if !service.validContent(v.body) {
 					continue
 				}
 				content = true
-			case sampleURL, sampleMirror:
-				if len(v.body) != 57609 {
-					continue
-				}
-				content = true
-			default:
-				addr, code := traceResult(v.body)
+			case locationCheck:
+				addr, code := service.location(v.body)
 				if addr == "" {
 					continue
 				}
 				if ip == "" || cc == "" && code != "" {
 					ip, cc = addr, code
 				}
+			default:
+				continue
 			}
-			if serviceIndex >= 0 {
-				c.services[serviceIndex] = 1
-			}
+			c.services[serviceIndex] = 1
 			hits++
 			ms = max(ms, v.ms, 1)
 			if hits >= 2 && content && i+1 < len(urls) {
@@ -157,33 +165,52 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		primaryIP, alternateIP = alternateIP, primaryIP
 		primaryContent, alternateContent = alternateContent, primaryContent
 	}
-	round(primaryContent, primaryIP)
+	// A service can be used at most once per verification. A paused
+	// primary is replaced with a different provider of the same kind.
+	try := func(targets ...string) {
+		for i, u := range targets {
+			targets[i] = plan.prefer(u)
+		}
+		round(targets...)
+	}
+	try(primaryContent, primaryIP)
 	if ctx.Err() == nil && timeouts < 2 && hits < 2 {
 		switch {
 		case hits == 1 && !content:
-			// An IP is already known. Waiting for a second IP can consume
-			// the entire remaining budget without ever checking content.
-			round(alternateContent, sampleMirror)
+			try(alternateContent, sampleMirror)
 		case hits == 1:
-			// Either an IP or independent content can complete this check.
-			round(alternateIP, alternateContent)
-			if hits == 1 && ctx.Err() == nil {
-				round(sampleMirror)
+			try(alternateIP, alternateContent)
+			if hits == 1 && timeouts < 2 {
+				try(sampleMirror)
 			}
 		case c.recheck:
 			if hard == 2 {
-				round(connectivityURL)
+				try(connectivityURL)
 			} else {
-				round(connectivityURL, sampleMirror)
+				try(connectivityURL, sampleMirror)
 			}
-			if hits == 1 && ctx.Err() == nil {
-				round(traceURL)
+			if hits == 1 {
+				try(traceURL)
 			}
 		default:
-			round(backupTraceURL)
-			if hits == 1 && ctx.Err() == nil {
-				round(sampleURL, sampleMirror)
+			try(backupTraceURL)
+			if hits == 1 {
+				try(sampleURL, sampleMirror)
 			}
+		}
+	}
+	// Destination outages must not stop the search after one pair of
+	// timeouts. Don't fan out if the VPN server itself could not be reached.
+	if ctx.Err() == nil && hits < 2 && earlyTimeouts < 2 && hard < 3 {
+		c.details += " | резервные сервисы"
+		first := plan.reserve(textCheck)
+		if hits == 1 && content {
+			round(first, plan.reserve(locationCheck))
+		} else {
+			round(first, plan.reserve(textCheck))
+		}
+		if hits == 1 && content && ctx.Err() == nil {
+			round(plan.reserve(locationCheck))
 		}
 	}
 	c.details += fmt.Sprintf(" | подтверждений HTTPS=%d/2", min(hits, 2))
@@ -195,7 +222,7 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	if hits == 0 && timeouts >= 2 {
 		c.details += fmt.Sprintf(" | таймаутов %d · раунд завершён", timeouts)
 	}
-	c.slow = timeouts >= 2
+	c.slow = timeouts >= 2 && hits < 2
 	if ctx.Err() != nil || hits < 2 || !content {
 		c.uncertain = true
 		c.problem = "проверка не завершена"
@@ -207,6 +234,7 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		if ctx.Err() == nil && hits == 0 && hard == 3 {
 			c.uncertain = false
 			c.confirmed = true
+			c.onlyEOF = eof == 3
 			c.problem = "три отказа туннеля"
 		}
 		return false

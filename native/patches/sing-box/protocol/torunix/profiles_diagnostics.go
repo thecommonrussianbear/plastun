@@ -57,26 +57,35 @@ func serviceResult(target, body, why string, limit int64) string {
 		}
 		return stage + " · " + reason
 	}
-	switch target {
-	case connectivityURL:
-		if strings.TrimSpace(body) != "success" {
-			return "проверка текста · ожидалось success, получен другой ответ"
+	if i := probeIndex(target); i >= 0 {
+		s := probeServices[i]
+		switch s.kind {
+		case textCheck:
+			if !s.validContent(body) {
+				return "проверка текста · ожидалось " + strings.ReplaceAll(s.expected, "\n", " ") + ", получен другой ответ"
+			}
+			if target == connectivityURL {
+				return "текст success · OK"
+			}
+			return "контрольный текст · OK"
+		case locationCheck:
+			ip, cc := s.location(body)
+			if ip == "" {
+				return "проверка ответа · нет допустимого публичного IP"
+			}
+			if cc == "" {
+				return "IP получен · страна не указана"
+			}
+			return "IP получен · страна " + cc
+		case speedOnly, sampleCheck:
+			if int64(len(body)) != limit {
+				return fmt.Sprintf("проверка размера · %d из %d Б", len(body), limit)
+			}
+			if !s.validContent(body) {
+				return "контрольная сумма не совпала"
+			}
+			return fmt.Sprintf("размер %d Б · OK", limit)
 		}
-		return "текст success · OK"
-	case traceURL, backupTraceURL:
-		ip, cc := traceResult(body)
-		if ip == "" {
-			return "проверка ответа · нет допустимого публичного IP"
-		}
-		if cc == "" {
-			return "IP получен · страна не указана"
-		}
-		return "IP получен · страна " + cc
-	case sampleURL, sampleMirror:
-		if int64(len(body)) != limit {
-			return fmt.Sprintf("проверка размера · %d из %d Б", len(body), limit)
-		}
-		return fmt.Sprintf("размер %d Б · OK", limit)
 	}
 	return "OK"
 }

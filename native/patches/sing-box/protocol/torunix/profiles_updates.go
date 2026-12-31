@@ -192,17 +192,16 @@ func (g *profiles) logIssues(pass int, issues probeIssues) {
 
 // The URL and response stay on the worker. One byte per service is sufficient
 // to tell a failing test service from failures across all destinations.
-var probeNames = [...]string{"Firefox", "ipify", "ident", "GitHub", "jsDelivr"}
-
-type probeMarks [len(probeNames)]byte
+type probeMarks [serviceCount]byte
 
 var timedStages = [...]string{"TCP", "туннель", "TLS", "запрос", "заголовки", "чтение", "DNS"}
 
 const timedMark = 6
 
 type serviceStats struct {
-	services [len(probeNames)][5]int
-	stages   [len(timedStages) + 1]int
+	speedOK, speedFailed [serviceCount]int
+	services             [serviceCount][5]int
+	stages               [len(timedStages) + 1]int
 }
 
 func (m *probeMarks) note(reply probeReply) int {
@@ -231,6 +230,8 @@ func (m *probeMarks) note(reply probeReply) int {
 
 func (s *serviceStats) add(c *candidate) {
 	for i, mark := range c.services {
+		s.speedOK[i] += int(c.speedOK[i])
+		s.speedFailed[i] += int(c.speedFailed[i])
 		if mark >= timedMark {
 			s.stages[mark-timedMark]++
 			mark = 2
@@ -256,15 +257,22 @@ func (g *profiles) logServices(pass int, stats serviceStats) {
 		g.logUpdate(fmt.Sprintf("VPN · обход %d · таймауты запросов по этапам · %s", pass, strings.Join(parts, " · ")))
 	}
 	for i, row := range stats.services {
-		if row == [5]int{} {
+		if row == [5]int{} && stats.speedOK[i]+stats.speedFailed[i] == 0 {
 			continue
 		}
-		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · ответ принят %d · таймаутов %d · обрывов %d · других ошибок %d · неверных ответов %d", pass, probeNames[i], row[0], row[1], row[2], row[3], row[4]) + " · " + probeHost(i))
+		var state string
+		if d := g.probes.paused(i); d > 0 {
+			state = fmt.Sprintf(" · временно исключён, осталось %d с", int(d.Seconds())+1)
+		}
+		if stats.speedOK[i]+stats.speedFailed[i] > 0 {
+			state += fmt.Sprintf(" · замер скорости · загрузок %d · сбоев %d", stats.speedOK[i], stats.speedFailed[i])
+		}
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · ответ принят %d · таймаутов %d · обрывов %d · других ошибок %d · неверных ответов %d", pass, probeServices[i].name, row[0], row[1], row[2], row[3], row[4]) + " · " + probeHost(i) + state)
 	}
 }
 
 func probeHost(index int) string {
-	address := [...]string{connectivityURL, traceURL, backupTraceURL, sampleURL, sampleMirror}[index]
+	address := probeServices[index].url
 	host, _, _ := strings.Cut(strings.TrimPrefix(address, "https://"), "/")
 	host, _, _ = strings.Cut(host, "?")
 	return host

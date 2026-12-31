@@ -33,7 +33,7 @@ vpn(){
     printf '%s\n' "$log"; return 1;
   }
   printf '%s\n' "$log"
-  grep -Fq -- "--- PASS: $test (" <<<"$log"
+  grep -Eq "^--- PASS: ${test} [(]" <<<"$log"
 }
 
 tor(){
@@ -67,6 +67,18 @@ check(){
   fi
   echo "::endgroup::"
 }
+
+# Build already ran the native tests on both desktops (even on cache hits).
+# Require named, successful results. A missing, renamed or skipped test must
+# not pass just because the rest of the Go package succeeded.
+check vpn_probe_partial vpn TestVPNPartialServiceOutage
+check vpn_probe_total vpn TestVPNTotalServiceOutage
+check vpn_probe_recovery vpn TestVPNServiceRecovery
+check vpn_probe_active vpn TestVPNActiveProbeOutage
+
+if [[ $platform != android && ${2:-} == --probe-results ]]; then
+  exit "$failed"
+fi
 
 check vpn_failover vpn TestFailureUsesFastestRemainingInCountry
 check vpn_reconnect vpn TestVPNReconnectTraffic

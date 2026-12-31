@@ -10,13 +10,19 @@ TITLES={
     "windows":"Windows x64", "linux-packages":"RPM и Flatpak", "systemd":"Linux · служба systemd",
     "e2e-apks":"Android x86_64", "e2e":"Android 14 · API 34", "bundle":"Общий архив сборок"
 }
-SWITCHES=("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage","vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit")
+SWITCHES=("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_outage",
+          "vpn_probe_partial","vpn_probe_total","vpn_probe_recovery","vpn_probe_active",
+          "vpn_dead_prefix","vpn_real_traffic","vpn_gain","tor_bridge","tor_exit")
 LABELS={
     "vpn_failover":"VPN · обрыв и переход на самый быстрый резерв в выбранной стране",
     "vpn_reconnect":"VPN · восстановление передачи данных с готовым резервом и без него",
     "vpn_sweep":"VPN · непрерывный обход при смене сервера, перепроверка и очистка журналов",
     "vpn_countries":"VPN · страны по мере проверки",
     "vpn_geo_outage":"VPN · отказ геосервисов, локальный GeoIP и ограничение страны",
+    "vpn_probe_partial":"VPN · частичная недоступность проверочных сервисов",
+    "vpn_probe_total":"VPN · полный отказ сервисов, новый маршрут не подтверждён",
+    "vpn_probe_recovery":"VPN · возврат восстановившихся проверочных сервисов",
+    "vpn_probe_active":"VPN · сохранение рабочего маршрута при отказе сервисов",
     "vpn_dead_prefix":"VPN · 100 недоступных серверов перед рабочим",
     "vpn_real_traffic":"VPN · VLESS и HTTPS, массовые EOF и восстановление",
     "vpn_gain":"VPN · сохранение при +9,9%, смена при +10% и выбор страны",

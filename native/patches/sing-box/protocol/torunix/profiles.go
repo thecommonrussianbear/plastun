@@ -51,6 +51,10 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
+	probes                                *servicePool
+	onlyEOF                               bool
+	limited, serviceFailure               [serviceCount]bool
+	speedOK, speedFailed                  [serviceCount]byte
 	services                              probeMarks
 	details                               string
 	uncertain, confirmed, slow, congested bool
@@ -75,6 +79,7 @@ type candidate struct {
 	scope   *adapter.Scope
 }
 type profiles struct {
+	probes      servicePool
 	excluded    map[string]bool
 	torVerified atomic.Bool
 	starters    []string
@@ -90,6 +95,7 @@ type profiles struct {
 	active      *candidate
 	failures    atomic.Int32
 	traffic     trafficWindow
+	delivery    *deliveryClock
 	broken      atomic.Bool
 	cooldown    map[string]time.Time
 	retained    map[string]string
@@ -167,7 +173,7 @@ func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksadd
 		}
 		g.mu.RLock()
 	}
-	c := g.active
+	c, delivery := g.active, g.delivery
 	if c != nil {
 		c.users.Add(1)
 	}
@@ -184,7 +190,7 @@ func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksadd
 		c.release()
 		return nil, err
 	}
-	return &observedConn{poolConn: &poolConn{Conn: conn, release: c.release}, report: func(ok bool) { g.observe(c, host, ok) }}, nil
+	return &observedConn{poolConn: &poolConn{Conn: conn, release: c.release}, delivery: delivery, report: func(ok bool) { g.observe(c, host, ok) }}, nil
 }
 func (g *profiles) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
@@ -382,6 +388,9 @@ func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 	c.problem = ""
 	c.details = ""
 	c.services = probeMarks{}
+	c.probes = &g.probes
+	c.speedOK, c.speedFailed = [serviceCount]byte{}, [serviceCount]byte{}
+	c.onlyEOF = false
 	c.uncertain, c.confirmed, c.slow = false, false, false
 	start := time.Now()
 	if !g.activate(ctx, c) {
@@ -400,12 +409,7 @@ func (g *profiles) trace(ctx context.Context, c *candidate) bool {
 		}
 	}
 	if c.Protocol != "tor" {
-		return g.cfg.verifyVPN(ctx, c, func(t context.Context, url string, n int64) probeReply {
-			w := candidate{live: c.live}
-			at := time.Now()
-			b, r := w.check(t, url, n)
-			return probeReply{body: b, reason: r, details: w.details, ms: time.Since(at).Milliseconds()}
-		})
+		return g.cfg.verifyVPN(ctx, c, c.request)
 	}
 	ip, loc, ms := g.cfg.verifyRoute(ctx, func(t context.Context, url string) string { body, _ := c.check(t, url, 8192); return body })
 	if ms == 0 || ip == "" || loc == "" {
@@ -449,6 +453,7 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	if c.onVerified != nil {
 		c.onVerified(c.result)
 	}
+	g.cfg.enrichLocation(ctx, c, c.request)
 	ms := c.MS
 	if g.cfg.Strategy == "auto" || g.cfg.Strategy == "" {
 		if past := c.previousMS; past > 0 {
@@ -456,33 +461,8 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 		}
 	}
 	if time.Since(c.qualityAt) >= 5*time.Minute {
-		c.details += " | замер скорости · 3 загрузки по 57609 Б"
 		c.qualityAt = time.Now()
-		c.SpeedKbps, c.Stability = 0, 0
-		var times []int64
-		size := int64(57609)
-		target := sampleURL
-		for i := 0; i < 3 && ctx.Err() == nil; i++ {
-			t := time.Now()
-			sample, _ := c.check(ctx, target, size)
-			if i == 0 && int64(len(sample)) != size && ctx.Err() == nil && g.cfg.Strategy != "eco" {
-				target = sampleMirror
-				t = time.Now()
-				sample, _ = c.check(ctx, target, size)
-			}
-			if int64(len(sample)) != size {
-				break
-			}
-			times = append(times, max(int64(1), time.Since(t).Milliseconds()))
-		}
-		if len(times) == 3 {
-			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
-			c.SpeedKbps = size * 8 / times[1]
-			c.Stability = 100 * times[0] / times[2]
-			c.details += fmt.Sprintf(" | %d кбит/с · стабильность %d%%", c.SpeedKbps, c.Stability)
-		} else {
-			c.details += fmt.Sprintf(" | скорость не измерена · полных загрузок %d/3", len(times))
-		}
+		c.measureSpeed(ctx, g.cfg.Strategy == "eco", c.request)
 	}
 	if c.SpeedKbps > 0 {
 		penalty := 131072/c.SpeedKbps + 100 - c.Stability
@@ -742,6 +722,10 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	}
 	if old != c {
 		g.traffic = trafficWindow{}
+		g.delivery = nil
+		if c != nil {
+			g.delivery = &deliveryClock{start: time.Now()}
+		}
 		g.broken.Store(false)
 		g.failures.Store(0)
 	}
@@ -795,7 +779,7 @@ func (g *profiles) shouldSwitch(next, current *candidate) bool {
 		return false
 	}
 	if g.cfg.Strategy != "latency" && g.cfg.Strategy != "eco" && next.Protocol != "tor" && current.Protocol != "tor" {
-		if next.SpeedKbps <= 0 {
+		if next.SpeedKbps <= 0 || current.SpeedKbps <= 0 {
 			return false
 		}
 		return next.SpeedKbps*10 >= current.SpeedKbps*11
@@ -1126,45 +1110,36 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		}
 		healthAt = time.Now().Add(period)
 		old := g.active
+		previous := old.result
 		at := time.Now()
 		ok := !burst && measure(ctx, old)
-		if !burst && ctx.Err() == nil {
-			g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
-		}
 		// A failed IP lookup alone does not mean the tunnel stopped working.
 		if !burst && !ok && !old.confirmed && !old.uncertain && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
+			g.logCheck(old, 0, 0, 0, time.Since(at), false, false)
 			score := old.Score
 			at = time.Now()
 			t, cancel := context.WithTimeout(ctx, 9*time.Second)
 			ok = trace(t, old)
 			cancel()
-			if ctx.Err() == nil {
-				g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
-			}
 			old.Score = score
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !burst {
+			if ok && old.Protocol != "tor" {
+				keepVerifiedLocation(previous, &old.result)
+			}
+			// Only a previously admitted VPN can stay online without a fresh
+			// quorum. A failed control service alone is not a broken tunnel.
+			if !ok && g.keepDuringOutage(old) {
+				g.logCheck(old, 0, 0, 0, time.Since(at), false, false)
+				return
+			}
+			g.logCheck(old, 0, 0, 0, time.Since(at), ok, false)
 		}
 		burst = burst || g.broken.Load()
 		if burst || !ok || !g.eligible(old) {
-			if ctx.Err() != nil {
-				return
-			}
-			// If both location providers failed, verify actual HTTPS transfer
-			// before discarding the last usable automatic VPN route.
-			if !burst && !ok && !old.confirmed && len(top) == 1 && g.cfg.Country == "" && old.Protocol != "tor" &&
-				old.live != nil && g.failures.Load() < 3 && g.eligible(old) {
-				t, cancel := context.WithTimeout(ctx, 5*time.Second)
-				at = time.Now()
-				old.details = " | резервная проверка действующего маршрута"
-				body, _ := old.check(t, sampleURL, 57609)
-				cancel()
-				if ctx.Err() == nil {
-					g.logCheck(old, 0, 0, 0, time.Since(at), len(body) == 57609, false)
-				}
-				if len(body) == 57609 {
-					g.failures.Store(0)
-					return
-				}
-			}
 			// A failed route has no performance threshold. Publish the best
 			// surviving verified route before any disk cleanup or new probes.
 			avoid = ""
@@ -1672,7 +1647,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						remember(early)
 						owner := candidates[early.ID]
 						announce(&candidate{result: early, manual: owner.manual})
-						if live := g.active; live != nil && live.parent == owner && early.Country != "" {
+						if live := g.active; live != nil && live.parent == owner && (early.Country != "" || early.IP != "") {
 							live.result = early
 							g.selectRoute(live)
 						}
@@ -1727,6 +1702,10 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 							break
 						}
 					}
+				}
+				if same && !r.ok && c.onlyEOF && g.recentTraffic(current) {
+					c.confirmed, c.uncertain = false, true
+					c.details += " | действующий маршрут передаёт данные"
 				}
 				paused := time.Now().Before(g.cooldown[c.ID])
 				if ctx.Err() == nil {
@@ -1795,6 +1774,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					return
 				}
 				delete(g.excluded, c.ID)
+				if same {
+					keepVerifiedLocation(current.result, &c.result)
+				}
 				if recheck {
 					recovered++
 				}

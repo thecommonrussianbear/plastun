@@ -170,6 +170,19 @@ jobs:
         if: steps.native-cache.outputs.cache-hit != 'true'
         run: native/build-libbox.sh
 
+      # Compile the test package for real phones with the same pinned NDK and
+      # source as libbox. Its Go sources are part of the native cache key.
+      # Never ship this executable in the APK or run it on the host.
+      - name: Compile VPN probe outage tests for Android ARM64
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          source native/versions.env
+          cd native/work/sing-box
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 go test -c -trimpath -buildvcs=false \
+            -ldflags "-checklinkname=0 -s -w" -tags "$SING_BOX_TAGS" \
+            -o "$RUNNER_TEMP/plastun-probes-arm64.test" ./protocol/torunix
+
       - name: Fetch bundled resources (bridges, geoip, geosite)
         run: scripts/fetch-bundled-resources.sh
 
@@ -269,6 +282,10 @@ jobs:
       vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.switches.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_probe_partial: ${{ steps.switches.outputs.vpn_probe_partial || steps.probes.outputs.vpn_probe_partial || 'skipped' }}
+      vpn_probe_total: ${{ steps.switches.outputs.vpn_probe_total || steps.probes.outputs.vpn_probe_total || 'skipped' }}
+      vpn_probe_recovery: ${{ steps.switches.outputs.vpn_probe_recovery || steps.probes.outputs.vpn_probe_recovery || 'skipped' }}
+      vpn_probe_active: ${{ steps.switches.outputs.vpn_probe_active || steps.probes.outputs.vpn_probe_active || 'skipped' }}
       vpn_dead_prefix: ${{ steps.switches.outputs.vpn_dead_prefix || 'skipped' }}
       vpn_real_traffic: ${{ steps.switches.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
@@ -296,7 +313,12 @@ jobs:
           PLASTUN_TEST_ONLY: ${{ steps.linux-native.outputs.cache-hit == 'true' && '1' || '0' }}
           PLASTUN_RACE: ${{ inputs.full && '1' || '0' }}
         run: bash native/build-linux.sh
-      - name: Linux VPN failover, 10% gain and Tor bridge and exit switching
+      - name: Require Linux VPN probe outage and recovery test results
+        id: probes
+        if: success() && !inputs.full
+        shell: bash
+        run: bash scripts/check-switches.sh linux --probe-results
+      - name: Linux VPN probe outages, failover, 10% gain and Tor bridge and exit switching
         id: switches
         if: inputs.full && always() && !cancelled()
         shell: bash
@@ -492,6 +514,10 @@ jobs:
       vpn_sweep: ${{ steps.switches.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.switches.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.switches.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_probe_partial: ${{ steps.switches.outputs.vpn_probe_partial || steps.probes.outputs.vpn_probe_partial || 'skipped' }}
+      vpn_probe_total: ${{ steps.switches.outputs.vpn_probe_total || steps.probes.outputs.vpn_probe_total || 'skipped' }}
+      vpn_probe_recovery: ${{ steps.switches.outputs.vpn_probe_recovery || steps.probes.outputs.vpn_probe_recovery || 'skipped' }}
+      vpn_probe_active: ${{ steps.switches.outputs.vpn_probe_active || steps.probes.outputs.vpn_probe_active || 'skipped' }}
       vpn_dead_prefix: ${{ steps.switches.outputs.vpn_dead_prefix || 'skipped' }}
       vpn_real_traffic: ${{ steps.switches.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.switches.outputs.vpn_gain || 'skipped' }}
@@ -523,7 +549,12 @@ jobs:
           PLASTUN_TEST_ONLY: ${{ steps.native.outputs.cache-hit == 'true' && '1' || '0' }}
         shell: bash
         run: bash native/build-windows.sh
-      - name: Windows VPN failover, 10% gain and Tor bridge and exit switching
+      - name: Require Windows VPN probe outage and recovery test results
+        id: probes
+        if: success() && !inputs.full
+        shell: bash
+        run: bash scripts/check-switches.sh windows --probe-results
+      - name: Windows VPN probe outages, failover, 10% gain and Tor bridge and exit switching
         id: switches
         if: inputs.full && always() && !cancelled()
         shell: bash
@@ -970,6 +1001,10 @@ jobs:
       vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_probe_partial: ${{ steps.device.outputs.vpn_probe_partial || 'skipped' }}
+      vpn_probe_total: ${{ steps.device.outputs.vpn_probe_total || 'skipped' }}
+      vpn_probe_recovery: ${{ steps.device.outputs.vpn_probe_recovery || 'skipped' }}
+      vpn_probe_active: ${{ steps.device.outputs.vpn_probe_active || 'skipped' }}
       vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
       vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
@@ -1040,7 +1075,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_probe_partial|vpn_probe_total|vpn_probe_recovery|vpn_probe_active|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1065,6 +1100,10 @@ jobs:
       vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_probe_partial: ${{ steps.device.outputs.vpn_probe_partial || 'skipped' }}
+      vpn_probe_total: ${{ steps.device.outputs.vpn_probe_total || 'skipped' }}
+      vpn_probe_recovery: ${{ steps.device.outputs.vpn_probe_recovery || 'skipped' }}
+      vpn_probe_active: ${{ steps.device.outputs.vpn_probe_active || 'skipped' }}
       vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
       vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
@@ -1135,7 +1174,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_probe_partial|vpn_probe_total|vpn_probe_recovery|vpn_probe_active|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -1160,6 +1199,10 @@ jobs:
       vpn_sweep: ${{ steps.device.outputs.vpn_sweep || 'skipped' }}
       vpn_countries: ${{ steps.device.outputs.vpn_countries || 'skipped' }}
       vpn_geo_outage: ${{ steps.device.outputs.vpn_geo_outage || 'skipped' }}
+      vpn_probe_partial: ${{ steps.device.outputs.vpn_probe_partial || 'skipped' }}
+      vpn_probe_total: ${{ steps.device.outputs.vpn_probe_total || 'skipped' }}
+      vpn_probe_recovery: ${{ steps.device.outputs.vpn_probe_recovery || 'skipped' }}
+      vpn_probe_active: ${{ steps.device.outputs.vpn_probe_active || 'skipped' }}
       vpn_dead_prefix: ${{ steps.device.outputs.vpn_dead_prefix || 'skipped' }}
       vpn_real_traffic: ${{ steps.device.outputs.vpn_real_traffic || 'skipped' }}
       vpn_gain: ${{ steps.device.outputs.vpn_gain || 'skipped' }}
@@ -1233,7 +1276,7 @@ jobs:
         if: always()
         run: |
           if test -s e2e-out/results.txt; then
-            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
+            grep -Ex '((android_(ui|idle|preview|vpn_preview|vpn|handoff|screen|endurance)|mixed_start|cold_start|vpn_failover|vpn_reconnect|vpn_sweep|vpn_countries|vpn_geo_outage|vpn_probe_partial|vpn_probe_total|vpn_probe_recovery|vpn_probe_active|vpn_dead_prefix|vpn_real_traffic|vpn_gain|tor_bridge|tor_exit)=(success|failure|skipped)|(mixed_ms|cold_ms)=[0-9]{1,6})' e2e-out/results.txt >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/upload-artifact@v4
