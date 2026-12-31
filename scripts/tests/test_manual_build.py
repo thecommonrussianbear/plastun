@@ -122,11 +122,14 @@ class ManualBuildTests(unittest.TestCase):
         y=(ROOT/".github/workflows/build.yml").read_text()
         self.assertIn("workflow_dispatch:",y)
         full=(ROOT/".github/workflows/full-test.yml").read_text()
-        for workflow in (y.split("  workflow_call:")[0], full):
+        for workflow, default in ((y.split("  workflow_call:")[0], "true"), (full, "false")):
             self.assertNotRegex(workflow,r"(?m)^  (push|pull_request|schedule):")
             self.assertIn("  workflow_dispatch:", workflow)
-            self.assertRegex(workflow, r"(?m)^      publish:\n        description: .+\n        type: boolean\n        default: false$")
+            self.assertRegex(workflow, r"(?m)^      publish:\n        description: .+\n        type: boolean\n        default: "+default+"$")
             self.assertIn("      release:\n",workflow)
+            self.assertIn("        required: false", workflow.split("      release:\n", 1)[1].split("\n\n", 1)[0])
+        self.assertIn("inputs.publish && 'plastun-release' ||", y)
+        self.assertIn("run: python3 scripts/build-version.py", y)
         self.assertIn("uses: ./.github/workflows/build.yml",full)
         self.assertIn("      full: true",full)
         self.assertIn("publish: ${{ inputs.publish }}",full)
@@ -300,8 +303,16 @@ class BundleTests(unittest.TestCase):
         y = (ROOT/".github/workflows/build.yml").read_text()
         script = y.split("\n  release:\n",1)[1].split("        run: |\n",1)[1]
         # Run the real packaging commands offline. No token or repository access.
-        stub = r'''gh() { printf '%s\n' "$@" > ../args; echo https://example.invalid/release; }
-'''
+        stub = r"""gh() {
+            if [[ "$1" == api ]]; then
+                [[ "$2" == repos/test/plastun/git/matching-refs/tags/v1.0.0 ]] || return 2
+                echo "$EXISTING_TAG"
+                return 0
+            fi
+            printf '%s\n' "$@" > ../args
+            echo https://example.invalid/release
+        }
+"""
         (self.folder/"plastun-1.0.0.apk").write_bytes(self.debug.read_bytes())
         self.check(self.folder, "1.0.0", True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -309,7 +320,7 @@ class BundleTests(unittest.TestCase):
             dist = shutil.copytree(self.folder,root/"dist")
             summary = root/"summary"
             env = dict(PATH=os.environ["PATH"], RELEASE_TAG="v1.0.0", SIGN_KEY="",
-                       GITHUB_SHA="abc123", GITHUB_STEP_SUMMARY=str(summary))
+                       GH_REPO="test/plastun", GITHUB_SHA="abc123", GITHUB_STEP_SUMMARY=str(summary))
             def publish():
                 return subprocess.run(["bash", "-e", "-c", stub+textwrap.dedent(script)],
                                       cwd=root, env=env, capture_output=True, text=True)
@@ -319,6 +330,11 @@ class BundleTests(unittest.TestCase):
             self.assertFalse((root/"args").exists())
             self.assertFalse(summary.exists())
             shutil.copyfile(self.folder/"app.deb", package)
+            env["EXISTING_TAG"] = "refs/tags/v1.0.0"
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertFalse((root/"args").exists())
+            self.assertFalse(summary.exists())
+            env["EXISTING_TAG"] = "refs/tags/v1.0.0-rc1"
             result = publish()
             self.assertEqual(result.returncode, 0, result.stderr)
             args = (root/"args").read_text().splitlines()

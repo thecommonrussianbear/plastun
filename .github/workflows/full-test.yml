@@ -22,7 +22,7 @@ on:
         options: ['15', '1', '60', '180']
       release:
         type: string
-        description: "Версия X.Y.Z, обязательна при публикации"
+        description: "Версия X.Y.Z без v (оставьте пустой для автоматического выбора)"
         required: false
 
 permissions:

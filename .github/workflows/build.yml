@@ -6,9 +6,9 @@ on:
       publish:
         description: "Опубликовать релиз на GitHub после сборки (без эмуляторов)"
         type: boolean
-        default: false
+        default: true
       release:
-        description: "Версия X.Y.Z, обязательна при публикации"
+        description: "Версия X.Y.Z без v (оставьте пустой для автоматического выбора)"
         type: string
         required: false
   workflow_call:
@@ -47,7 +47,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: plastun-${{ inputs.full && 'full' || 'build' }}-${{ github.ref }}
+  # Reserve the version selection and publication together, across both workflows and refs.
+  group: ${{ inputs.publish && 'plastun-release' || format('plastun-{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -90,35 +91,17 @@ jobs:
           if [[ "${{ inputs.full }}" == true ]]; then
             python3 -m unittest discover -s scripts/tests -v -b
           else
-            python3 -m unittest -v -b scripts.tests.test_contracts scripts.tests.test_stage_desktop scripts.tests.test_linux_ci
+            python3 -m unittest -v -b scripts.tests.test_contracts scripts.tests.test_stage_desktop scripts.tests.test_linux_ci \
+              scripts.tests.test_build_version scripts.tests.test_manual_build.BundleTests
           fi
       - name: Resolve build versions
         id: version
         env:
           RELEASE_INPUT: ${{ inputs.release }}
-        run: |
-          # GitHub run numbers belong to individual workflows. Use one clock for
-          # both APKs, with separate values for builds started in the same second.
-          code=$(( ( $(date -u +%s) - 1735689600 ) * 2 + ${{ inputs.full && 1 || 0 }} ))
-          (( code > 0 && code <= 2100000000 )) || exit 1
-          if [[ -z "$RELEASE_INPUT" ]]; then
-            if [[ "${{ inputs.publish }}" == true ]]; then
-              echo "::error::Для публикации укажите версию X.Y.Z в поле release"
-              exit 1
-            fi
-            RELEASE_INPUT="0.$(( code / 1000000000 )).$(( code % 1000000000 ))"
-          fi
-          [[ "$RELEASE_INPUT" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
-          version="$RELEASE_INPUT"
-          deb_version="$version"
-          dpkg --validate-version "$deb_version"
-
-          # Version strings do not include the repository or commit hash.
-          {
-            echo "apk=$version"
-            echo "deb=$deb_version"
-            echo "code=$code"
-          } >> "$GITHUB_OUTPUT"
+          FULL_BUILD: ${{ inputs.full && '1' || '0' }}
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-version.py
 
   apk:
     needs: version
@@ -901,7 +884,7 @@ jobs:
       - name: Show where to find the packages when publishing is off
         if: inputs.publish != true
         run: |
-          echo 'Публикация отключена. Сборки доступны в **Artifacts → Plastun-${{ needs.version.outputs.apk }}-all**. Для публикации при новом запуске укажите версию и включите `publish`.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Публикация отключена. Сборки доступны в **Artifacts → Plastun-${{ needs.version.outputs.apk }}-all**. Для публикации в следующем запуске оставьте `publish` включённым в **Build**.' >> "$GITHUB_STEP_SUMMARY"
 
   e2e-apks:
     if: inputs.full
@@ -1287,6 +1270,12 @@ jobs:
             echo "$SIGN_KEY" | base64 -d > "$key"
             openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.release -out SHA256SUMS.release.sig
             assets+=(SHA256SUMS.release.sig)
+          fi
+          # Reject a tag created outside this queue while the packages were building.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$refs"; then
+            echo "::error::Тег $RELEASE_TAG уже занят. Запустите новую сборку с автоматической версией."
+            exit 1
           fi
           url=$(gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Plastun $RELEASE_TAG" "${assets[@]}")
           echo "Опубликован [$RELEASE_TAG]($url)" >> "$GITHUB_STEP_SUMMARY"
