@@ -122,20 +122,32 @@ class ManualBuildTests(unittest.TestCase):
         y=(ROOT/".github/workflows/build.yml").read_text()
         self.assertIn("workflow_dispatch:",y)
         full=(ROOT/".github/workflows/full-test.yml").read_text()
-        self.assertNotRegex(full,r"(?m)^  (push|pull_request|schedule):")
-        self.assertIn("  workflow_dispatch:",full)
-        self.assertNotIn("publish:",y.split("  workflow_call:")[0])
-        self.assertNotIn("contents: write",y)
-        self.assertNotIn("gh release create",y)
+        for workflow in (y.split("  workflow_call:")[0], full):
+            self.assertNotRegex(workflow,r"(?m)^  (push|pull_request|schedule):")
+            self.assertIn("  workflow_dispatch:", workflow)
+            self.assertRegex(workflow, r"(?m)^      publish:\n        description: .+\n        type: boolean\n        default: false$")
+            self.assertIn("      release:\n",workflow)
         self.assertIn("uses: ./.github/workflows/build.yml",full)
         self.assertIn("      full: true",full)
+        self.assertIn("publish: ${{ inputs.publish }}",full)
         self.assertIn("public_test: ${{ inputs.public_test || inputs.publish }}",full)
         self.assertIn("strict_checks: ${{ inputs.strict_checks || inputs.publish }}",full)
-        self.assertIn("  release:\n    needs: validate",full)
-        self.assertIn("if: inputs.publish && needs.validate.result == 'success' && needs.validate.outputs.checks == 'success' && needs.validate.outputs.signed == 'true'",full)
-        self.assertIn("value: ${{ jobs.checks-summary.result }}",y)
+        self.assertIn("PLASTUN_RELEASE_ED25519_B64: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}",full)
         self.assertEqual(full.count("contents: write"),1)
-        self.assertIn("sha256sum --strict -c SHA256SUMS.release",full)
+        self.assertNotIn("gh release create", full)
+        build, release = y.split("\n  release:\n")
+        self.assertNotIn("contents: write", build)
+        self.assertIn("contents: write", release)
+        self.assertIn("needs: [version, apk, bundle, checks-summary]", release)
+        condition = release.split("    if: >-",1)[1].split("    runs-on:",1)[0]
+        self.assertEqual(" ".join(condition.split()),
+            "inputs.publish && !cancelled() && "
+            "needs.version.result == 'success' && needs.apk.result == 'success' && "
+            "needs.apk.outputs.signed == 'true' && needs.bundle.result == 'success' && "
+            "((!inputs.full && needs.checks-summary.result == 'skipped') || "
+            "(inputs.full && needs.checks-summary.result == 'success'))")
+        self.assertIn("RELEASE_TAG: v${{ needs.version.outputs.apk }}",release)
+        self.assertIn("sha256sum --strict -c SHA256SUMS.release",release)
         self.assertIn("PLASTUN_TEST_ONLY:",y)
         self.assertEqual(3,y.count("run: python3 scripts/run-api37.py e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk"))
         self.assertNotIn("reactivecircus/android-emulator-runner",y)
@@ -149,7 +161,7 @@ class ManualBuildTests(unittest.TestCase):
         jobs=dict(re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:|\Z)", y.split("\njobs:\n")[1]))
         full={"e2e-apks","e2e","android35","android37","systemd","soak-linux","soak-windows","checks-summary"}
         basic={"version","apk","deb","windows","core-linux","core-windows","linux-packages","bundle"}
-        self.assertEqual(set(jobs), basic | full)
+        self.assertEqual(set(jobs), basic | full | {"release"})
         for job in full:
             expected="always() && inputs.full" if job=="checks-summary" else "inputs.full"
             self.assertTrue(jobs[job].startswith("    if: "+expected+"\n"),job)
@@ -280,6 +292,43 @@ class BundleTests(unittest.TestCase):
             self.check(self.folder, "1.0.0", True)
         (self.folder/"plastun-1.0.0.apk").write_bytes(self.debug.read_bytes())
         self.check(self.folder, "1.0.0", True)
+
+    def test_release_assets_and_checksum_gate(self):
+        import os, shutil, subprocess, textwrap
+        if os.name != "posix" or not all(shutil.which(x) for x in ("bash", "sha256sum")):
+            self.skipTest("Linux runner required")
+        y = (ROOT/".github/workflows/build.yml").read_text()
+        script = y.split("\n  release:\n",1)[1].split("        run: |\n",1)[1]
+        # Run the real packaging commands offline. No token or repository access.
+        stub = r'''gh() { printf '%s\n' "$@" > ../args; echo https://example.invalid/release; }
+'''
+        (self.folder/"plastun-1.0.0.apk").write_bytes(self.debug.read_bytes())
+        self.check(self.folder, "1.0.0", True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = shutil.copytree(self.folder,root/"dist")
+            summary = root/"summary"
+            env = dict(PATH=os.environ["PATH"], RELEASE_TAG="v1.0.0", SIGN_KEY="",
+                       GITHUB_SHA="abc123", GITHUB_STEP_SUMMARY=str(summary))
+            def publish():
+                return subprocess.run(["bash", "-e", "-c", stub+textwrap.dedent(script)],
+                                      cwd=root, env=env, capture_output=True, text=True)
+            package = dist/"app.deb"
+            package.write_bytes(b"damaged")
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertFalse((root/"args").exists())
+            self.assertFalse(summary.exists())
+            shutil.copyfile(self.folder/"app.deb", package)
+            result = publish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = (root/"args").read_text().splitlines()
+            self.assertEqual(args[:5], ["release","create","v1.0.0","--target","abc123"])
+            assets = {"plastun-1.0.0.apk", "plastun-1.0.0-windows-x64.exe",
+                      "app.deb", "app.rpm", "app.AppImage", "app.flatpak"}
+            self.assertEqual(set(args[9:]), assets | {"SHA256SUMS.release"})
+            manifest = (dist/"SHA256SUMS.release").read_text().splitlines()
+            self.assertEqual({line.split("  ",1)[1] for line in manifest}, assets)
+            self.assertIn("[v1.0.0](https://example.invalid/release)",summary.read_text())
 
     def test_unexpected_file(self):
         (self.folder/"secret.key").touch()

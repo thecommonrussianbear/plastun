@@ -3,8 +3,12 @@ name: Build
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: "Опубликовать релиз на GitHub после сборки (без эмуляторов)"
+        type: boolean
+        default: false
       release:
-        description: "Версия X.Y.Z (необязательно)"
+        description: "Версия X.Y.Z, обязательна при публикации"
         type: string
         required: false
   workflow_call:
@@ -36,13 +40,8 @@ on:
         required: false
       PLASTUN_KEY_PASSWORD:
         required: false
-    outputs:
-      version:
-        value: ${{ jobs.version.outputs.apk }}
-      signed:
-        value: ${{ jobs.apk.outputs.signed }}
-      checks:
-        value: ${{ jobs.checks-summary.result }}
+      PLASTUN_RELEASE_ED25519_B64:
+        required: false
 
 permissions:
   contents: read
@@ -102,7 +101,13 @@ jobs:
           # both APKs, with separate values for builds started in the same second.
           code=$(( ( $(date -u +%s) - 1735689600 ) * 2 + ${{ inputs.full && 1 || 0 }} ))
           (( code > 0 && code <= 2100000000 )) || exit 1
-          if [[ -z "$RELEASE_INPUT" && "${{ inputs.publish }}" != true ]]; then RELEASE_INPUT="0.$(( code / 1000000000 )).$(( code % 1000000000 ))"; fi
+          if [[ -z "$RELEASE_INPUT" ]]; then
+            if [[ "${{ inputs.publish }}" == true ]]; then
+              echo "::error::Для публикации укажите версию X.Y.Z в поле release"
+              exit 1
+            fi
+            RELEASE_INPUT="0.$(( code / 1000000000 )).$(( code % 1000000000 ))"
+          fi
           [[ "$RELEASE_INPUT" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "::error::release must look like 1.2.3"; exit 1; }
           version="$RELEASE_INPUT"
           deb_version="$version"
@@ -893,6 +898,11 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Show where to find the packages when publishing is off
+        if: inputs.publish != true
+        run: |
+          echo 'Публикация отключена. Сборки доступны в **Artifacts → Plastun-${{ needs.version.outputs.apk }}-all**. Для публикации при новом запуске укажите версию и включите `publish`.' >> "$GITHUB_STEP_SUMMARY"
+
   e2e-apks:
     if: inputs.full
     needs: version
@@ -1236,3 +1246,47 @@ jobs:
         with:
           name: e2e-logs-api37
           path: e2e-out/
+
+  release:
+    needs: [version, apk, bundle, checks-summary]
+    # A direct Build skips checks-summary. Full Test must pass it.
+    if: >-
+      inputs.publish && !cancelled() &&
+      needs.version.result == 'success' && needs.apk.result == 'success' &&
+      needs.apk.outputs.signed == 'true' && needs.bundle.result == 'success' &&
+      ((!inputs.full && needs.checks-summary.result == 'skipped') ||
+       (inputs.full && needs.checks-summary.result == 'success'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Plastun-${{ needs.version.outputs.apk }}-all
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: v${{ needs.version.outputs.apk }}
+          SIGN_KEY: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS
+          version=${RELEASE_TAG#v}
+          assets=("plastun-$version.apk" "plastun-$version-windows-x64.exe" *.deb *.AppImage *.rpm *.flatpak)
+          test "${#assets[@]}" -eq 6
+          for file in "${assets[@]}"; do test -s "$file"; done
+          sha256sum -- "${assets[@]}" > SHA256SUMS.release
+          sha256sum --strict -c SHA256SUMS.release
+          assets+=(SHA256SUMS.release)
+          if [[ -n "$SIGN_KEY" ]]; then
+            umask 077
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            echo "$SIGN_KEY" | base64 -d > "$key"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.release -out SHA256SUMS.release.sig
+            assets+=(SHA256SUMS.release.sig)
+          fi
+          url=$(gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Plastun $RELEASE_TAG" "${assets[@]}")
+          echo "Опубликован [$RELEASE_TAG]($url)" >> "$GITHUB_STEP_SUMMARY"
