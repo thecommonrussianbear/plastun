@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from contextlib import contextmanager
@@ -18,10 +18,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import plastun_logs
 from shared_policy import DEFAULTS, EXIT_COUNTRY_CODES, RESOURCES as RESOURCE_ROWS
 from vless import outbound
 
@@ -42,6 +47,79 @@ class Resource:
 
 RESOURCES = tuple(Resource(*row) for row in RESOURCE_ROWS)
 NAMES = {resource.name for resource in RESOURCES}
+RESOURCE_FILES = (
+    ("Мосты Tor", "bridges.txt"),
+    ("Серверы VLESS", "whitelist-vless.txt"),
+    ("Российские IP", "geoip-ru.srs"),
+    ("Российские домены", "geosite-category-ru.srs"),
+    ("Домены, доступные из РФ", "geosite-ru-available-only-inside.srs"),
+    ("Tor GeoIP IPv4", "tor/geoip"),
+    ("Tor GeoIP IPv6", "tor/geoip6"),
+)
+
+
+def resource_label(name):
+    return next((label for label, key in RESOURCE_FILES if name == key), "Ресурс")
+
+
+def update_message(name, ok):
+    return resource_label(name) + (" · проверено и сохранено" if ok else " · не удалось обновить")
+
+
+@dataclass
+class UpdateTrace:
+    """Each worker owns one trace. Only static labels, counts and timings are logged."""
+    log: Path
+    name: str
+    started: float = field(default_factory=time.monotonic)
+    group: int = 0
+    attempts: int = 0
+    failures: int = 0
+    changed: bool | None = None
+    size: int = 0
+
+    def write(self, detail):
+        plastun_logs.event(self.log, resource_label(self.name) + " · " + detail)
+
+
+def curl_failure(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "таймаут"
+    if isinstance(error, subprocess.CalledProcessError):
+        reason = {
+            5: "DNS прокси", 6: "DNS", 7: "нет соединения", 18: "неполная загрузка",
+            22: "отказ HTTP", 23: "запись файла", 28: "таймаут", 35: "ошибка TLS",
+            47: "слишком много перенаправлений", 52: "пустой ответ",
+            55: "ошибка отправки", 56: "обрыв при получении", 60: "сертификат TLS",
+            63: "превышен размер", 97: "ошибка прокси",
+        }.get(error.returncode, "сбой загрузки")
+        return f"{reason} (curl {error.returncode})"
+    return "не удалось запустить загрузку"
+
+
+def transfer_stats(output):
+    # Never copy arbitrary process output, an error string or a mirror into a log.
+    if not isinstance(output, bytes):
+        return ""
+    match = re.fullmatch(rb"(\d{3}) (\d{1,12})", output.strip())
+    if not match:
+        return ""
+    code, count = map(int, match.groups())
+    return (f"HTTP {code} · " if 100 <= code <= 599 else "") + f"получено {count} Б · "
+
+
+def validation_failure(resource, error, size):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "таймаут проверки"
+    if isinstance(error, OSError):
+        return "ошибка чтения или запуска проверки"
+    if not resource.min_bytes <= size <= MAX_BYTES:
+        return "некорректный размер"
+    if isinstance(error, UnicodeError):
+        return "некорректная кодировка"
+    return {"bridges.txt": "меньше пяти корректных мостов",
+            "whitelist-vless.txt": "нет поддерживаемых серверов VLESS"}.get(
+                resource.name, "неверная база GeoIP" if resource.name.startswith("tor/") else "неверный набор правил")
 
 
 def proxy_config_dir():
@@ -166,7 +244,7 @@ def profile_options(policy,folder,preview=False,*,packaged=None,updated=None):
 def progress_text(data):
     text=(f"Проверено {data.get('Checked',0)}/{data.get('Total',0)} · Работают {data.get('Working',0)}"
           f" · Стран {data.get('Countries',0)} · Ошибок {data.get('Failed',0)}")
-    if data.get("Unstable"): text+=f" · Нестабильных {data['Unstable']}"
+    if data.get("Unstable"): text+=f" · Перепроверка {data['Unstable']}"
     if data.get("Unknown"):
         text+=f" · Без страны · {data['Unknown']}"
     return text
@@ -477,7 +555,7 @@ def validate(resource, path):
     return path.read_bytes()
 
 
-def download(resource, mirrors, socks, dest, *, private=False, allow_bootstrap=False):
+def download(resource, mirrors, socks, dest, *, private=False, allow_bootstrap=False, trace=None):
     # Tor GeoIP is ~10 MB: through Tor bridges it needs minutes, as on Android.
     timeout = 300 if resource.name.startswith("tor/") else 20
     if isinstance(socks, str):
@@ -488,18 +566,44 @@ def download(resource, mirrors, socks, dest, *, private=False, allow_bootstrap=F
         proxies = proxies[1:] if len(proxies) > 1 else ("",) if allow_bootstrap else ()
     protocols = "=https" if private else "=http,https"
     for proxy in proxies:
-        for url in mirrors:
+        for number, url in enumerate(mirrors, 1):
+            if trace:
+                trace.attempts += 1
+                route = "через Tor" if proxy else "напрямую"
+                step = f"попытка {trace.attempts} · источник {trace.group} · зеркало {number}/{len(mirrors)} · {route}"
+                trace.write(f"{step} · начало · таймаут {timeout} с")
+            started = time.monotonic()
+            result = None
+            size = 0
             try:
-                subprocess.run(
+                result = subprocess.run(
                     [CURL, "--disable", "--globoff", "--fail", "--silent", "--location",
                      "--proto", protocols, "--proto-redir", protocols,
                      "--connect-timeout", "6", "--max-time", str(timeout), "--max-filesize", str(MAX_BYTES),
-                     "--proxy", proxy, "--noproxy", "" if proxy else "*", "--output", dest, "--url", url],
-                    timeout=timeout + 2, check=True,
+                     "--proxy", proxy, "--noproxy", "" if proxy else "*", "--output", dest,
+                     "--write-out", "%{http_code} %{size_download}", "--url", url],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2, check=True,
                 )
-                return validate(resource, dest), urlsplit(url).hostname
-            except (OSError, ValueError, subprocess.SubprocessError):
+                size = dest.stat().st_size
+                data = validate(resource, dest)
+                host = urlsplit(url).hostname
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if trace:
+                    trace.failures += 1
+                    if result is None:
+                        stats = transfer_stats(getattr(error, "stdout", None))
+                        reason = curl_failure(error)
+                    else:
+                        stats = transfer_stats(result.stdout) or f"получено {size} Б · "
+                        reason = "проверка не пройдена · " + validation_failure(resource, error, size)
+                    fallback = number < len(mirrors) or proxy != proxies[-1]
+                    action = "следующая попытка" if fallback else "источник недоступен"
+                    trace.write(f"{step} · {stats}{reason} · {plastun_logs.elapsed(started)} · {action}")
                 continue
+            if trace:
+                stats = transfer_stats(result.stdout) or f"получено {size} Б · "
+                trace.write(f"{step} · {stats}проверка пройдена · {plastun_logs.elapsed(started)}")
+            return data, host
     return None, None
 
 
@@ -508,10 +612,16 @@ def refresh(resource, sources, socks, directory, **download_policy):
     if resource.name in sources:
         urls = sources[resource.name]
         groups = [[url] for url in urls] if resource.name in ("bridges.txt", "whitelist-vless.txt") else [urls]
+    trace = download_policy.get("trace")
+    if trace:
+        origin = "пользовательские" if resource.name in sources else "встроенные"
+        trace.write(f"начало · источники {origin} · групп {len(groups)} · зеркал {sum(map(len, groups))}")
     payloads, hosts = [], []
     with tempfile.TemporaryDirectory(dir=directory) as temp:
         dest = Path(temp) / "download"
-        for mirrors in groups:
+        for group, mirrors in enumerate(groups, 1):
+            if trace:
+                trace.group = group
             data, host = download(resource, mirrors, socks, dest, **download_policy)
             if data is not None:
                 payloads.append(data)
@@ -535,6 +645,13 @@ def refresh(resource, sources, socks, directory, **download_policy):
     elif cache_file(directory, resource.name) != target:
         # A newer package hid the cached copy. This download just revalidated it.
         os.utime(target, None)
+    if trace:
+        trace.changed = previous != content
+        trace.size = len(content)
+        result = "первая загрузка" if previous is None else "обновлено" if trace.changed else "без изменений"
+        records = content.count(b"\n") if resource.name in ("bridges.txt", "whitelist-vless.txt") else None
+        lines = f" · записей {records}" if records is not None else ""
+        trace.write(f"{result} · источников принято {len(payloads)}/{len(groups)} · {len(content)} Б{lines}")
     return list(dict.fromkeys(hosts))
 
 
@@ -576,18 +693,31 @@ def update_lock(path):
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def update(directory, settings_path, socks, force, *, recovery=False):
-    policy = settings(settings_path)
+def update(directory, settings_path, socks, force, *, recovery=False, scope=None):
+    log = directory / "updates.log"
+    plastun_logs.event(log)
+    reason = "восстановление связи" if recovery else "вручную" if force else "по расписанию"
+    try:
+        policy = settings(settings_path)
+    except (ValueError, OSError):
+        plastun_logs.event(log, f"Ресурсы · {reason} · не удалось прочитать настройки")
+        raise
     sources = policy.get("mirrors", {})
     download_policy = {}
     if policy["strict_privacy"]:
         download_policy = {"private": True, "allow_bootstrap": policy["allow_direct_resource_bootstrap"]}
         if not policy["allow_direct_resource_bootstrap"]:
             if not (bool(socks) if isinstance(socks, str) else socks.is_socket()):
+                if force:
+                    plastun_logs.event(log, f"Ресурсы · {reason} · строгий режим · ждём подключения Tor")
                 return force
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with update_lock(directory / "updates.lock"):
-        state = read_state(directory, strict=True)
+        try:
+            state = read_state(directory, strict=True)
+        except (ValueError, OSError):
+            plastun_logs.event(log, f"Ресурсы · {reason} · ошибка чтения истории обновлений")
+            raise
         now = int(time.time())
         due = []
         for resource in RESOURCES:
@@ -602,28 +732,54 @@ def update(directory, settings_path, socks, force, *, recovery=False):
         if not due:
             publish_status(state)
             return False
+        started = time.monotonic()
+        privacy = "строгий режим" if policy["strict_privacy"] else "обычный режим"
+        target = {"proxy": "системный прокси", "vpn": "VPN / TUN"}.get(scope, "общие ресурсы")
+        plastun_logs.event(log, f"Ресурсы · начало · {reason} · {target} · {privacy} · выбрано {len(due)}/{len(RESOURCES)}")
+        traces = {item.name: UpdateTrace(log, item.name) for item in due}
         with ThreadPoolExecutor(max_workers=6) as pool:
-            jobs = {pool.submit(refresh, item, sources, socks, directory, **download_policy): item for item in due}
+            jobs = {pool.submit(refresh, item, sources, socks, directory,
+                                trace=traces[item.name], **download_policy): item for item in due}
             for job in as_completed(jobs):
                 item = jobs[job]
+                trace = traces[item.name]
                 try:
                     hosts = job.result()
                 except OSError:
+                    trace.write("ошибка доступа к файлам")
                     hosts = []
                 entry = state.setdefault(item.name, {})
                 entry.update(attempt=int(time.time()), result="ok" if hosts else "failed")
                 if hosts:
                     entry.update(updated=int(time.time()), mirrors=hosts)
-                print(f"{item.name}: " + (", ".join(hosts) if hosts else "загрузка не удалась"), flush=True)
-                save(directory / "updates.json", json.dumps(state, indent=2).encode())
-                publish_status(state)
+                try:
+                    save(directory / "updates.json", json.dumps(state, indent=2).encode())
+                    publish_status(state)
+                except OSError:
+                    trace.write("не удалось сохранить историю обновлений")
+                    raise
+                message = update_message(item.name, bool(hosts))
+                plastun_logs.event(log, f"{message} · попыток {trace.attempts} · неудачных {trace.failures} · {plastun_logs.elapsed(trace.started)}")
+                print(message, flush=True)
         if any(item.name in ("bridges.txt", "whitelist-vless.txt") and
                state[item.name]["result"] == "ok" for item in due):
             try:
-                publish_vless_feed(directory, private=policy["strict_privacy"])
+                feed = publish_vless_feed(directory, private=policy["strict_privacy"])
+                status = "список подготовлен" if feed else "нет подходящих серверов"
+                plastun_logs.event(log, "Серверы VLESS · " + status)
             except (OSError, UnicodeError):
-                print("VLESS: не удалось подготовить список для активного подключения", flush=True)
-        return any(state[item.name]["result"] == "failed" for item in due)
+                message = "Серверы VLESS · не удалось применить список"
+                plastun_logs.event(log, message)
+                print(message, flush=True)
+        failed = sum(state[item.name]["result"] == "failed" for item in due)
+        changed = sum(trace.changed is True for trace in traces.values())
+        unchanged = sum(trace.changed is False for trace in traces.values())
+        size = sum(trace.size for trace in traces.values())
+        attempts = sum(trace.attempts for trace in traces.values())
+        plastun_logs.event(log, f"Ресурсы · итог · {reason} · успешно {len(due) - failed}/{len(due)}"
+                           f" · обновлено {changed} · без изменений {unchanged} · ошибок {failed}"
+                           f" · попыток {attempts} · принято {size} Б · {plastun_logs.elapsed(started)}")
+        return bool(failed)
 
 
 def main():
@@ -649,7 +805,7 @@ def main():
         config = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
         runtime = Path("/run/plastun")
     failed = update(base / "resources", config, runtime / "tor.sock", args.action == "force",
-                    recovery=args.action == "recover")
+                    recovery=args.action == "recover", scope=args.scope)
     if failed and args.action == "force":
         raise SystemExit(1)
 

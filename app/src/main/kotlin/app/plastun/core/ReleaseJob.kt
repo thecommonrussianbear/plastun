@@ -41,9 +41,10 @@ object ReleaseChecks {
     }
     suspend fun refresh(context: Context) {
         val request=active ?: scope.async(Dispatchers.IO) {
-            if(Options(Paths(context)).snapshot().strictPrivacy ||
+            val paths = Paths(context)
+            if(Options(paths).snapshot().strictPrivacy ||
                 !context.getSharedPreferences("release-checks",Context.MODE_PRIVATE).getBoolean("enabled",true)) "" to null
-            else AppUpdates.check(BuildConfig.VERSION_NAME)
+            else AppUpdates.check(BuildConfig.VERSION_NAME, paths)
         }.also { active=it }
         try {
             val (message,url)=request.await()
@@ -59,7 +60,7 @@ object ReleaseChecks {
                     .setContentIntent(open).setAutoCancel(true).build())
             }
         } catch(e: CancellationException){throw e}
-        catch(e: Exception){Log.w("Plastun","Release check unavailable",e)}
+        catch(e: Exception){Log.w("Plastun","Release check unavailable: ${updateError(e)}")}
         finally {if(active===request && request.isCompleted)active=null}
     }
 }

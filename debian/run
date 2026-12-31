@@ -4,8 +4,6 @@
 from contextlib import contextmanager
 import errno
 import ipaddress
-import resources
-from exit_pin import ExitPin, PENDING, fingerprint, candidates as exit_candidates
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -19,6 +17,12 @@ import tempfile
 from threading import Thread, Event
 import time
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import resources
+import plastun_logs
+from exit_pin import ExitPin, PENDING, fingerprint, candidates as exit_candidates
 from bridge_health import (
     BOOTSTRAP_TIMEOUT, AdaptiveRoutes, BridgeChecks, BridgeHistory, downloaded_bridge_reader, measure_candidate, network_profile,
 )
@@ -913,6 +917,8 @@ def run():
         bridges = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "bridges.txt"
         sources = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "sources.json"
     updated = state / "resources"
+    cleanup = plastun_logs.Maintenance(state / "profiles", updated)
+    cleanup.tick(False)
     policy = settings(sources)
     needs_tor = resources.requires_tor(policy)
     optional = resources.tor_optional(policy)
@@ -1063,6 +1069,7 @@ def run():
         except OSError:
             pass
         while not stopping and all(child.poll() is None for child in children if not (optional and child is tor_child)):
+            cleanup.tick(profile_dir is not None)
             if optional and needs_tor and tor_child.poll() is not None:
                 needs_tor = False
             if not needs_tor:
@@ -1388,6 +1395,8 @@ def preview_system():
     folder=Path(os.environ["STATE_DIRECTORY"])/"profiles"
     item=resources.profile_options(policy,folder,True)
     if Path("/run/plastun").exists():return
+    cleanup=plastun_logs.Maintenance(folder,folder.parent/"resources")
+    cleanup.tick(False)
     stop=Event()
     deadline=time.monotonic()+900
     def renew(*_):
@@ -1413,6 +1422,7 @@ def preview_system():
                 path.write_text(json.dumps(config),encoding="utf-8")
                 child=subprocess.Popen([LIB/"sing-box","run","-c",path],start_new_session=True)
             while not stop.is_set() and time.monotonic()<deadline and not Path("/run/plastun").exists():
+                cleanup.tick(child is not None)
                 if child and child.poll() is not None:
                     child=None
                     break

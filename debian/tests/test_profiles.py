@@ -65,6 +65,12 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual("Подключение…",show(0,200))
             (root/"progress.json").write_text(json.dumps(dict(At=time.time(),Checked=0,Total=0,Loading=True)))
             self.assertEqual("Загрузка списков VPN…", resources.profile_status(root))
+            data = dict(At=time.time(), Checked=8, Total=1612, Working=3, Countries=2, Failed=3, Unstable=2, Unknown=1)
+            (root/"progress.json").write_text(json.dumps(data))
+            self.assertEqual("Проверено 8/1612 · Работают 3 · Стран 2 · Ошибок 3 · Перепроверка 2 · Без страны · 1",
+                             resources.profile_status(root))
+            data.update(Checked=6, Unstable=0)
+            self.assertNotIn("Перепроверка", resources.progress_text(data))
 
     def test_sweep_unknown_country(self):
         data=dict(Checked=8,Total=1612,Working=3,Countries=2,Failed=5,Unknown=1)
@@ -89,12 +95,12 @@ class ProfileTests(unittest.TestCase):
         import time
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            (root/"progress.json").write_text(json.dumps(dict(At=time.time()-1,Pass=2,Checked=12,Total=32,Working=9)))
+            (root/"progress.json").write_text(json.dumps(dict(At=time.time()-1,Pass=2,Checked=12,Total=32,Working=9,Unstable=3)))
             for code in ("PL","AU"):
                 (root/"route.json").write_text(json.dumps(dict(Protocol="vless",Country=code,IP="192.0.2.1",MS=10)))
                 status=resources.profile_status(root)
                 self.assertIn(code,status)
-                self.assertIn("Обход №2 · Проверено 12/32 · Работают 9 · Стран 0 · Ошибок 0",status)
+                self.assertIn("Обход №2 · Проверено 12/32 · Работают 9 · Стран 0 · Ошибок 0 · Перепроверка 3",status)
 
     def test_default_and_strict(self):
         policy=resources.validate_settings({})

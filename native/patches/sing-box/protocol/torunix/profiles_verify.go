@@ -22,7 +22,8 @@ func probeBudget(previous int64, congested bool) time.Duration {
 
 // Require valid replies from two services, including a content check.
 func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch probeRequest) bool {
-	budget := probeBudget(max(c.previousMS, c.MS), c.congested)
+	c.services = probeMarks{}
+	budget := probeBudget(max(c.previousMS, c.MS), c.congested || c.recheck)
 	c.details += " | лимит=" + budget.String()
 	hits, hard, timeouts := 0, 0, 0
 	var ip, cc string
@@ -49,6 +50,7 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		}
 		for range urls {
 			v := <-out
+			serviceIndex := c.services.note(v)
 			c.details += v.details
 			if v.reason != "" {
 				if strings.Contains(v.reason, "таймаут") {
@@ -80,18 +82,37 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 					ip, cc = addr, code
 				}
 			}
+			if serviceIndex >= 0 {
+				c.services[serviceIndex] = 1
+			}
 			hits++
 			ms = max(ms, v.ms, 1)
 		}
 	}
-	round(connectivityURL, traceURL)
-	if hits < 2 && ctx.Err() == nil && timeouts < 2 {
-		round(backupTraceURL)
-	}
-	if hits > 0 && (hits < 2 || !content) && ctx.Err() == nil {
-		round(sampleURL)
-		if (hits < 2 || !content) && ctx.Err() == nil {
-			round(sampleMirror)
+	// Try two different origins first on the retry. Two timeouts at the
+	// original services must not repeatedly suppress all alternatives.
+	if c.recheck {
+		round(backupTraceURL, sampleURL)
+		if hits < 2 && ctx.Err() == nil && timeouts < 2 {
+			if hard == 2 {
+				round(connectivityURL)
+			} else {
+				round(connectivityURL, sampleMirror)
+			}
+		}
+		if hits == 1 && content && ctx.Err() == nil {
+			round(traceURL)
+		}
+	} else {
+		round(connectivityURL, traceURL)
+		if hits < 2 && ctx.Err() == nil && timeouts < 2 {
+			round(backupTraceURL)
+		}
+		if hits > 0 && (hits < 2 || !content) && ctx.Err() == nil {
+			round(sampleURL)
+			if (hits < 2 || !content) && ctx.Err() == nil {
+				round(sampleMirror)
+			}
 		}
 	}
 	c.slow = timeouts >= 2

@@ -6,6 +6,7 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import json
+import plastun_logs
 import resources
 import settings_ui
 
@@ -15,7 +16,8 @@ def run(app,folder,binary,hidden=False):
     root.title("Plastun")
     panel=ttk.Frame(root,padding=14)
     panel.pack(fill="both",expand=True)
-    preview=settings_ui.Profiles(binary,folder,getattr(app,"preview_tor",None))
+    preview=settings_ui.Profiles(binary,folder,getattr(app,"preview_tor",None),
+                                 portable_data=getattr(app,"portable_data",None))
     pool=ThreadPoolExecutor(1)
     events=queue.Queue()
     cfg=resources.settings(app.config)
@@ -210,6 +212,39 @@ def run(app,folder,binary,hidden=False):
     save_row.pack(fill="x")
     button(save_row,"Сохранить","save")
     button(save_row,"Проверить обновления","check")
+    def updates():
+        win=tk.Toplevel(root)
+        win.title("Обновления")
+        win.geometry("680x400")
+        header=ttk.Frame(win)
+        header.pack(fill="x",padx=10,pady=8)
+        ttk.Label(header,text="Обновления · последние 12 часов").pack(side="left")
+        def copy_updates():
+            root.clipboard_clear()
+            root.clipboard_append(text.get("1.0","end-1c"))
+        ttk.Button(header,text="Копировать обновления",command=copy_updates).pack(side="right")
+        scroll=ttk.Scrollbar(win,orient="vertical")
+        scroll.pack(side="right",fill="y")
+        text=tk.Text(win,state="disabled",wrap="word",padx=8,pady=8,yscrollcommand=scroll.set)
+        scroll.configure(command=text.yview)
+        text.pack(fill="both",expand=True)
+        win.bind("<Escape>",lambda event:win.destroy())
+        last=None
+        def refresh():
+            nonlocal last
+            if not win.winfo_exists():return
+            lines=preview.updates() or ["Обновлений пока нет"]
+            if lines!=last:
+                first,end=text.yview()
+                text.configure(state="normal")
+                text.delete("1.0",tk.END)
+                text.insert("1.0","\n".join(lines))
+                text.configure(state="disabled")
+                text.yview_moveto(1.0 if last is None or end>=.999 else first)
+                last=lines
+            win.after(2000,refresh)
+        refresh()
+    ttk.Button(save_row,text="Обновления",command=updates).pack(side="left",fill="x",expand=True,padx=2)
     ttk.Separator(panel).pack(fill="x",pady=10)
     progress_text=tk.StringVar()
     ttk.Label(panel,textvariable=progress_text,wraplength=490).pack(anchor="w")
@@ -223,13 +258,10 @@ def run(app,folder,binary,hidden=False):
         summary=tk.StringVar()
         ttk.Label(win,textvariable=summary,wraplength=650).pack()
         def copy_checks():
-            lines=[]
-            for name in ("vpn-checks.log.1","vpn-checks.log"):
-                try: lines.extend((folder/name).read_text(encoding="utf8",errors="replace").splitlines()[-50:])
-                except OSError: pass
+            lines=plastun_logs.display(plastun_logs.recent(folder/"vpn-checks.log"),limit=50)
             if lines:
                 root.clipboard_clear()
-                root.clipboard_append("\n".join(lines[-50:]))
+                root.clipboard_append("\n".join(lines))
             summary.set("Проверки скопированы" if lines else "Пока нет проверок VPN")
         ttk.Button(win,text="Копировать проверки VPN",command=copy_checks).pack()
         table=ttk.Frame(win)

@@ -3,6 +3,27 @@ package app.plastun.core
 import android.content.Context
 import java.io.File
 
+internal fun elapsed(started: Long) = "${(System.nanoTime() - started) / 1_000_000} мс"
+
+// The native fetcher may embed the full subscription URL in an error message.
+// Use the message only to classify it, never to format arbitrary log content.
+internal fun updateError(error: Throwable): String {
+    val reason = error.message.orEmpty().lowercase()
+    return when {
+        reason.matches(Regex("http [1-5][0-9]{2}")) -> "HTTP ${reason.takeLast(3)}"
+        reason.startsWith("larger than ") -> "ответ превышает допустимый размер"
+        error is java.net.SocketTimeoutException || "timeout" in reason || "deadline exceeded" in reason -> "таймаут"
+        error is java.net.UnknownHostException || "no such host" in reason -> "ошибка DNS"
+        error is javax.net.ssl.SSLException || "tls" in reason || "x509" in reason -> "ошибка TLS"
+        error is java.net.ConnectException || "connection refused" in reason -> "отказ в соединении"
+        "connection reset" in reason || "eof" in reason -> "соединение прервано"
+        "network is unreachable" in reason -> "сеть недоступна"
+        error is org.json.JSONException || error is IllegalArgumentException -> "некорректные данные"
+        error is java.io.IOException -> "ошибка ввода-вывода"
+        else -> "не удалось выполнить операцию"
+    }
+}
+
 /** File layout shared by the UI process and the :core process. */
 class Paths(context: Context) {
     private val files: File = context.filesDir
@@ -31,6 +52,10 @@ class Paths(context: Context) {
     val settings = File(files, "settings")
     val singBoxLog = File(logs, "sing-box.log")
     val torLog = File(logs, "tor.log")
+    val updatesLog = File(logs, "updates.log")
+    internal val probeLogs = listOf("BridgeProbe", "CountryProbe").map {
+        File(files.parentFile, "app_$it/probe.log")
+    }
 
     /** tor's own log ("Log notice file"), independent of control-port events. */
     val torDaemonLog = File(logs, "tor-daemon.log")
@@ -38,6 +63,8 @@ class Paths(context: Context) {
     val tmp: File = context.cacheDir
 
     fun resource(name: String) = File(resources, name)
+
+    internal fun updateNote(message: String) = LogTail.append(updatesLog, message)
 
     fun ensure() {
         for (dir in listOf(resources, singBox, torSockets, logs)) {

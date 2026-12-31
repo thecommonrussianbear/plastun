@@ -2,10 +2,45 @@ package app.plastun
 
 import app.plastun.core.LogTail
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.FileOutputStream
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 class LogTailTest {
+    @Test
+    fun `twelve hours includes the boundary and preserves an open append stream`() {
+        val now = Instant.parse("2026-12-31T12:00:00Z").toEpochMilli()
+        val f = File.createTempFile("log", ".txt")
+        val boundary = "+0300 2026-12-31 03:00:00 boundary"
+        val fresh = "2026-12-31T11:00:00+03:00 fresh"
+        val new = "2026-12-31T12:00:00Z new"
+        f.writeText("2026-12-30T23:59:59Z old\nold traceback\n$boundary\n$fresh\n")
+        assertEquals(listOf(boundary, fresh), LogTail.lines(f, 10, now = now))
+        FileOutputStream(f, true).use {
+            assertTrue(LogTail.trim(f, now = now))
+            it.write("$new\n".toByteArray())
+        }
+        assertEquals(listOf(boundary, fresh, new), f.readLines())
+    }
+
+    @Test
+    fun `legacy timestamps cross midnight and New Year and undated files use mtime`() {
+        val now = LocalDateTime.of(2027, 1, 1, 1, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val f = File.createTempFile("log", ".txt")
+        f.writeText("11:00:00 old\nDec 31 22:59:59.000 kept\n00:10:00 latest\n")
+        assertTrue(f.setLastModified(now))
+        assertTrue(LogTail.trim(f, now = now))
+        assertEquals(listOf("Dec 31 22:59:59.000 kept", "00:10:00 latest"), f.readLines())
+        f.writeText("undated\n")
+        assertTrue(f.setLastModified(now - 13 * 3600_000L))
+        assertTrue(LogTail.trim(f, now = now))
+        assertEquals(0L, f.length())
+    }
+
     @Test
     fun `last lines, also when only the end is read`() {
         val f = File.createTempFile("log", ".txt")

@@ -21,6 +21,7 @@ import settings_ui
 from bridge_health import AdaptiveRoutes, BridgeChecks, downloaded_bridge_reader
 import core
 import resources
+import plastun_logs
 from threading import Event, Thread
 if os.name == "nt":
     import msvcrt
@@ -221,7 +222,8 @@ class Application:
         self.mode = "vpn" if not WINDOWS and administrator() else "proxy"
         self.job = None
         self.children = []
-        self.log = None
+        self.portable_data = DATA
+        self.log_workers = []
         self.exit_label = ""
         self.exit_status = ""
         self.pin = None
@@ -244,10 +246,13 @@ class Application:
         self.last_sample = 0
 
     def spawn(self, args, cwd=LIB):
-        child = subprocess.Popen([str(arg) for arg in args], cwd=cwd, stdout=self.log,
+        child = subprocess.Popen([str(arg) for arg in args], cwd=cwd, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, **PROCESS_OPTIONS)
         self.job.add(child)
         self.children.append(child)
+        worker = Thread(target=plastun_logs.pump, args=(child.stdout, DATA / "journal.log"), daemon=True)
+        worker.start()
+        self.log_workers.append(worker)
         return child
 
     def start(self):
@@ -280,7 +285,6 @@ class Application:
         self.exit_monitor = core.ExitMonitor(self.tor_control, self.checks.main_socks)
         try:
             self.job = Job()
-            self.log = (DATA / "journal.log").open("w", encoding="utf-8")
             command, cwd = sing_box_command(config)
             self.spawn(command, cwd=cwd)
             if transport:
@@ -344,9 +348,9 @@ class Application:
             self.children.clear()
             self.close_routes()
             self.rotation = None
-            if self.log:
-                self.log.close()
-                self.log = None
+            for worker in self.log_workers:
+                worker.join(timeout=1)
+            self.log_workers.clear()
             self.progress = 0
             self.control_port = None
 
@@ -530,20 +534,11 @@ class Application:
 
 
 def log_tail(path):
-    if not path.is_file():
-        return ["Журнал пока пуст"]
-    with path.open("rb") as stream:
-        stream.seek(0, 2)
-        start = max(0, stream.tell() - 128 * 1024)
-        stream.seek(start)
-        lines = stream.read().decode("utf-8", errors="replace").splitlines()
-    if start and lines:
-        lines = lines[1:]
-    return lines[-300:]
+    return plastun_logs.display(plastun_logs.recent(path)) or ["Журнал пока пуст"]
 
 
 def interface(screen, app):
-    profiles=settings_ui.Profiles(Path(native("sing-box")),DATA/"state"/"profiles",preview_tor)
+    profiles=settings_ui.Profiles(Path(native("sing-box")),DATA/"state"/"profiles",preview_tor,portable_data=DATA)
     try:return terminal(screen,app,profiles)
     finally:profiles.close()
 
@@ -589,7 +584,7 @@ def terminal(screen, app,profiles):
         put(1, "PLASTUN   /   " + ("WINDOWS 11" if WINDOWS else "LINUX"), colors[0])
         column = 2
         for index, name in enumerate(TABS):
-            title = name if width >= 50 else name[:4]
+            title = name if width >= 64 else name[:4]
             label = f"[{index + 1} {title}]" if index == tab else f" {index + 1} {title} "
             put(3, label, selected if index == tab else colors[1], col=column)
             column += len(label) + 1
@@ -640,15 +635,17 @@ def terminal(screen, app,profiles):
                 record = state.get(filename, {})
                 when = time.strftime("%d.%m %H:%M", time.localtime(record["updated"])) if record.get("updated") else "из пакета"
                 put(6 + index, f"{'!' if record.get('result') == 'failed' else '◆'}  {label:25} {when}")
-        elif tab == 2:
+        elif tab in (2, 4):
             now = time.monotonic()
             if now >= next_disk_read:
-                lines = log_tail(DATA / "journal.log")
+                lines = log_tail(DATA / "journal.log") if tab == 2 else profiles.updates() or ["За последние 12 часов обновлений нет"]
                 next_disk_read = now + 1
+            put(5, ("Обновления" if tab == 4 else "Журнал") + " · последние 12 часов", colors[0])
             count = max(1, height - 10)
-            offset = min(offset, max(0, len(lines) - count))
-            end = len(lines) - offset
-            for index, line in enumerate(lines[max(0, end - count):end]):
+            visible = settings_ui.wrap_updates(tuple(lines), width) if tab == 4 else lines
+            offset = min(offset, max(0, len(visible) - count))
+            end = len(visible) - offset
+            for index, line in enumerate(visible[max(0, end - count):end]):
                 put(6 + index, line)
         else:
             page.draw(screen, 5, height-3, colors[0], selected)
@@ -657,7 +654,7 @@ def terminal(screen, app,profiles):
             hint=(settings_ui.network_keys(bool(app.children),width-4) if tab==0 else
                   "U Скачать · E Зеркала · M Режим" if tab==1 else "↑/↓ Листать · End В конец")
             put(height - 2,hint)
-        put(height - 1,"[1–4] Разделы  [Q] Выход",colors[1])
+        put(height - 1,"[1–5] Разделы  [Q] Выход",colors[1])
         screen.refresh()
         key = settings_ui.keypress(screen)
         if tab==0:
@@ -674,7 +671,7 @@ def terminal(screen, app,profiles):
                     continue
             if key in (ord("q"), ord("Q"), 27):
                 return
-            if ord("1") <= key <= ord("4"):
+            if ord("1") <= key <= ord("5"):
                 tab, offset = key - ord("1"), 0
                 next_disk_read = 0.0
             elif key in (10, 13) and tab == 0:
@@ -700,12 +697,12 @@ def terminal(screen, app,profiles):
                 if page is None:
                     page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
                 page.shortcut("mirrors")
-            elif tab == 2 and key == curses.KEY_END:
+            elif tab in (2, 4) and key == curses.KEY_END:
                 offset = 0
-            elif tab == 2 and key == curses.KEY_UP:
-                offset += 1
-            elif tab == 2 and key == curses.KEY_DOWN:
-                offset = max(0, offset - 1)
+            elif tab in (2, 4) and key in (curses.KEY_UP, curses.KEY_PPAGE):
+                offset += 1 if key == curses.KEY_UP else max(1, height - 10)
+            elif tab in (2, 4) and key in (curses.KEY_DOWN, curses.KEY_NPAGE):
+                offset = max(0, offset - (1 if key == curses.KEY_DOWN else max(1, height - 10)))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             app.message = str(error)
             if page:
@@ -726,7 +723,7 @@ def main():
         parser.add_argument(flag,action="store_true")
     args = parser.parse_args()
     if args.check_update:
-        print(settings_ui.latest() or "Установлена актуальная версия")
+        print(settings_ui.check_release(DATA / "state" / "profiles") or "Установлена актуальная версия")
         return
     config = configure()
     if args.proxy_guard and WINDOWS:

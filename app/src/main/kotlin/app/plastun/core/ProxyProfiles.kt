@@ -9,7 +9,8 @@ internal object ProxyProfiles {
     fun progressText(data: JSONObject): String = buildString {
         append("Проверено ${data.optInt("Checked")}/${data.optInt("Total")}")
         append(" · Работают ${data.optInt("Working")} · Стран ${data.optInt("Countries")} · Ошибок ${data.optInt("Failed")}")
-        if (data.optInt("Unstable") > 0) append(" · Нестабильных " + data.optInt("Unstable"))
+        val recheck = data.optInt("Unstable")
+        if (recheck > 0) append(" · Перепроверка $recheck")
         if (data.optInt("Unknown") > 0) append("\nБез страны · ${data.optInt("Unknown")}")
     }
 

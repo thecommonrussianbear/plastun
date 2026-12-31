@@ -3,7 +3,6 @@ package torunix
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 )
@@ -60,9 +59,9 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	}
 	state := "отказ"
 	if paused {
-		state = "пауза после обрыва"
+		state = "Перепроверка · пауза после обрыва"
 	} else if c.uncertain {
-		state = "нестабилен: " + c.problem
+		state = "Перепроверка · " + c.problem
 	} else if ok {
 		state = "работает"
 		if c.Country == "" {
@@ -71,19 +70,13 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	} else if c.details == "" {
 		state += " при подготовке"
 	}
-	line := fmt.Sprintf("%s #%d %d/%d %s %s %dмс%s\n", time.Now().Format("15:04:05"), pass, checked, total, protocol, state, elapsed.Milliseconds(), c.details)
-	path := g.path("vpn-checks.log")
+	if c.recheck {
+		state = "повтор · " + state
+	}
+	line := fmt.Sprintf("%s #%d %d/%d %s %s %dмс%s\n", time.Now().Format(time.RFC3339), pass, checked, total, protocol, state, elapsed.Milliseconds(), c.details)
+	name := "vpn-checks.log"
 	if legacyVPNLog == "1" {
-		path = g.path("switches.log")
+		name = "switches.log"
 	}
-	if st, err := os.Stat(path); err == nil && st.Size() >= 128<<10 {
-		os.Remove(path + ".1")
-		if os.Rename(path, path+".1") != nil {
-			return
-		}
-	}
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-		f.WriteString(line)
-		f.Close()
-	}
+	g.appendLog(name, line)
 }

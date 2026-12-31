@@ -14,6 +14,13 @@ class ProxyProfilesTest {
         assertEquals(expected+"\nБез страны · 1",ProxyProfiles.progressText(data))
         assertEquals(expected,ProxyProfiles.progressText(data.put("Unknown",0)))
     }
+    @Test fun recheckIsSeparateFromErrorsAndHiddenWhenZero() {
+        val data=JSONObject("""{"Checked":8,"Total":1612,"Working":3,"Countries":2,"Failed":3,"Unstable":2,"Unknown":1}""")
+        assertEquals("Проверено 8/1612 · Работают 3 · Стран 2 · Ошибок 3 · Перепроверка 2\nБез страны · 1",
+            ProxyProfiles.progressText(data))
+        data.put("Checked",6).put("Unstable",0)
+        assertFalse(ProxyProfiles.progressText(data).contains("Перепроверка"))
+    }
     @Test fun localCountryFilesInBothModes(){
         val root=Files.createTempDirectory("geo").toFile()
         try {

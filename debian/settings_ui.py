@@ -1,24 +1,41 @@
 """Shared, nonblocking settings page for Debian, AppImage and Windows."""
 import curses
+from functools import lru_cache
+import http.client
+import socket
+import ssl
+import textwrap
+import time
 import json
 from pathlib import Path
 import subprocess
 import sys
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import resources
+import plastun_logs
 from resources import PROBE_COUNT, PROBE_MINUTES
 from shared_policy import EXIT_COUNTRY_NAMES
 
-TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ")
-RESOURCE_FILES = (
-    ("Мосты Tor", "bridges.txt"),
-    ("Серверы VLESS", "whitelist-vless.txt"),
-    ("Российские IP", "geoip-ru.srs"),
-    ("Российские домены", "geosite-category-ru.srs"),
-    ("Домены, доступные из РФ", "geosite-ru-available-only-inside.srs"),
-    ("Tor GeoIP IPv4", "tor/geoip"),
-    ("Tor GeoIP IPv6", "tor/geoip6"),
-)
+TABS = ("СЕТЬ", "РЕСУРСЫ", "ЖУРНАЛ", "НАСТРОЙКИ", "ОБНОВЛЕНИЯ")
+RESOURCE_FILES = resources.RESOURCE_FILES
+APP_VERSION = "0.1.0-dev"
+
+
+@lru_cache(maxsize=2)
+def wrap_updates(lines, width):
+    # Keep every detail available even in a small terminal, while avoiding
+    # wrapping the same history again on every screen redraw.
+    wrapper = textwrap.TextWrapper(width=max(10, width - 4), subsequent_indent="  ")
+    return tuple(part for line in lines for part in wrapper.wrap(line))
+
+
+def update_records(folder, resource_dir):
+    return [*plastun_logs.recent(resource_dir / "updates.log"),
+            *plastun_logs.recent(folder / "updates.log")]
+
 
 ROWS = {
     "mode": "Подключение",
@@ -531,7 +548,10 @@ if __name__ == "__main__":
             action=("restart" if restart else "reload-or-restart") if eligible else "stop"
             subprocess.run(["/usr/bin/systemctl","--no-block",action,"plastun-preview.service"],
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
-        if request==["preview"]:
+        if request == ["updates"]:
+            rows=update_records(folder, folder.parent / "resources")
+            print(json.dumps(sorted(rows, key=lambda row: row[0])[-2000:]))
+        elif request==["preview"]:
             values=read_values(config)
             start_preview(values)
             print(json.dumps({k:values[k] for k in ("profile_mode","strict_privacy","automatic_updates","exit_country")}))
@@ -582,24 +602,75 @@ def version_parts(value,*,release=False):
     return tuple(int(match[i]) for i in (1,2,3))+(int(release or not match[4]),)
 
 
-def latest():
-    import http.client
-    version = "0.1.0-dev"
+def release_failure(error, details):
+    if isinstance(error, TimeoutError):
+        return "таймаут"
+    if isinstance(error, socket.gaierror):
+        return "ошибка DNS"
+    if isinstance(error, ssl.SSLError):
+        return "ошибка TLS"
+    if isinstance(error, (OSError, http.client.HTTPException)):
+        return "сбой соединения"
+    if isinstance(error, ValueError):
+        return details.get("failure", "некорректные данные")
+    return "ошибка проверки"
+
+
+def check_release(folder, *, manual=True):
+    log = folder / "app-updates.log"
+    started = time.monotonic()
+    reason = "вручную" if manual else "автоматически"
+    details = {}
+    def finish(message):
+        status = f" · HTTP {details['status']}" if "status" in details else ""
+        size = f" · {details['size']} Б" if "size" in details else ""
+        plastun_logs.event(log, f"Plastun · {message} · {reason}{status}{size} · {plastun_logs.elapsed(started)}")
+    try:
+        version_parts(APP_VERSION)
+        plastun_logs.event(log)
+        plastun_logs.event(log, f"Plastun · начало проверки · {reason} · установлена {APP_VERSION}")
+        url = latest(details=details)
+        if url:
+            tag = url.rsplit("/", 1)[-1]
+            version_parts(tag, release=True)
+            message = "доступна " + tag
+        else:
+            message = "установлена актуальная версия"
+            if "tag" in details:
+                message += " · последняя " + details["tag"]
+    except Exception as error:
+        finish("не удалось проверить обновление · " + release_failure(error, details))
+        raise
+    finish(message)
+    return url
+
+
+def latest(*, details=None):
+    details = {} if details is None else details
     repo = "thecommonrussianbear/plastun"
     conn = http.client.HTTPSConnection("api.github.com", timeout=8)
     try:
         conn.request("GET", "/repos/"+repo+"/releases/latest",headers={"User-Agent":"Plastun"})
         response=conn.getresponse()
+        if type(response.status) is int and 100 <= response.status <= 599:
+            details["status"] = response.status
         if response.status!=200:
+            details["failure"] = "отказ HTTP"
             raise ValueError("HTTP "+str(response.status))
         raw=response.read(1048577)
+        details["size"] = len(raw)
         if len(raw)>1048576:
+            details["failure"] = "ответ слишком большой"
             raise ValueError("Ответ слишком большой")
+        details["failure"] = "неверный формат JSON"
         info=json.loads(raw)
+        details["failure"] = "неверное описание релиза"
         if not isinstance(info,dict) or info.get("draft") is not False or info.get("prerelease") is not False:
             raise ValueError("Неверный релиз")
         tag=info.get("tag_name")
-        newer=version_parts(tag,release=True)>version_parts(version)
+        details["failure"] = "некорректная версия релиза"
+        newer=version_parts(tag,release=True)>version_parts(APP_VERSION)
+        details["tag"] = tag
         return "https://github.com/"+repo+"/releases/tag/"+tag if newer else ""
     finally:
         conn.close()
@@ -755,10 +826,28 @@ class Profiles:
     tor_cancel=None
     tor_worker=None
     tor_due=0
-    def __init__(self,binary,folder,tor_callback=None):
+    def __init__(self,binary,folder,tor_callback=None,*,portable_data=None):
         self.tor_callback=tor_callback
         self.binary=binary
         self.folder=folder
+        self.resource_dir=(portable_data or folder.parent) / "resources"
+        self.log_cleanup=plastun_logs.Maintenance(folder,self.resource_dir,
+            portable_data / "journal.log" if portable_data else None)
+        self.system=False
+        self.system_updates=None
+
+    def updates(self):
+        rows=list(plastun_logs.recent(self.folder / "app-updates.log"))
+        if not self.system:
+            rows.extend(update_records(self.folder,self.resource_dir))
+        elif self.system_updates is not None:
+            rows.extend(self.system_updates)
+        else:
+            public=resources.read_state(Path("/run/plastun-updates"))
+            for key, entry in public.items():
+                if key in resources.NAMES and entry.get("attempt"):
+                    rows.append((entry["attempt"], resources.update_message(key,entry.get("result")=="ok")))
+        return plastun_logs.display(rows, limit=2000)
 
     def close(self):
         if self.tor_cancel:
@@ -780,7 +869,7 @@ class Profiles:
         self.due=time.monotonic()+86400
         def task():
             try:
-                self.url=latest()
+                self.url=check_release(self.folder,manual=manual)
                 self.message="Обновление "+self.url.split("/")[-1]+" [F8] Открыть [F9] Позже" if self.url else ""
             except Exception:
                 self.message="Не удалось проверить обновления" if manual else ""
@@ -791,6 +880,8 @@ class Profiles:
 
     def sync(self,path,active,system=False):
         import time,threading
+        if not system:
+            self.system_updates=None
         self.path,self.system,self.active=path,system,active
         if not system:
             try:prune_personal(path,self.folder)
@@ -822,6 +913,11 @@ class Profiles:
                         with child.stdin as stream:stream.write(json.dumps(cfg).encode())
                     except OSError:pass
                 threading.Thread(target=send,daemon=True).start()
+        # Tor-only connections have no VPN profile writer. Continue expiring
+        # inactive profile history while the user stays connected to Tor.
+        vpn_writer = active and (system or (not self.policy.get("strict_privacy")
+                                                and self.policy.get("profile_mode", "tor") != "tor"))
+        self.log_cleanup.tick(self.preview is not None or vpn_writer)
         if (not system and not active and self.binary.is_file() and resources.tor_preview_allowed(self.policy)
                 and time.monotonic()>=self.tor_due and not (self.tor_worker and self.tor_worker.is_alive())):
             policy=self.policy
@@ -868,7 +964,7 @@ class Profiles:
                 "B       Проверка до подключения",
                 "M       Режим системы",
                 "F8 / F9 Открыть обновление / отложить",
-                "1–4     Разделы",
+                "1–5     Разделы · 5 Обновления",
                 "Q       Выход из приложения"])
             return " "
         if k=="r" and not self.system:

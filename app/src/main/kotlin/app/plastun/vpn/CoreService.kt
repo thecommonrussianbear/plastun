@@ -31,7 +31,9 @@ import app.plastun.core.CustomBridges
 import app.plastun.core.AppRules
 import app.plastun.core.Options
 import app.plastun.core.Paths
+import app.plastun.core.LogTail
 import app.plastun.core.ResourceUpdater
+import app.plastun.core.updateError
 import app.plastun.core.SharedPolicy
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -463,6 +465,7 @@ class CoreService : VpnService() {
         runCatching { paths.singBoxLog.writeText("") }
         dispatch(CoreEvent.Start) { CoreStatus(torSummary = "запуск") }
         enterForeground()
+        scope.launch { logTrimLoop() }
         scope.launch {
             try {
                 val snapshot = options.snapshot()
@@ -576,7 +579,6 @@ class CoreService : VpnService() {
                 }
                 launch { resourceLoop() }
                 launch { speedLoop() }
-                launch { logTrimLoop() }
                 launch { tetheringLoop() }
             } catch (e: Throwable) {
                 if (e is kotlinx.coroutines.CancellationException || phase.finishing) {
@@ -1097,7 +1099,10 @@ class CoreService : VpnService() {
     private suspend fun runResourceUpdate(force: Boolean, recovery: Boolean = false) = updateLock.withLock {
         val results = withContext(Dispatchers.IO) {
             runCatching { resourceUpdater().updateDue(force, recovery) }
-                .onFailure { tor.logError("resource update failed: $it") }
+                .onFailure {
+                    tor.logError("resource update failed: ${updateError(it)}")
+                    paths.updateNote("Ресурсы · ошибка обновления · ${updateError(it)}")
+                }
                 .getOrDefault(emptyList())
         }
         broadcast(currentStatus())
@@ -1111,16 +1116,25 @@ class CoreService : VpnService() {
                         if (batches.isNotEmpty()) {
                             replaceBridgeBatches(batches)
                             tor.note("resources: new bridge list, ${batches.size} sets")
+                            paths.updateNote("Мосты Tor · применено наборов ${batches.size}")
+                        } else {
+                            paths.updateNote("Мосты Tor · после обновления нет подходящих наборов")
                         }
                     }
                 }
-            }.onFailure { tor.logError("cannot apply updated bridges: $it") }
+            }.onFailure {
+                tor.logError("cannot apply updated bridges: ${updateError(it)}")
+                paths.updateNote("Мосты Tor · не удалось применить список · ${updateError(it)}")
+            }
         }
         // The local rule-set watcher applies validated files in-place, without restarting TUN.
         if (connectOptions?.whitelist == true &&
             (BundledResources.WHITELIST_VLESS in changed || BundledResources.BRIDGES in changed)) {
             runCatching { publishWhitelistFeed(loadWhitelist()) }
-                .onFailure { tor.logError("cannot publish VLESS candidates: ${it.javaClass.simpleName}") }
+                .onFailure {
+                    tor.logError("cannot publish VLESS candidates: ${updateError(it)}")
+                    paths.updateNote("VLESS · не удалось применить список · ${updateError(it)}")
+                }
         }
     }
 
@@ -1393,20 +1407,10 @@ class CoreService : VpnService() {
         override fun writeDebugMessage(message: String) = Log.d(TAG, message).let {}
     }
 
-    /**
-     * Logs keep growing while the VPN runs (sing-box logs every connection);
-     * every few minutes each one over 1 MB is cut to its last 256 KB.
-     */
     private suspend fun logTrimLoop() = withContext(Dispatchers.IO) {
         while (!phase.finishing) {
-            kotlinx.coroutines.delay(LOG_TRIM_INTERVAL_MS)
-            val trimmed = buildList {
-                if (tor.trimLog()) add(paths.torLog.name)
-                for (f in listOf(paths.singBoxLog, paths.torDaemonLog, paths.lyrebirdState.resolve("lyrebird.log"))) {
-                    if (runCatching { app.plastun.core.LogTail.trim(f) }.getOrDefault(false)) add(f.name)
-                }
-            }
-            if (trimmed.isNotEmpty()) tor.note("logs trimmed to their last 256 KB: ${trimmed.joinToString()}")
+            LogTail.cleanup(paths)
+            delay(LogTail.INTERVAL_MS)
         }
     }
 
@@ -1498,7 +1502,6 @@ class CoreService : VpnService() {
         private const val NOTIFICATION_ID = 1
         private const val STALL_MS = 90_000L
         private const val SPEED_INTERVAL_MS = 2_000L
-        private const val LOG_TRIM_INTERVAL_MS = 5 * 60_000L
         private const val AUTO_RESTART_MIN_MS = 2 * 60_000L
 
 

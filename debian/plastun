@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 import curses
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import locale
 import os
@@ -107,7 +107,7 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
                 pass
     if with_logs:
         try:
-            logs = tuple(command(*journal, "-o", "short-iso", "-n", "250").splitlines())
+            logs = tuple(command(*journal, "--since=12 hours ago", "-o", "short-iso", "-n", "250").splitlines())
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             logs = (str(error),)
     updater = ""
@@ -290,7 +290,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
         put(0, 2, f"PLASTUN  /  {mode_name.upper()}", teal)
     column = 2
     for index, title in enumerate(TABS):
-        label = f" {index + 1} {title} " if width >= 50 else f" {index + 1} {title[:4]} "
+        label = f" {index + 1} {title} " if width >= 60 else f" {index + 1} {title[:4]} "
         put(body - 2, column, label, selected if index == tab else muted)
         column += len(label)
     put(body - 1, 2, "─" * (width - 5), muted)
@@ -346,19 +346,25 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
         if body + 8 < height - 3:
             put(body + 8, 2, "Новые данные применяются при переподключении", muted)
         actions = "U Скачать · E Зеркала · Q Выход"
-    elif tab == 2:
+    elif tab in (2, 4):
+        put(body, 2, ("Обновления" if tab == 4 else "Журнал") + " · последние 12 часов", teal)
+        body += 1
         rows = height - body - 3
-        offset = min(offset, max(0, len(current.logs) - rows))
-        end = len(current.logs) - offset
-        entries = current.logs[max(0, end - rows):end]
-        for i, line in enumerate(entries or ("Журнал пока пуст",)):
+        lines = settings_ui.wrap_updates(current.logs, width) if tab == 4 else current.logs
+        offset = min(offset, max(0, len(lines) - rows))
+        end = len(lines) - offset
+        entries = lines[max(0, end - rows):end]
+        empty = "Обновлений пока нет" if tab == 4 else "Журнал пока пуст"
+        for i, line in enumerate(entries or (empty,)):
             lower = line.lower()
             color = red if "error" in lower or "failed" in lower else green if "bootstrapped" in lower else muted
             put(body + i, 2, line, color)
         actions = "[↑/↓] Листать   [End] В конец   [Q] Выход"
+        if tab == 4 and mode == "vpn":
+            actions = "Enter · Загрузить журнал VPN (sudo) · ↑/↓"
     else:
         page.draw(screen, body, height-3, teal, selected)
-        put(height-1, 2, "[R] Переподключить  [1–4] Разделы", muted)
+        put(height-1, 2, "[R] Переподключить  [1–5] Разделы", muted)
         screen.refresh()
         return offset
 
@@ -394,7 +400,8 @@ def terminal(screen, mode, profiles):
     notice = "Читаю состояние службы…"
     rotation = None
     pending = None
-    next_poll = 0.0
+    next_poll = next_updates = 0.0
+    updates = ()
     with ThreadPoolExecutor(max_workers=1) as worker:
         while True:
             if rotation is not None and rotation.done():
@@ -435,7 +442,11 @@ def terminal(screen, mode, profiles):
             policy=profiles.policy
             selected="tor" if policy.get("strict_privacy") else policy.get("profile_mode")
             banner=settings_ui.resources.type_label(selected)+" "+policy.get("exit_country","").upper()
-            offset = draw(screen, colors, mode, tab, current, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy)
+            if tab == 4 and time.monotonic() >= next_updates:
+                updates = tuple(profiles.updates())
+                next_updates = time.monotonic() + 2
+            visible = replace(current, logs=updates) if tab == 4 else current
+            offset = draw(screen, colors, mode, tab, visible, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy)
             key = settings_ui.keypress(screen)
             if tab==0:
                 msg=profiles.handle(screen,key)
@@ -452,7 +463,7 @@ def terminal(screen, mode, profiles):
             if key in (ord("q"), ord("Q"), 27):
                 return
             old_tab = tab
-            if ord("1") <= key <= ord("4"):
+            if ord("1") <= key <= ord("5"):
                 tab = key - ord("1")
             elif key in (curses.KEY_RIGHT, 9):
                 tab = (tab + 1) % len(TABS)
@@ -460,6 +471,7 @@ def terminal(screen, mode, profiles):
                 tab = (tab - 1) % len(TABS)
             if tab != old_tab:
                 offset, next_poll, notice = 0, 0.0, ""
+                next_updates = 0.0
             try:
                 if tab in (0, 3) and key in (ord("m"), ord("M")):
                     if status(mode, read_progress=False).state in RUNNING:
@@ -496,7 +508,10 @@ def terminal(screen, mode, profiles):
                         lambda option, value: set_probe_option(mode, screen, option, value, current.state in RUNNING),
                         (lambda req: settings_ui.system_settings(screen, req)) if mode == "vpn" else None)
                     page.shortcut("mirrors")
-                elif tab == 2:
+                elif tab == 4 and mode == "vpn" and key in settings_ui.ENTER:
+                    profiles.system_updates = settings_ui.system_settings(screen, ["updates"])
+                    next_updates, offset = 0.0, 0
+                elif tab in (2, 4):
                     if key in (curses.KEY_UP, curses.KEY_PPAGE):
                         offset += 1 if key == curses.KEY_UP else max(1, screen.getmaxyx()[0] - 10)
                     elif key in (curses.KEY_DOWN, curses.KEY_NPAGE):
@@ -521,7 +536,7 @@ def main():
     parser.add_argument("--check-update",action="store_true")
     options = parser.parse_args()
     if options.check_update:
-        print(settings_ui.latest() or "Установлена актуальная версия")
+        print(settings_ui.check_release(proxy_state_dir() / "profiles") or "Установлена актуальная версия")
         return
     if options.gui:
         import dashboard

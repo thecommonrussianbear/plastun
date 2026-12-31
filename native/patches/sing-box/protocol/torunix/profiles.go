@@ -51,8 +51,10 @@ type result struct {
 	MS, Score                         int64
 }
 type candidate struct {
+	services                              probeMarks
 	details                               string
 	uncertain, confirmed, slow, congested bool
+	recheck                               bool
 	parent                                *candidate
 	problem                               string
 	onVerified                            func(result)
@@ -131,8 +133,23 @@ func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	}
 	ctx, cancel := context.WithCancel(s.Context())
 	done := make(chan struct{})
+	g.cleanLogs(time.Now())
 	go func() { defer close(done); g.runRanking(ctx, g.probe, g.trace) }()
-	s.Add(func() error { cancel(); <-done; return nil })
+	cleaned := make(chan struct{})
+	go func() {
+		defer close(cleaned)
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				g.cleanLogs(now)
+			}
+		}
+	}()
+	s.Add(func() error { cancel(); <-done; <-cleaned; return nil })
 	return nil
 }
 func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksaddr) (net.Conn, error) {
@@ -354,7 +371,11 @@ func (g *profiles) recordTorTrace(c *candidate, ip string) {
 }
 
 func (g *profiles) probe(ctx context.Context, c *candidate) bool {
-	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	timeout := 9 * time.Second
+	if c.recheck {
+		timeout = 12 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if !g.trace(ctx, c) {
 		return false
@@ -428,35 +449,6 @@ type listResult struct {
 	lines []string
 }
 
-func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan listResult {
-	results := make(chan listResult, len(sources))
-	var wg sync.WaitGroup
-	for _, link := range sources {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t, cancel := context.WithTimeout(ctx, 12*time.Second)
-			defer cancel()
-			body := strings.TrimSpace(get(t, g.direct, link, 4<<20))
-			if !strings.Contains(body, "://") {
-				body = decode64(body)
-			}
-			lines := strings.Split(body, "\n")
-			for _, line := range lines {
-				if len(line) > 16384 {
-					continue
-				}
-				if _, parsed := parseServer(canonical(line)); parsed != nil {
-					results <- listResult{idOf(link), lines}
-					return
-				}
-			}
-		}()
-	}
-	go func() { wg.Wait(); close(results) }()
-	return results
-}
-
 func (g *profiles) sources() (sources []string, personal int) {
 	if g.cfg.Mode == "manual" {
 		return nil, 0
@@ -490,7 +482,8 @@ func interleaveSources(pool []*candidate) {
 	sort.SliceStable(pool, func(i, j int) bool { return depth[pool[i]] < depth[pool[j]] })
 }
 
-func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
+func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []*candidate {
+	var stats *mergeStats
 	var pool []*candidate
 	seen := map[string]*candidate{}
 	firstPersonal := true
@@ -502,6 +495,9 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 		kind, p := parseServer(raw)
 		if p == nil {
 			return
+		}
+		if stats != nil {
+			stats.parsed++
 		}
 		b, _ := json.Marshal(p)
 		key := idOf(kind + string(b))
@@ -515,9 +511,15 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 			firstPersonal = false
 		}
 		if (src == "personal" && g.removed[idOf(raw)]) || !g.allowed(kind) {
+			if stats != nil {
+				stats.filtered++
+			}
 			return
 		}
 		if prior := seen[id]; prior != nil {
+			if stats != nil {
+				stats.duplicates++
+			}
 			if src != "cache" && src != prior.Source {
 				for _, s := range prior.origins {
 					if s == src {
@@ -529,7 +531,13 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 			return
 		}
 		if slices.Contains(g.cfg.Rules, "block:"+id) {
+			if stats != nil {
+				stats.blocked++
+			}
 			return
+		}
+		if stats != nil {
+			stats.protocols[kind]++
 		}
 		c := &candidate{result: result{ID: id, Protocol: kind, Source: src}, options: p, raw: raw, private: private, manual: manual}
 		seen[id] = c
@@ -552,11 +560,18 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 	g.exportReady = true
 	if refresh {
 		for item := range g.fetchLists(ctx, sources) {
-			g.cache[item.key] = item.lines
+			g.applyList(item)
+			arrived = append(arrived, item.key)
 		}
 	}
 	for i, s := range sources {
-		if i < personal && len(g.cache[idOf(s)]) == 0 {
+		key := idOf(s)
+		if refresh && !slices.Contains(arrived, key) {
+			if old := len(g.cache[key]); old > 0 {
+				g.logUpdate(fmt.Sprintf("%s · используем сохранённый список · строк %d", listName(s, i), old))
+			}
+		}
+		if i < personal && len(g.cache[key]) == 0 {
 			g.exportReady = false
 		}
 		src := "subscription"
@@ -567,8 +582,16 @@ func (g *profiles) load(ctx context.Context, refresh bool) []*candidate {
 				src = "Nyrokume"
 			}
 		}
-		for _, line := range g.cache[idOf(s)] {
+		before := len(pool)
+		if slices.Contains(arrived, key) {
+			stats = &mergeStats{protocols: map[string]int{}}
+		}
+		for _, line := range g.cache[key] {
 			add(line, src, i < personal)
+		}
+		if stats != nil {
+			g.logMerge(listName(s, i), *stats, len(g.cache[key]), len(pool)-before)
+			stats = nil
 		}
 	}
 	if g.cfg.Strategy != "private" {
@@ -631,18 +654,9 @@ func (g *profiles) logVPN(line string) {
 	if g.logger != nil {
 		g.logger.Info(line)
 	}
-	if g.cfg.Dir != "" {
-		path := g.path("switches.log")
-		flags := os.O_APPEND | os.O_CREATE | os.O_WRONLY
-		if st, e := os.Stat(path); e == nil && st.Size() >= 65536 {
-			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-		}
-		if f, e := os.OpenFile(path, flags, 0600); e == nil {
-			fmt.Fprintln(f, line)
-			f.Close()
-		}
-	}
+	g.appendLog("switches.log", line)
 }
+
 func (g *profiles) selectRoute(c *candidate, cause ...string) {
 	g.mu.Lock()
 	old := g.active
@@ -808,12 +822,15 @@ func (g *profiles) takeImports() bool {
 	for _, link := range g.cfg.Imported {
 		seen[link] = true
 	}
+	before := len(g.cfg.Imported)
 	for _, link := range links {
 		if !seen[link] {
 			g.cfg.Imported = append(g.cfg.Imported, link)
 			seen[link] = true
 		}
 	}
+	added := len(g.cfg.Imported) - before
+	g.logUpdate(fmt.Sprintf("Импорт VPN · записей %d · новых %d · дубликатов %d", len(links), added, len(links)-added))
 	return true
 }
 
@@ -921,10 +938,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		}
 	}()
 	var refreshAt, checkAt, healthAt, torAt time.Time
-	load := func(refresh bool) []*candidate {
-		pool := g.load(ctx, refresh)
+	load := func(refresh bool, arrived ...string) []*candidate {
+		pool := g.load(ctx, refresh, arrived...)
 		if refresh {
 			refreshAt = time.Now().Add(g.refreshDelay())
+			if sources, _ := g.sources(); len(sources) > 0 && ctx.Err() == nil {
+				g.logUpdate(fmt.Sprintf("Списки VPN · после объединения %d · следующее обновление в %s", len(pool), refreshAt.Format("15:04:05")))
+			}
 		}
 		if ctx.Err() == nil && !g.exportReady {
 			os.Remove(g.archive())
@@ -1123,6 +1143,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 	for ctx.Err() == nil {
 		now := time.Now()
 		if os.Remove(g.path("refresh")) == nil {
+			g.logUpdate("Списки VPN · запрошено внеплановое обновление")
 			refreshAt = time.Time{}
 		}
 		if g.takeImports() {
@@ -1140,6 +1161,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			continue
 		}
 		retryImmediately = false
+		startedPass := time.Now()
 		pool := load(!now.Before(refreshAt))
 		if firstOnly > 0 {
 			pool = slices.DeleteFunc(pool, func(c *candidate) bool { return !g.permitted(c.ID) })
@@ -1176,6 +1198,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
 		rows := []result{}
 		pass++
+		if len(pool) > 0 {
+			g.logUpdate(fmt.Sprintf("VPN · обход %d · в очереди на старте %d · адресов из комплекта %d · сохранено ранее %d", pass, len(pool), len(g.starters), len(g.retained)))
+		}
 		// Cached measurements are display-only. Never dial an unverified cached row.
 		pending := map[string]result{}
 		cachedRows := map[string]result{}
@@ -1192,23 +1217,35 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 			}
 		}
+		var retries recheckQueue
+		retrying, retried, recovered, sinceRetry := 0, 0, 0, 0
+		rechecksDone := func() bool { return len(retries) == 0 && retrying == 0 }
 		passed, unknown, unstable := 0, 0, 0
 		found := map[string]int{}
 		completed := 0
+		var issues probeIssues
+		var services serviceStats
 		problems := map[string]int{}
 		lastLog := time.Time{}
+		nextSummary := time.Now().Add(time.Minute)
 		counters := func(n int) fields {
 			return fields{"Loading": lists != nil, "Pass": pass, "Checked": n, "Total": len(pool), "Working": passed, "Unstable": unstable, "Failed": max(0, n-passed-unstable), "Countries": len(found), "Unknown": unknown, "At": time.Now().Unix()}
 		}
 		progress := func(n int) {
 			saveData(g.path("progress.json"), counters(n))
-			if len(problems) > 0 && (n == len(pool) || time.Since(lastLog) >= 30*time.Second) {
+			if (n < len(pool) || !rechecksDone()) && !time.Now().Before(nextSummary) {
+				g.logUpdate(fmt.Sprintf("VPN · обход %d · проверено %d/%d · работают %d · Перепроверка %d · повторно проверено %d, из них заработали %d", pass, n, len(pool), passed, unstable, retried, recovered))
+				g.logIssues(pass, issues)
+				g.logServices(pass, services)
+				nextSummary = time.Now().Add(5 * time.Minute)
+			}
+			if len(problems) > 0 && (n == len(pool) && rechecksDone() || time.Since(lastLog) >= 30*time.Second) {
 				var causes []string
 				for why, count := range problems {
 					causes = append(causes, fmt.Sprintf("%s — %d", why, count))
 				}
 				sort.Strings(causes)
-				g.logVPN(fmt.Sprintf("%s VPN обход %d, %d/%d · работают %d · нестабильных %d · ошибок %d · %s", time.Now().Format(time.RFC3339), pass, n, len(pool), passed, unstable, max(0, n-passed-unstable), strings.Join(causes, " · ")))
+				g.logVPN(fmt.Sprintf("%s VPN обход %d, %d/%d · работают %d · Перепроверка %d · ошибок %d · %s", time.Now().Format(time.RFC3339), pass, n, len(pool), passed, unstable, max(0, n-passed-unstable), strings.Join(causes, " · ")))
 				lastLog = time.Now()
 				clear(problems)
 			}
@@ -1383,16 +1420,25 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		if firstOnly > 0 {
 			parallel = firstOnly
 		}
+		endFeeds := func() {
+			lists = nil
+			refreshAt = time.Now().Add(g.refreshDelay())
+			if sources, _ := g.sources(); len(sources) > 0 {
+				g.logUpdate(fmt.Sprintf("Списки VPN · всего на проверку %d · следующее обновление в %s", len(pool), refreshAt.Format("15:04:05")))
+			}
+			progress(completed)
+		}
 		addFeed := func(item listResult) {
-			g.cache[item.key] = item.lines
+			g.applyList(item)
 			extra := []*candidate{}
-			for _, c := range load(false) {
+			for _, c := range load(false, item.key) {
 				if candidates[c.ID] != nil || firstOnly > 0 && !g.permitted(c.ID) {
 					continue
 				}
 				candidates[c.ID] = c
 				extra = append(extra, c)
 			}
+			g.logUpdate(fmt.Sprintf("%s · добавлено в очередь %d · всего в обходе %d", g.listNameByKey(item.key), len(extra), len(pool)+len(extra)))
 			if len(extra) > 0 {
 				pool = append(pool[:launched], append(extra, pool[launched:]...)...)
 				interleaveSources(pool[launched:])
@@ -1406,19 +1452,23 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				progress(completed)
 			}
 		}
-		for start := 0; start < len(pool) || lists != nil; {
+		for start := 0; start < len(pool) || lists != nil || !rechecksDone(); {
 			if ctx.Err() != nil {
 				return
 			}
-			if start == len(pool) {
+			if start == len(pool) && retrying == 0 && (len(retries) == 0 || time.Now().Before(retries[0].at)) {
+				wait := time.Second
+				if len(retries) > 0 {
+					wait = min(wait, time.Until(retries[0].at))
+				}
 				select {
+				case <-time.After(wait):
+					health()
 				case <-ctx.Done():
 					return
 				case item, ok := <-lists:
 					if !ok {
-						lists = nil
-						refreshAt = time.Now().Add(g.refreshDelay())
-						progress(completed)
+						endFeeds()
 					} else {
 						addFeed(item)
 					}
@@ -1427,7 +1477,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				}
 				continue
 			}
-			if start > 0 && start%parallel == 0 && (preview || g.cfg.Strategy == "eco") {
+			if attempts := start + retried; attempts > 0 && attempts%parallel == 0 && (preview || g.cfg.Strategy == "eco") {
 				pause := 100 * time.Millisecond
 				if g.cfg.Strategy == "eco" {
 					pause = time.Second
@@ -1446,9 +1496,23 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			} else if trace != nil && !preview && g.active != nil && len(top) < 2 && g.cfg.Strategy != "eco" {
 				limit = 8
 			}
-			for running < limit && launched < len(pool) {
-				c := pool[launched]
-				launched++
+			// Interleave a due retry with new candidates. Never increase the
+			// connection budget, and leave most slots for first attempts.
+			for running < limit {
+				var c *candidate
+				if len(retries) > 0 && !time.Now().Before(retries[0].at) &&
+					(launched == len(pool) && retrying < parallel || retrying == 0 && sinceRetry >= 3) {
+					c = retries.take()
+					candidates[c.ID] = c
+					retrying++
+					sinceRetry = 0
+				} else if launched < len(pool) {
+					c = pool[launched]
+					launched++
+					sinceRetry++
+				} else {
+					break
+				}
 				running++
 				c.previousMS = g.previous[c.ID]
 				c.congested = congested
@@ -1480,9 +1544,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						return
 					case item, ok := <-lists:
 						if !ok {
-							lists = nil
-							refreshAt = time.Now().Add(g.refreshDelay())
-							progress(completed)
+							endFeeds()
 						} else {
 							addFeed(item)
 						}
@@ -1527,6 +1589,15 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					width = min(32, width*2)
 				}
 				c := r.c
+				recheck := c.recheck
+				if recheck {
+					// Replace the first result without counting the server twice.
+					end = start
+					retrying--
+					retried++
+					unstable--
+					reported = -1
+				}
 				cachedRow, cached := pending[c.ID]
 				delete(pending, c.ID)
 				// A manual rotation may have changed the active route mid-sweep.
@@ -1545,9 +1616,18 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				paused := time.Now().Before(g.cooldown[c.ID])
 				if ctx.Err() == nil {
 					if legacyVPNLog == "1" && (paused || c.uncertain) {
-						c.details += fmt.Sprintf(" | нестабильных %d", unstable+1)
+						c.details += fmt.Sprintf(" | Перепроверка %d", unstable+1)
+					}
+					services.add(c)
+					if paused || !r.ok {
+						issues.note(c, paused)
 					}
 					g.logCheck(c, pass, end, len(pool), r.elapsed, r.ok, paused)
+				}
+				c.recheck = false
+				if !recheck && (paused || c.uncertain) && c.Protocol != "tor" &&
+					firstOnly == 0 && (!preview || g.cfg.Watch) && ctx.Err() == nil {
+					retries.add(c, g.cooldown[c.ID], g.cfg.Strategy == "eco")
 				}
 				if paused {
 					unstable++
@@ -1600,6 +1680,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					return
 				}
 				delete(g.excluded, c.ID)
+				if recheck {
+					recovered++
+				}
 				passed++
 				if c.Country == "" {
 					unknown++
@@ -1675,8 +1758,13 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if ctx.Err() != nil {
 				return
 			}
-			// At the end of a pass the outer loop owns the next refresh.
-			refresh := lists == nil && end < len(pool) && (os.Remove(g.path("refresh")) == nil || !time.Now().Before(refreshAt))
+			// A long tail of retries must not defer list refresh or persistence.
+			more := end < len(pool) || !rechecksDone()
+			requested := lists == nil && more && os.Remove(g.path("refresh")) == nil
+			if requested {
+				g.logUpdate("Списки VPN · запрошено внеплановое обновление")
+			}
+			refresh := lists == nil && more && (requested || !time.Now().Before(refreshAt))
 			if g.takeImports() || refresh {
 				// Insert new candidates before the untested tail without restarting the pass.
 				var extra []*candidate
@@ -1688,6 +1776,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				if ctx.Err() != nil {
 					return
 				}
+				g.logUpdate(fmt.Sprintf("VPN · обход %d продолжается · добавлено в очередь %d · всего %d", pass, len(extra), len(pool)+len(extra)))
 				if len(extra) > 0 {
 					for _, c := range extra {
 						candidates[c.ID] = c
@@ -1695,11 +1784,14 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					pool = append(pool[:launched], append(extra, pool[launched:]...)...)
 				}
 			}
-			if end < len(pool) && (len(rows) > 0 || end >= 64) && time.Now().After(persist) {
+			if more && (len(rows) > 0 || end >= 64) && time.Now().After(persist) {
 				saveProgress(end)
 				persist = time.Now().Add(2 * time.Minute)
 			}
-			if end == len(pool) || end <= 64 && end%parallel == 0 || time.Since(progressAt) >= time.Second {
+			// Retries do not advance end. Flush the first and final totals, then
+			// throttle intermediate snapshots even when the count reads 100%.
+			newTotal := end > start && (end == len(pool) || end <= 64 && end%parallel == 0)
+			if newTotal || end == len(pool) && rechecksDone() || time.Since(progressAt) >= time.Second {
 				progress(end)
 				progressAt = time.Now()
 			}
@@ -1760,6 +1852,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			}
 		}
 		saveProgress(len(pool))
+		if len(pool) > 0 {
+			g.logIssues(pass, issues)
+			g.logServices(pass, services)
+			g.logUpdate(fmt.Sprintf("VPN · обход %d завершён за %s · проверено %d · работают %d · стран %d · без страны %d · ошибок %d · Перепроверка %d · повторно проверено %d, из них заработали %d", pass, time.Since(startedPass).Round(time.Millisecond), len(pool), passed, len(found), unknown, max(0, len(pool)-passed-unstable), unstable, retried, recovered))
+		}
 		prior.Servers = slices.Clone(rows)
 		if preview && !g.cfg.Watch {
 			saveData(g.path("done"), true)

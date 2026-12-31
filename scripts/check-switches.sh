@@ -71,7 +71,9 @@ check(){
 check vpn_failover vpn TestFailureUsesFastestRemainingInCountry
 check vpn_reconnect vpn TestVPNReconnectTraffic
 sweep(){
-  vpn TestVPNSweepContinuity && vpn TestDelayedSubscription
+  vpn TestVPNSweepContinuity && vpn TestDelayedSubscription &&
+    vpn TestVPNBackgroundRecheck && vpn TestVPNRecheckDuringSweep && vpn TestVPNRecheckRequiresContent &&
+    vpn TestVPNUpdateJournal && vpn TestVPNLogRetention && vpn TestVPNLogLegacyMidnight && vpn TestVPNLogRotationAndConcurrentCleanup
 }
 traffic(){
   vpn TestVPNRealTraffic && vpn TestIndependentStreamFailures && vpn TestFirstConfirmedFailure && vpn TestVPNPhoneFailures && vpn TestVPNFakeIPRestart && vpn TestCheckReportPrivacy && vpn TestVPNUncertainRetention

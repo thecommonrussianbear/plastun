@@ -14,7 +14,7 @@ SWITCHES=("vpn_failover","vpn_reconnect","vpn_sweep","vpn_countries","vpn_geo_ou
 LABELS={
     "vpn_failover":"VPN · обрыв и переход на самый быстрый резерв в выбранной стране",
     "vpn_reconnect":"VPN · восстановление передачи данных с готовым резервом и без него",
-    "vpn_sweep":"VPN · непрерывный обход при смене сервера",
+    "vpn_sweep":"VPN · непрерывный обход при смене сервера, перепроверка и очистка журналов",
     "vpn_countries":"VPN · страны по мере проверки",
     "vpn_geo_outage":"VPN · отказ геосервисов, локальный GeoIP и ограничение страны",
     "vpn_dead_prefix":"VPN · 100 недоступных серверов перед рабочим",

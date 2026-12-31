@@ -1,0 +1,239 @@
+package torunix
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Only a list number crosses the log boundary. URLs, remarks, hostnames,
+// credentials and response bodies must stay out of the shareable journal.
+func listName(link string, index int) string {
+	if n := slices.Index(feeds, link); n >= 0 {
+		return fmt.Sprintf("Публичный список VPN №%d", n+1)
+	}
+	return fmt.Sprintf("Личная подписка №%d", index+1)
+}
+
+func (g *profiles) listNameByKey(key string) string {
+	sources, _ := g.sources()
+	for i, link := range sources {
+		if idOf(link) == key {
+			return listName(link, i)
+		}
+	}
+	return "Список VPN"
+}
+
+func (g *profiles) logUpdate(line string) {
+	g.appendLog("updates.log", time.Now().Format(time.RFC3339Nano)+" "+line)
+}
+
+func (g *profiles) fetchLists(ctx context.Context, sources []string) <-chan listResult {
+	results := make(chan listResult, len(sources))
+	if len(sources) == 0 {
+		close(results)
+		return results
+	}
+	start := time.Now()
+	mode := "в режиме VPN"
+	if g.cfg.Preview {
+		mode = "до подключения"
+	}
+	g.logUpdate(fmt.Sprintf("Списки VPN · обновление %s · источников %d · напрямую по HTTPS · до 12 с на источник", mode, len(sources)))
+	var wg sync.WaitGroup
+	var loaded atomic.Int32
+	for i, link := range sources {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := listName(link, i)
+			began := time.Now()
+			g.logUpdate(name + " · запрос")
+			t, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			data, why := getDiagnostic(t, g.direct, link, 4<<20)
+			if ctx.Err() != nil {
+				return
+			}
+			lines := g.decodeList(name, data, why, time.Since(began))
+			if lines != nil {
+				loaded.Add(1)
+				results <- listResult{idOf(link), lines}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		if ctx.Err() == nil {
+			n := int(loaded.Load())
+			g.logUpdate(fmt.Sprintf("Списки VPN · загрузка завершена за %d мс · принято %d из %d · ошибок %d", time.Since(start).Milliseconds(), n, len(sources), len(sources)-n))
+		}
+		close(results)
+	}()
+	return results
+}
+
+// why is a safe category or status code from getDiagnostic, never err.Error().
+func (g *profiles) decodeList(name, data, why string, elapsed time.Duration) []string {
+	if why != "" {
+		g.logUpdate(fmt.Sprintf("%s · сбой за %d мс · %s · список не заменён", name, elapsed.Milliseconds(), strings.TrimPrefix(why, "сервис проверки ")))
+		return nil
+	}
+	info := fmt.Sprintf("%s · HTTP 200 · %d байт · %d мс", name, len(data), elapsed.Milliseconds())
+	body := strings.TrimSpace(data)
+	if body == "" {
+		g.logUpdate(info + " · пустой ответ · список не заменён")
+		return nil
+	}
+	encoding := "текст"
+	if !strings.Contains(body, "://") {
+		encoding = "Base64"
+		body = decode64(body)
+		if body == "" {
+			g.logUpdate(info + " · формат не распознан · список не заменён")
+			return nil
+		}
+	}
+	lines := strings.Split(body, "\n")
+	info += fmt.Sprintf(" · %s · строк %d", encoding, len(lines))
+	for _, line := range lines {
+		if len(line) <= 16384 {
+			if _, parsed := parseServer(canonical(line)); parsed != nil {
+				g.logUpdate(info)
+				return lines
+			}
+		}
+	}
+	g.logUpdate(info + " · нет подходящих записей · список не заменён")
+	return nil
+}
+
+func (g *profiles) applyList(item listResult) {
+	status := "список загружен"
+	if last, ok := g.cache[item.key]; ok {
+		status = "список изменился"
+		if slices.Equal(last, item.lines) {
+			status = "без изменений"
+		}
+	}
+	g.cache[item.key] = item.lines
+	g.logUpdate(g.listNameByKey(item.key) + " · " + status)
+}
+
+// Collected in the existing parser, so diagnostics do not require a second
+// parse of a large list. A duplicate also includes a match in an earlier list.
+type mergeStats struct {
+	parsed, filtered, duplicates, blocked int
+	protocols                             map[string]int
+}
+
+func (g *profiles) logMerge(name string, stats mergeStats, total, kept int) {
+	g.logUpdate(fmt.Sprintf("%s · разобрано %d из %d · пропущено %d · не подходят по типу %d · дубликатов %d · заблокировано %d · в общем списке от источника %d", name, stats.parsed, total, total-stats.parsed, stats.filtered, stats.duplicates, stats.blocked, kept))
+	if kept > 0 {
+		var protocols []string
+		for kind, n := range stats.protocols {
+			protocols = append(protocols, fmt.Sprintf("%s %d", kind, n))
+		}
+		sort.Strings(protocols)
+		g.logUpdate(name + " · протоколы · " + strings.Join(protocols, " · "))
+	}
+}
+
+// Aggregate by attempt, not by distinct server. The final counters in
+// progress.json count each server once, even when its second try succeeded.
+type probeIssues [2]map[string]int
+
+func (issues *probeIssues) note(c *candidate, paused bool) {
+	stage := 0
+	if c.recheck {
+		stage = 1
+	}
+	if issues[stage] == nil {
+		issues[stage] = make(map[string]int)
+	}
+	why := c.problem
+	switch why {
+	case "таймаут без подтверждения", "частичный доступ", "проверка не завершена",
+		"три отказа туннеля", "DNS", "некорректная конфигурация", "нет подтверждения Tor":
+	default:
+		why = "другая ошибка"
+	}
+	if paused {
+		why = "пауза после обрыва"
+	}
+	issues[stage][why]++
+}
+
+func (g *profiles) logIssues(pass int, issues probeIssues) {
+	for i, counts := range issues {
+		if len(counts) == 0 {
+			continue
+		}
+		var reasons []string
+		for cause, n := range counts {
+			reasons = append(reasons, fmt.Sprintf("%s — %d", cause, n))
+		}
+		sort.Strings(reasons)
+		stage := [2]string{"первая проверка", "повторная проверка"}[i]
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · %s", pass, stage, strings.Join(reasons, " · ")))
+	}
+}
+
+// The URL and response stay on the worker. One byte per service is sufficient
+// to tell a failing test service from failures across all destinations.
+var probeNames = [...]string{"Firefox", "ipify", "ident", "GitHub", "jsDelivr"}
+
+type probeMarks [len(probeNames)]byte
+type serviceStats [len(probeNames)][5]int
+
+func (m *probeMarks) note(reply probeReply) int {
+	var index int
+	switch reply.url {
+	case connectivityURL:
+		index = 0
+	case traceURL:
+		index = 1
+	case backupTraceURL:
+		index = 2
+	case sampleURL:
+		index = 3
+	case sampleMirror:
+		index = 4
+	default:
+		return -1
+	}
+	switch {
+	case strings.Contains(reply.reason, "таймаут"):
+		m[index] = 2
+	case strings.Contains(reply.reason, "EOF") || strings.Contains(reply.reason, "сброс соединения"):
+		m[index] = 3
+	case reply.reason != "":
+		m[index] = 4
+	default:
+		// Upgraded to success only after the verifier validates the body.
+		m[index] = 5
+	}
+	return index
+}
+
+func (s *serviceStats) add(c *candidate) {
+	for i, mark := range c.services {
+		if mark != 0 {
+			s[i][mark-1]++
+		}
+	}
+}
+func (g *profiles) logServices(pass int, stats serviceStats) {
+	for i, row := range stats {
+		if row == [5]int{} {
+			continue
+		}
+		g.logUpdate(fmt.Sprintf("VPN · обход %d · %s · ответ принят %d · таймаутов %d · обрывов %d · других ошибок %d · неверных ответов %d", pass, probeNames[i], row[0], row[1], row[2], row[3], row[4]))
+	}
+}

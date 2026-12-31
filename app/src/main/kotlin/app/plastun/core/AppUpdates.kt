@@ -18,14 +18,38 @@ object AppUpdates {
         val newer=version(latest).zip(version(current)).firstOrNull{it.first!=it.second}?.let{it.first>it.second} ?: false
         return if(newer) "Доступна $latest" to "https://github.com/$repo/releases/tag/$tag" else "Обновлений нет" to null
     }
-    fun check(current: String): Pair<String,String?> {
+    internal fun check(
+        current: String, paths: Paths, manual: Boolean = false, download: () -> ByteArray = ::fetch,
+    ): Pair<String,String?> {
+        val started = System.nanoTime()
+        val source = if (manual) "вручную" else "автоматически"
+        val installed = current.takeIf { pattern.matches(it) } ?: "неизвестна"
+        paths.updateNote("Plastun · проверка версии $source · установлена $installed · GitHub Releases")
+        return try {
+            val body = download()
+            paths.updateNote("Plastun · HTTP 200 · получено ${body.size} байт · проверка релиза")
+            val release = JSONObject(String(body, Charsets.UTF_8))
+            val result = compare(current, release)
+            // Only use the tag after compare has checked its format and release flags.
+            val latest = release.getString("tag_name").drop(1)
+            val status = if (result.second == null) "обновлений нет" else "доступно обновление"
+            paths.updateNote("Plastun · установлена $installed · последний релиз $latest · $status · ${elapsed(started)}")
+            result
+        } catch (e: Exception) {
+            paths.updateNote("Plastun · ошибка проверки версии · ${updateError(e)} · ${elapsed(started)}")
+            throw e
+        }
+    }
+
+    private fun fetch(): ByteArray {
         val conn=URI("https://api.github.com/repos/$repo/releases/latest").toURL().openConnection() as HttpsURLConnection
         try {
             conn.instanceFollowRedirects=false
             conn.connectTimeout=8000
             conn.readTimeout=8000
             conn.setRequestProperty("User-Agent","Plastun")
-            require(conn.responseCode==200){"GitHub HTTP ${conn.responseCode}"}
+            val code = conn.responseCode
+            if (code != 200) throw java.io.IOException("HTTP $code")
             val data=ByteArray(1048577)
             var size=0
             conn.inputStream.use { stream ->
@@ -35,8 +59,8 @@ object AppUpdates {
                     size+=n
                 }
             }
-            require(size<data.size)
-            return compare(current,JSONObject(String(data,0,size,Charsets.UTF_8)))
+            if (size == data.size) throw java.io.IOException("larger than 1048576 bytes")
+            return data.copyOf(size)
         } finally { conn.disconnect() }
     }
 }

@@ -24,9 +24,6 @@ import kotlinx.coroutines.withTimeout
 import net.freehaven.tor.control.TorControlConnection
 import org.torproject.jni.TorService
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 data class TorState(
     val running: Boolean = false,
@@ -55,7 +52,6 @@ class TorController(private val context: Context, private val logFile: File) {
 
     @Volatile
     private var control: TorControlConnection? = null
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
 
     suspend fun start(torrc: String, bridges: List<Bridge>) {
         // The log is cleared by CoreService at the very start of a connection.
@@ -207,14 +203,7 @@ class TorController(private val context: Context, private val logFile: File) {
         }
     }
 
-    /** Trims this log (see [app.plastun.core.LogTail.trim]) without racing our own writes. */
-    @Synchronized
-    fun trimLog(): Boolean = app.plastun.core.LogTail.trim(logFile)
-
-    @Synchronized
-    private fun log(line: String) {
-        runCatching { logFile.appendText("${timeFormat.format(Date())} $line\n") }
-    }
+    private fun log(line: String) = app.plastun.core.LogTail.append(logFile, line)
 
     private fun describe(bridges: List<Bridge>) =
         bridges.groupingBy { it.transport }.eachCount().entries.joinToString { "${it.key}×${it.value}" }

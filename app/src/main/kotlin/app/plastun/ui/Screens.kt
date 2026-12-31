@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ import app.plastun.core.ProxyProfiles
 import app.plastun.core.ReleaseChecks
 import app.plastun.core.Tethering
 import app.plastun.core.ResourceUpdater
+import app.plastun.core.updateError
 import app.plastun.core.SharedPolicy
 import app.plastun.core.SourceSettings
 import app.plastun.vpn.CoreService
@@ -90,6 +92,16 @@ fun PlastunApp() {
     val status = rememberCoreStatus()
     CountryPreview(status)
     val activity=LocalContext.current
+    val logs = remember(activity) { Paths(activity.applicationContext) }
+    // The VPN service keeps its own maintenance loop when the UI is closed.
+    LaunchedEffect(status.phase.off, logs) {
+        if (status.phase.off) withContext(Dispatchers.IO) {
+            while (true) {
+                LogTail.cleanup(logs)
+                delay(LogTail.INTERVAL_MS)
+            }
+        }
+    }
     val offer by ReleaseChecks.offer.collectAsState()
     offer?.let { (message,url) ->
         DisposableEffect(activity,url) {
@@ -404,15 +416,7 @@ private fun RouteLine(what: String, how: String) {
 
 // ---------------------------------------------------------------- resources
 
-private val RESOURCE_LABELS = listOf(
-    "bridges.txt" to "Мосты Tor",
-    "geoip-ru.srs" to "IP-адреса РФ",
-    "geosite-category-ru.srs" to "Российские сайты",
-    "geosite-ru-available-only-inside.srs" to "Сайты только для РФ",
-    "tor-geoip" to "GeoIP для Tor · IPv4",
-    "tor-geoip6" to "GeoIP для Tor · IPv6",
-    "whitelist-vless.txt" to "VLESS для белых списков",
-)
+private val RESOURCE_LABELS = ResourceUpdater.LABELS
 
 private val directUpdateRunning = MutableStateFlow(false)
 private val directUpdateStarted = AtomicBoolean(false)
@@ -430,6 +434,7 @@ private fun requestResourceUpdate(context: Context, vpnRunning: Boolean) {
         return
     }
     if (saved.strictPrivacy && !saved.allowDirectResourceBootstrap) {
+        directUpdateScope.launch { Paths(app).updateNote("Ресурсы · ручная проверка отложена до подключения Tor") }
         Toast.makeText(app, "Подключите Tor для обновления ресурсов", Toast.LENGTH_LONG).show()
         return
     }
@@ -460,8 +465,9 @@ private fun requestResourceUpdate(context: Context, vpnRunning: Boolean) {
                 else -> "Все ресурсы уже актуальны"
             }
         } catch (e: Exception) {
-            android.util.Log.e("Plastun", "direct resource update failed", e)
-            "Обновление не выполнено: ${e.message ?: "ошибка настроек или файлов"}"
+            Paths(app).updateNote("Ресурсы · ошибка ручного обновления · ${updateError(e)}")
+            android.util.Log.e("Plastun", "direct resource update failed: ${updateError(e)}")
+            "Обновление не выполнено: ${updateError(e)}"
         } finally {
             directUpdateRunning.value = false
             directUpdateStarted.set(false)
@@ -513,7 +519,7 @@ private fun ResourcesScreen(status: CoreStatus) {
                 }
                 if (detail != null) Text("  $detail", style = MaterialTheme.typography.bodySmall)
             }
-            if (RESOURCE_LABELS.any { state.optJSONObject(it.first) == null }) {
+            if (RESOURCE_LABELS.keys.any { state.optJSONObject(it) == null }) {
                 Text("> без записи об обновлении — встроены в приложение", style = MaterialTheme.typography.bodySmall)
             }
         }
@@ -525,7 +531,7 @@ private fun ResourcesScreen(status: CoreStatus) {
         )
         Text(
             "> без VPN — напрямую; с VPN — сначала напрямую, затем через Tor\n" +
-                "> мосты: раз в 6 ч · геобазы: раз в сутки · GeoIP: раз в неделю",
+                "> мосты и VLESS: каждый час · геобазы: раз в сутки · GeoIP: раз в неделю",
             style = MaterialTheme.typography.bodySmall,
         )
         Text("> источники меняются в НАСТР", style = MaterialTheme.typography.bodySmall)
@@ -534,14 +540,17 @@ private fun ResourcesScreen(status: CoreStatus) {
 
 // ---------------------------------------------------------------- log
 
-private enum class LogKind(val label: String) { TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD") }
+private enum class LogKind(val label: String) {
+    TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD"), UPDATES("Обновления")
+}
 
 @Composable
 private fun LogScreen() {
     val context = LocalContext.current
     val paths = remember { Paths(context) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var kind by rememberSaveable { mutableStateOf(LogKind.TOR) }
-    var text by remember { mutableStateOf("") }
+    var text by remember(kind) { mutableStateOf("") }
     LaunchedEffect(kind) {
         while (true) {
             val file = when (kind) {
@@ -549,9 +558,13 @@ private fun LogScreen() {
                 LogKind.DAEMON -> paths.torDaemonLog
                 LogKind.SINGBOX -> paths.singBoxLog
                 LogKind.PT -> File(paths.lyrebirdState, "lyrebird.log")
+                LogKind.UPDATES -> null
             }
             text = withContext(Dispatchers.IO) {
-                runCatching { LogTail.lines(file, 150).joinToString("\n") }.getOrDefault("")
+                runCatching {
+                    val lines = if (file == null) LogTail.updates(paths, 400) else LogTail.lines(file, 150)
+                    lines.filterNot { kind == LogKind.TOR && " resources: " in it }.joinToString("\n")
+                }.getOrDefault("")
             }
             delay(2_000)
         }
@@ -564,17 +577,19 @@ private fun LogScreen() {
         if (!scroll.isScrollInProgress) followEnd = scroll.value >= scroll.maxValue - 32
     }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (k in LogKind.entries) {
-                val selected = k == kind
-                Box(
-                    Modifier
-                        .border(2.dp, if (selected) Px.Green else Px.Border)
-                        .background(if (selected) Px.Green else Px.Bg)
-                        .clickable { kind = k }
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                ) {
-                    Text(k.label, style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
+        for (group in LogKind.entries.chunked(3)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (k in group) {
+                    val selected = k == kind
+                    Box(
+                        Modifier
+                            .border(2.dp, if (selected) Px.Green else Px.Border)
+                            .background(if (selected) Px.Green else Px.Bg)
+                            .clickable { kind = k; followEnd = true }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text(k.label, style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
+                    }
                 }
             }
         }
@@ -592,34 +607,52 @@ private fun LogScreen() {
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Text),
             )
         }
-        PixelButton("Копировать проверки VPN", {
-            val rows = listOf("vpn-checks.log.1", "vpn-checks.log").flatMap { name ->
-                runCatching { LogTail.lines(File(paths.singBox, "profiles/$name"), 50) }.getOrDefault(emptyList())
-            }.takeLast(50)
-            if (rows.isEmpty()) Toast.makeText(context, "Пока нет проверок. Запустите VPN.", Toast.LENGTH_SHORT).show()
-            else {
-                val report = "Plastun " + BuildConfig.VERSION_NAME + " · Android API " + Build.VERSION.SDK_INT + " · VPN\n" + rows.joinToString("\n")
-                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun VPN", report))
-                Toast.makeText(context, "Скопировано проверок VPN: " + rows.size, Toast.LENGTH_SHORT).show()
-            }
-        }, Modifier.fillMaxWidth())
-        PixelButton("Копировать журнал", { copyLogs(context, paths) }, Modifier.fillMaxWidth())
+        if (kind == LogKind.UPDATES) {
+            PixelButton("Копировать обновления", {
+                scope.launch {
+                    val report = withContext(Dispatchers.IO) { LogTail.updateReport(paths) }
+                    if (report.isEmpty()) {
+                        Toast.makeText(context, "Проверок обновлений пока нет", Toast.LENGTH_SHORT).show()
+                    } else {
+                        context.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("Plastun · Обновления", report))
+                        Toast.makeText(context, "Журнал обновлений скопирован", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, Modifier.fillMaxWidth())
+        } else {
+            PixelButton("Копировать проверки VPN", {
+                val rows = listOf("vpn-checks.log.1", "vpn-checks.log").flatMap { name ->
+                    runCatching { LogTail.lines(File(paths.singBox, "profiles/$name"), 50) }.getOrDefault(emptyList())
+                }.takeLast(50)
+                if (rows.isEmpty()) Toast.makeText(context, "Пока нет проверок. Запустите VPN.", Toast.LENGTH_SHORT).show()
+                else {
+                    val report = "Plastun " + BuildConfig.VERSION_NAME + " · Android API " + Build.VERSION.SDK_INT + " · VPN\n" + rows.joinToString("\n")
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun VPN", report))
+                    Toast.makeText(context, "Скопировано проверок VPN: " + rows.size, Toast.LENGTH_SHORT).show()
+                }
+            }, Modifier.fillMaxWidth())
+            PixelButton("Копировать журнал", { scope.launch { copyLogs(context, paths) } }, Modifier.fillMaxWidth())
+        }
     }
 }
 
 private val Color0 = androidx.compose.ui.graphics.Color(0xFF000000)
 
-private fun copyLogs(context: Context, paths: Paths) {
+private suspend fun copyLogs(context: Context, paths: Paths) {
     fun tail(file: File, n: Int, filter: (String) -> Boolean = { true }) =
         runCatching { LogTail.lines(file, 5_000).filter(filter).takeLast(n).joinToString("\n") }.getOrDefault("нет")
-    val text = buildString {
-        appendLine("Plastun ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
-        appendLine("--- VPN"); appendLine(tail(File(paths.singBox,"profiles/switches.log"), 60))
-        appendLine("--- tor"); appendLine(tail(paths.torLog, 400))
-        appendLine("--- tor daemon"); appendLine(tail(paths.torDaemonLog, 300))
-        appendLine("--- lyrebird"); appendLine(tail(File(paths.lyrebirdState, "lyrebird.log"), 100))
-        appendLine("--- sing-box errors"); appendLine(tail(paths.singBoxLog, 60) { "ERROR" in it || "WARN" in it })
-        appendLine("--- sing-box"); appendLine(tail(paths.singBoxLog, 120))
+    val text = withContext(Dispatchers.IO) {
+        buildString {
+            appendLine("Plastun ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("--- VPN"); appendLine(tail(File(paths.singBox,"profiles/switches.log"), 60))
+            appendLine("--- Обновления"); appendLine(LogTail.updates(paths, 150).joinToString("\n"))
+            appendLine("--- tor"); appendLine(tail(paths.torLog, 400) { " resources: " !in it })
+            appendLine("--- tor daemon"); appendLine(tail(paths.torDaemonLog, 300))
+            appendLine("--- lyrebird"); appendLine(tail(File(paths.lyrebirdState, "lyrebird.log"), 100))
+            appendLine("--- sing-box errors"); appendLine(tail(paths.singBoxLog, 60) { "ERROR" in it || "WARN" in it })
+            appendLine("--- sing-box"); appendLine(tail(paths.singBoxLog, 120))
+        }
     }
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun log", text))
     Toast.makeText(context, "Журнал скопирован", Toast.LENGTH_SHORT).show()
@@ -653,7 +686,7 @@ private fun SettingsScreen() {
                 style = MaterialTheme.typography.bodySmall,
             )
             for (resource in ResourceUpdater.RESOURCES) {
-                SourceEditor(settings, resource.name, RESOURCE_LABELS.first { it.first == resource.name }.second)
+                SourceEditor(settings, resource.name, RESOURCE_LABELS.getValue(resource.name))
             }
         }
         SettingsSection("СИСТЕМА И СВЕДЕНИЯ") {
@@ -1466,7 +1499,15 @@ private fun ProfileSettings(paths: Paths) {
             val adapter=android.widget.ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
             var stats=JSONObject()
             var ids=listOf<String>()
-            val dialog=AlertDialog.Builder(context).setTitle("Рейтинг и источники")
+            // The standard dialog title can truncate the recheck count after two lines.
+            val builder = AlertDialog.Builder(context)
+            val progressTitle = android.widget.TextView(builder.context).apply {
+                val inset = (16 * resources.displayMetrics.density).toInt()
+                setPadding(inset, inset, inset, inset / 2)
+                textSize = 16f
+                text = "Рейтинг и источники"
+            }
+            val dialog=builder.setCustomTitle(progressTitle)
                 .setNeutralButton("Источники"){_,_->
                     val sources=stats.optJSONObject("Sources")?:JSONObject()
                     val report=sources.keys().asSequence().sorted().joinToString("\n"){it+" · "+sources.optInt(it)}
@@ -1511,7 +1552,7 @@ private fun ProfileSettings(paths: Paths) {
                         val file=File(folder,"progress.json")
                         if(file.lastModified()>=stamp)runCatching{JSONObject(file.readText())}.getOrNull() else null
                     }?:stats
-                    if(dialog.isShowing)dialog.setTitle(ProxyProfiles.progressText(counters))
+                    if(dialog.isShowing)progressTitle.text = ProxyProfiles.progressText(counters)
                     delay(1000)
                 }
             }
@@ -1521,7 +1562,7 @@ private fun ProfileSettings(paths: Paths) {
         val enabled=prefs.getBoolean("enabled",true)
         PixelButton("Автопроверка обновлений · "+if(enabled)"вкл" else "выкл",{prefs.edit().putBoolean("enabled",!enabled).apply();rev++})
         PixelButton("Проверить обновления",{scope.launch{
-            runCatching{withContext(Dispatchers.IO){app.plastun.core.AppUpdates.check(BuildConfig.VERSION_NAME)}}.onSuccess{(msg,url)->
+            runCatching{withContext(Dispatchers.IO){app.plastun.core.AppUpdates.check(BuildConfig.VERSION_NAME, paths, manual = true)}}.onSuccess{(msg,url)->
                 if(url==null)notifyUser(msg) else ReleaseChecks.offer.value=msg to url
             }.onFailure{notifyUser("Не удалось проверить обновления")}
         }})
