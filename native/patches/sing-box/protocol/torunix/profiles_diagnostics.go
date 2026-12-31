@@ -146,7 +146,7 @@ func checkSource(source string) string {
 		return "импорт"
 	}
 	for i, link := range feeds {
-		if source != "" && (strings.Contains(link, "/"+source+"/") || source == "Nyrokume" && strings.HasPrefix(link, "https://nyrokume.github.io/")) {
+		if source != "" && publicFeedSource(link) == source {
 			return fmt.Sprintf("список №%d", i+1)
 		}
 	}
@@ -158,7 +158,7 @@ func (c *candidate) transportLabel() string {
 		c = c.parent
 	}
 	name := "tcp"
-	if c.Protocol == "hysteria2" || c.Protocol == "tuic" {
+	if c.Protocol == "hysteria2" {
 		name = "quic"
 	}
 	tr, _ := c.options["transport"].(fields)
@@ -186,7 +186,7 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	}
 	protocol := c.Protocol
 	switch protocol {
-	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "socks", "http":
+	case "vless", "shadowsocks", "hysteria2":
 	default:
 		protocol = "другое"
 	}

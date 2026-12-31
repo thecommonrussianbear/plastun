@@ -16,8 +16,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         config=root/"sources.json"
-        public=[f"trojan://fixture{i}@public.invalid:443" for i in range(10000)]
-        private="trojan://personal@secret.invalid:443"
+        public=[f"hy2://fixture{i}@public.invalid:443" for i in range(10000)]
+        private="hy2://personal@secret.invalid:443"
         settings_ui.write_value(config,"proxy_links",[],[private])
         for part in (public[:7000],public[4500:],public):
             with zipfile.ZipFile(root/"fixture.zip","w",zipfile.ZIP_DEFLATED) as z:
@@ -28,7 +28,7 @@ def main():
         cfg=resources.settings(config)
         assert cfg["imported_links"]==public and cfg["proxy_links"]==[private]
         assert cfg["profile_mode"]=="auto"
-        extra=[f"trojan://fixture{i}@public.invalid:443" for i in range(10000,20000)]
+        extra=[f"hy2://fixture{i}@public.invalid:443" for i in range(10000,20000)]
         with zipfile.ZipFile(root/"fixture.zip","w",zipfile.ZIP_DEFLATED) as z:
             z.writestr("all.txt","\n".join(public+extra)+"\n")
         merged=resources.merge_import(public,root/"fixture.zip")

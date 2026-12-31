@@ -30,7 +30,7 @@ func TestVPNActiveProbeOutage(t *testing.T) {
 			defer cancel()
 			g := &profiles{
 				cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Country: country,
-					Links: []string{"trojan://pw@host:10", "trojan://pw@host:20"}},
+					Links: []string{"hy2://pw@host:10", "hy2://pw@host:20"}},
 				checkNow: make(chan struct{}, 1),
 			}
 			var stage atomic.Int32
@@ -170,4 +170,71 @@ func checkVPNActiveTrafficEvidence(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSubsecondDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &profiles{}
+		c := &candidate{result: result{Protocol: "vless", ID: "active"}, live: initialOutbound{}}
+		g.selectRoute(c)
+		g.delivery.received()
+		time.Sleep(100 * time.Millisecond)
+		g.observe(c, "failed.test", false)
+		if g.recentTraffic(c) {
+			t.Fatal("stale delivery counted")
+		}
+		time.Sleep(100 * time.Millisecond)
+		g.delivery.received()
+		if !g.recentTraffic(c) {
+			t.Fatal("response after failure was suppressed by one-second clock")
+		}
+		c.confirmed, c.onlyEOF = true, true
+		if !g.keepDuringOutage(c) {
+			t.Fatal("monitor EOF retired the active download")
+		}
+	})
+}
+
+func TestBurstBoundary(t *testing.T) {
+	for _, delay := range []time.Duration{2 * time.Second, 11 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			c := &candidate{result: result{ID: "active", Protocol: "vless"}}
+			g := &profiles{active: c}
+			g.observe(c, "early.test", false)
+			time.Sleep(9 * time.Second)
+			g.observe(c, "ok.test", true)
+			time.Sleep(delay)
+			burst := func() {
+				for _, name := range []string{"one.test", "two.test", "three.test"} {
+					g.observe(c, name, false)
+				}
+			}
+			burst()
+			if !g.broken.Load() {
+				t.Fatal("missed burst")
+			}
+			if g.beginBurstRecheck(c) != (delay <= 10*time.Second) {
+				t.Fatalf("wrong delivery age at %s", delay)
+			}
+			burst()
+			if g.beginBurstRecheck(c) {
+				t.Fatal("consumed the same delivery twice")
+			}
+		})
+	}
+}
+
+func TestLimitedNeedsPayload(t *testing.T) {
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Country: "PL"}}
+	c := &candidate{result: result{ID: "vpn", Protocol: "vless", Country: "PL", IP: "8.8.8.8", Limited: true}, live: recoveryEndpoint{}, confirmed: true, onlyEOF: true}
+	g.selectRoute(c)
+	d := g.delivery
+	d.received()
+	if !g.recentTraffic(c) || g.keepDuringOutage(c) {
+		t.Fatal("headers kept a limited route")
+	}
+	d.bulk.Store(time.Since(d.start).Nanoseconds() + 1)
+	if !g.keepDuringOutage(c) {
+		t.Fatal("lost active download")
+	}
 }

@@ -316,8 +316,9 @@ def import_zip(path):
         raise ValueError("Повреждённый ZIP") from e
     if not unique:
         raise ValueError("Нет серверов")
-    validate_settings({"imported_links":list(unique)})
-    return list(unique)
+    rows=validate_settings({"imported_links":list(unique)})["imported_links"]
+    if not rows:raise ValueError("Нет поддерживаемых серверов")
+    return rows
 
 
 def merge_import(existing,path):
@@ -326,7 +327,10 @@ def merge_import(existing,path):
 
 
 def validate_profiles(value):
-    if value.get("profile_mode")=="mixed":value["profile_mode"]="auto"
+    if value.get("profile_mode") in ("mixed","proxy","vmess","trojan","tuic","http","socks"):
+        value["profile_mode"]="auto"
+        if isinstance(value.get("route_rules"),list):
+            value["route_rules"]=[x for x in value["route_rules"] if not str(x).startswith("pin:")]
     if value.setdefault("profile_mode","auto") not in MODES or value.setdefault("strategy","auto") not in STRATEGIES:
         raise ValueError("Неверный режим")
     if type(value.setdefault("refresh_minutes",60)) is not int or not 5<=value["refresh_minutes"]<=1440:
@@ -340,7 +344,9 @@ def validate_profiles(value):
         if key=="route_rules":
             if any(not re.fullmatch(r"(favorite|block|pin):([0-9a-f]{16}|tor)",x) for x in rows):
                 raise ValueError("Неверное правило")
-        elif any(not re.match(r"^(vless|vmess|trojan|ss|hy2|hysteria2|tuic|socks5?|https?)://.+",x)
+        else:
+            rows[:]=[x for x in rows if not re.match(r"^(vmess|trojan|tuic|socks5?|https?)://",x)]
+        if key!="route_rules" and any(not re.match(r"^(vless|ss|hy2|hysteria2)://.+",x)
                  and not (key=="proxy_links" and x.startswith("sub+https://") and urlsplit(x[4:]).hostname) for x in rows):
             raise ValueError("Проверьте формат ссылки")
     if sum(s.startswith("sub+") for s in value["proxy_links"])>8:

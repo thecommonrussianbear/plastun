@@ -146,7 +146,7 @@ fun PlastunApp() {
                 Tab.RESOURCES -> ResourcesScreen(status)
                 Tab.APPS -> AppsScreen()
                 Tab.LOG -> LogScreen()
-                Tab.SETTINGS -> SettingsScreen()
+                Tab.SETTINGS -> SettingsScreen(status)
             }
         }
         TabBar(tab) { tab = it }
@@ -295,13 +295,15 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
     val folder=remember{File(paths.singBox,"profiles")}
     val strict=remember { options.strictPrivacy }
     var mode by remember {mutableStateOf(runCatching{if(strict)"tor" else ProxyProfiles.load(paths.settings).optString("mode","auto")}.getOrDefault("tor"))}
+    var path by remember { mutableStateOf(if(strict) "tor" else runCatching { ProxyProfiles.connection(ProxyProfiles.load(paths.settings)) }.getOrDefault("vpn")) }
+    val standalone=path=="standalone"
     var selectedCountry by remember {mutableStateOf(options.exitCountry)}
-    val activeMode=if(status.phase.active)status.profileMode else mode
+    val activeMode=if(status.phase.active)status.profileMode else if(path=="vpn") mode else path
     var sweepText by remember { mutableStateOf("") }
     LaunchedEffect(activeMode,status.phase.off){
         sweepText=""
         val torScan=activeMode.lowercase() in setOf("mixed","tor")
-        if(!strict && (torScan || status.phase.off && withContext(Dispatchers.IO){runCatching{ProxyProfiles.load(paths.settings).optBoolean("preview_enabled",true)}.getOrDefault(false)})){
+        if(!strict && activeMode!="standalone" && (torScan || status.phase.off && withContext(Dispatchers.IO){runCatching{ProxyProfiles.load(paths.settings).optBoolean("preview_enabled",true)}.getOrDefault(false)})){
             val live=File(folder,if(torScan)"tor-live.json" else "progress.json")
             while(true){
                 sweepText=withContext(Dispatchers.IO){
@@ -376,7 +378,7 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
 
         val liveVpn = androidx.compose.runtime.rememberUpdatedState(status.connected && activeMode != "tor")
         val countryScope=androidx.compose.runtime.rememberCoroutineScope()
-        PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
+        if(!standalone) PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
             showRouteChoices(context,countryScope,folder,mode,strict,live={liveVpn.value}){code->
                 if(saveOption(context){options.exitCountry=code}) {
                     selectedCountry=code
@@ -384,14 +386,28 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
                 }
             }
         }, Modifier.fillMaxWidth())
-        PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(mode), {
-            showRouteChoices(context,countryScope,folder,mode,strict,selectedCountry,live={liveVpn.value}){selected->
-                if(selected=="auto" && mode!="tor")return@showRouteChoices
-                if(saveOption(context){ProxyProfiles.update(paths.settings,"mode",selected)}) {
-                    mode=selected;Reconnector.settingsChanged(context,"mode")
+        PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(path), {
+            val choices=listOf("tor","standalone","vpn")
+            fun choose(choice:String) {
+                if(saveOption(context){ ProxyProfiles.selectConnection(paths.settings,choice) }) {
+                    path=choice
+                    mode=ProxyProfiles.load(paths.settings).optString("mode","auto")
+                    Reconnector.settingsChanged(context,"mode")
                 }
             }
+            AlertDialog.Builder(context).setTitle("Тип подключения")
+                .setItems(choices.map { ProxyProfiles.typeLabel(it) }.toTypedArray()){_,i->
+                    val choice=choices[i]
+                    if(choice=="standalone") AlertDialog.Builder(context)
+                        .setTitle("Anti-DPI без VPN")
+                        .setMessage("Сайты увидят ваш IP. Plastun обрабатывает TLS на телефоне. Удалённый прокси не используется.")
+                        .setNegativeButton("Отмена",null)
+                        .setPositiveButton("Выбрать"){_,_->choose(choice)}.show()
+                    else choose(choice)
+                }.show()
         },Modifier.fillMaxWidth(),enabled=!strict)
+        if(standalone) Text("Прямое соединение · IP не скрыт",style=MaterialTheme.typography.bodySmall,color=Px.Amber)
+        if(path=="vpn") Text("VLESS, Hysteria2 и Shadowsocks. Anti-DPI применяется к TCP-соединениям VLESS и Shadowsocks.",style=MaterialTheme.typography.bodySmall)
         when (view.action) {
             StatusView.Action.CONNECT ->
                 PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
@@ -405,7 +421,7 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
             )
         }
 
-        if (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING) {
+        if (activeMode!="standalone" && (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING)) {
             PixelButton(
                 if (status.changingExit) "Проверяем выход…" else "Сменить сервер",
                 {
@@ -751,12 +767,12 @@ private suspend fun copyLogs(context: Context, paths: Paths) {
 // ---------------------------------------------------------------- settings
 
 @Composable
-private fun SettingsScreen() {
+private fun SettingsScreen(status: CoreStatus) {
     val context = LocalContext.current
     val paths = remember { Paths(context) }
     val settings = remember { SourceSettings(paths) }
     ScreenColumn {
-        ProfileSettings(paths)
+        ProfileSettings(paths, status)
         AntiDpiPanel(paths)
         WhitelistPanel(paths)
         CustomBridgesPanel(paths)
@@ -1502,7 +1518,8 @@ private const val STATUS_POLL_MS = 5_000L
 private const val STATUS_REPLY_MS = 3_000L
 
 @Composable
-private fun ProfileSettings(paths: Paths) {
+private fun ProfileSettings(paths: Paths, status: CoreStatus) {
+    val liveEnabled = androidx.compose.runtime.rememberUpdatedState(status.phase.vpnUp && status.profileMode != "tor")
     val context=LocalContext.current
     val scope=androidx.compose.runtime.rememberCoroutineScope()
     val folder=File(paths.singBox,"profiles")
@@ -1612,20 +1629,20 @@ private fun ProfileSettings(paths: Paths) {
             }.show()
             val refresh=scope.launch {
                 var stamp=-1L
+                var lastRoute: String? = null
+                val routeFile = File(folder,"route.json")
                 while(dialog.isShowing){
+                    val enabledNow = liveEnabled.value
                     val updated=withContext(Dispatchers.IO){
                         val at=reportFile.lastModified()
-                        if(at==stamp)null else runCatching {
-                            val data=JSONObject(reportFile.readText())
-                            val rows=data.optJSONArray("Servers")?:org.json.JSONArray()
-                            val values=(0 until rows.length()).mapNotNull { index ->
-                                val r=rows.optJSONObject(index) ?: return@mapNotNull null
-                                if(r.optString("ID").isBlank())return@mapNotNull null
-                                val speed=r.optLong("SpeedKbps")
-                                val quality=if(speed>0)" · "+speed+" кбит/с · "+r.optLong("Stability")+"%" else ""
-                                r.getString("ID") to (r.optString("Country").ifBlank { "Без страны" }+" "+r.optString("Protocol").uppercase()+
-                                    " · "+r.optLong("MS")+" мс"+quality+"\n"+r.optString("IP"))
-                            }
+                        val live = if (enabledNow) runCatching {
+                            ProxyProfiles.liveVpn(JSONObject(routeFile.readText()))
+                        }.getOrNull() else null
+                        val routeText = live?.toString()
+                        if(at==stamp && routeText==lastRoute)null else runCatching {
+                            val data=if(reportFile.exists()) JSONObject(reportFile.readText()) else JSONObject()
+                            val values = ProxyProfiles.rankingRows(data, live)
+                            lastRoute = routeText
                             Triple(at,data,values)
                         }.getOrNull()
                     }
@@ -1642,7 +1659,7 @@ private fun ProfileSettings(paths: Paths) {
                         val file=File(folder,"progress.json")
                         if(file.lastModified()>=stamp)runCatching{JSONObject(file.readText())}.getOrNull() else null
                     }?:stats
-                    if(dialog.isShowing)progressTitle.text = ProxyProfiles.progressText(counters)
+                    if(dialog.isShowing)progressTitle.text = ProxyProfiles.progressText(counters, lastRoute != null)
                     delay(1000)
                 }
             }

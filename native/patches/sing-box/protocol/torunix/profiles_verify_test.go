@@ -187,8 +187,8 @@ func TestCheckReportPrivacy(t *testing.T) {
 }
 func TestVPNUncertainRetention(t *testing.T) {
 	for _, hard := range []bool{false, true} {
-		link := "trojan://pw@host:10"
-		g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{link, "trojan://pw@host:20"}}}
+		link := "hy2://pw@host:10"
+		g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{link, "hy2://pw@host:20"}}}
 		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
 			if c.raw == link {
 				c.confirmed = hard

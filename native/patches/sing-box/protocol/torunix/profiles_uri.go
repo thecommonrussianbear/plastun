@@ -5,8 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"net"
+
+	"maps"
+
 	"net/url"
 	"strconv"
 	"strings"
@@ -29,7 +30,7 @@ func canonical(raw string) string { s, _, _ := strings.Cut(raw, "#"); return str
 
 // Apply share-link conventions only at dial time. Changing the fields used
 // for the profile ID would invalidate existing pins, blocks and private IDs.
-func (c *candidate) configureVLESSWebSocket() {
+func (c *candidate) configureWebSocket() {
 	tr, _ := c.options["transport"].(fields)
 	if c.Protocol != "vless" || tr["type"] != "ws" {
 		return
@@ -44,6 +45,10 @@ func (c *candidate) configureVLESSWebSocket() {
 		}
 	}
 
+	configureWSEarlyData(tr)
+}
+
+func configureWSEarlyData(tr fields) {
 	// ed is a decimal early-data limit inside the decoded WS path. Avoid
 	// unescaping, normalising or reordering the other query parameters.
 	path, _ := tr["path"].(string)
@@ -81,27 +86,6 @@ func (c *candidate) configureVLESSWebSocket() {
 
 func parseServer(raw string) (string, fields) {
 	raw = canonical(raw)
-	vm := strings.HasPrefix(raw, "vmess://")
-	if vm {
-		var v fields
-		if json.Unmarshal([]byte(decode64(raw[8:])), &v) != nil {
-			return "", nil
-		}
-		get := func(k string) string {
-			if v[k] == nil {
-				return ""
-			}
-			return fmt.Sprint(v[k])
-		}
-		if get("tls") != "tls" || get("aid") != "" && get("aid") != "0" {
-			return "", nil
-		}
-		q := url.Values{"security": {"tls"}, "sni": {get("sni")}, "type": {get("net")}, "path": {get("path")}, "host": {get("host")}}
-		if get("net") == "grpc" {
-			q.Set("serviceName", strings.TrimPrefix(get("path"), "/"))
-		}
-		raw = "vmess://" + url.User(get("id")).String() + "@" + net.JoinHostPort(get("add"), get("port")) + "?" + q.Encode()
-	}
 	if strings.HasPrefix(raw, "ss://") && !strings.Contains(raw, "@") {
 		raw = "ss://" + decode64(raw[5:])
 	}
@@ -123,17 +107,15 @@ func parseServer(raw string) (string, fields) {
 		return "", nil
 	}
 	switch kind {
-	case "vless", "vmess":
+	case "vless":
 		if user == "" || sec != "tls" && sec != "reality" {
 			return "", nil
 		}
 		p["uuid"] = user
-		if vm {
-			p["security"] = "auto"
-		} else if f := q.Get("flow"); f != "" {
+		if f := q.Get("flow"); f != "" {
 			p["flow"] = f
 		}
-	case "trojan", "hy2", "hysteria2":
+	case "hy2", "hysteria2":
 		if user == "" {
 			return "", nil
 		}
@@ -153,39 +135,6 @@ func parseServer(raw string) (string, fields) {
 		}
 		p["password"] = user
 		sec = "tls"
-	case "tuic":
-		if user == "" || pass == "" {
-			return "", nil
-		}
-		p["uuid"] = user
-		p["password"] = pass
-		sec = "tls"
-		switch cc := q.Get("congestion_control"); cc {
-		case "":
-		case "bbr", "cubic", "new_reno":
-			p["congestion_control"] = cc
-		default:
-			return "", nil
-		}
-		switch r := q.Get("udp_relay_mode"); r {
-		case "":
-		case "native", "quic":
-			p["udp_relay_mode"] = r
-		default:
-			return "", nil
-		}
-	case "socks", "socks5", "http", "https":
-		sec = ""
-		if kind == "https" {
-			kind = "http"
-			sec = "tls"
-		}
-		if strings.HasPrefix(kind, "socks") {
-			kind = "socks"
-			p["version"] = "5"
-		}
-		p["username"] = user
-		p["password"] = pass
 	case "ss":
 		if pass == "" {
 			user, pass, _ = strings.Cut(decode64(user), ":")
@@ -232,7 +181,7 @@ func parseServer(raw string) (string, fields) {
 		}
 		p["tls"] = tls
 	}
-	if kind == "vless" || kind == "vmess" || kind == "trojan" {
+	if kind == "vless" {
 		switch q.Get("type") {
 		case "", "tcp", "raw":
 		case "httpupgrade":
@@ -264,4 +213,45 @@ func parseServer(raw string) (string, fields) {
 		}
 	}
 	return kind, p
+}
+
+// Match the ID of the default VLESS profile without mutating the options
+// passed to the TLS client. Keep every other connection parameter intact.
+func profileKey(kind string, options fields) string {
+	if tls, ok := options["tls"].(fields); kind == "vless" && ok {
+		if utls, ok := tls["utls"].(fields); ok && utls["fingerprint"] != nil {
+			options = maps.Clone(options)
+			tls = maps.Clone(tls)
+			options["tls"] = tls
+			utls = maps.Clone(utls)
+			tls["utls"] = utls
+			if tls["reality"] != nil {
+				utls["fingerprint"] = "chrome"
+			} else {
+				delete(utls, "fingerprint")
+				if len(utls) == 1 && utls["enabled"] == true {
+					delete(tls, "utls")
+				}
+			}
+		}
+	}
+	b, _ := json.Marshal(options)
+	return idOf(kind + string(b))
+}
+
+// A deduplicated profile keeps one usable configuration. The bundled
+// Android OkHttp preset lacks TLS 1.3 in this version of uTLS.
+func realityPreference(options fields, raw, remembered string) int {
+	tls, _ := options["tls"].(fields)
+	utls, _ := tls["utls"].(fields)
+	if tls["reality"] == nil {
+		return 0
+	}
+	if utls["fingerprint"] == "android" {
+		return -1
+	}
+	if raw == remembered {
+		return 1
+	}
+	return 0
 }

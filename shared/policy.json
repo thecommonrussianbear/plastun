@@ -1,18 +1,11 @@
 {
   "mode_labels": {
-    "mixed": "Смешанный (MIXED)",
-    "auto": "Авто без Tor (AUTO)",
+    "auto": "Авто",
     "tor": "Tor",
-    "manual": "Вручную (MANUAL)",
+    "manual": "Вручную",
     "vless": "VLESS",
-    "proxy": "Прокси (PROXY)",
-    "vmess": "VMess",
-    "trojan": "Trojan",
-    "shadowsocks": "Shadowsocks",
-    "tuic": "TUIC",
     "hysteria2": "Hysteria2",
-    "http": "HTTP",
-    "socks": "SOCKS"
+    "shadowsocks": "Shadowsocks"
   },
   "strategy_labels": {
     "auto": "Авто",

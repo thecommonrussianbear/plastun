@@ -61,12 +61,36 @@ func (g *profiles) fetchLists(ctx context.Context, sources []string, ready ...li
 			g.logUpdate(name + " · запрос")
 			t, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
+			var modified time.Time
+			public := slices.Contains(feeds, link) && !slices.Contains(g.cfg.Links, "sub+"+link)
+			if public {
+				modified = g.publicTimestamp(link, func(api string) string {
+					body, _ := g.readList(t, api, name, runtime.GOOS, systemFeedDial)
+					return body
+				})
+				if !freshCommit(modified, time.Now()) {
+					reason := "дата файла GitHub не подтверждена"
+					if !modified.IsZero() && time.Since(modified) > publicFeedAge {
+						reason = "файл GitHub старше 24 часов · " + modified.UTC().Format(time.RFC3339)
+						g.feedDates.Store(idOf(link), modified)
+					}
+					g.logUpdate(name + " · пропущен · " + reason)
+					return
+				}
+				g.logUpdate(name + " · дата файла GitHub · " + modified.UTC().Format(time.RFC3339))
+			}
 			data, why := g.readList(t, link, name, runtime.GOOS, systemFeedDial)
 			if ctx.Err() != nil {
 				return
 			}
 			lines := g.decodeList(name, data, why, time.Since(began))
 			if lines != nil {
+				if public {
+					if !freshCommit(modified, time.Now()) {
+						return
+					}
+					g.feedDates.Store(idOf(link), modified)
+				}
 				g.offerFeed(link, lines, start)
 				loaded.Add(1)
 				results <- listResult{idOf(link), lines}
@@ -107,13 +131,21 @@ func (g *profiles) decodeList(name, data, why string, elapsed time.Duration) []s
 	}
 	lines := strings.Split(body, "\n")
 	info += fmt.Sprintf(" · %s · строк %d", encoding, len(lines))
+	kept := lines[:0]
+	valid := false
 	for _, line := range lines {
-		if len(line) <= 16384 {
-			if _, parsed := parseServer(canonical(line)); parsed != nil {
-				g.logUpdate(info)
-				return lines
-			}
+		if len(line) > 16384 || !vpnLink(canonical(line)) {
+			continue
 		}
+		if !valid {
+			_, parsed := parseServer(line)
+			valid = parsed != nil
+		}
+		kept = append(kept, line)
+	}
+	if valid {
+		g.logUpdate(info)
+		return kept
 	}
 	g.logUpdate(info + " · нет подходящих записей · список не заменён")
 	return nil

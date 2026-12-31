@@ -27,7 +27,7 @@ internal data class CountryChoice(val code:String, val name:String, val detail:S
     fun label()=if(latency==0L)name else code.uppercase()+" · "+name+detail
 }
 
-private val protocolsKnown=ProxyProfiles.modes.toSet()-setOf("auto","manual","mixed","proxy")
+private val protocolsKnown=ProxyProfiles.modes.toSet()-setOf("auto","manual")
 
 private fun available(mode:String,key:String):Boolean {
     val protocol=key.removePrefix("_manual:")
@@ -45,7 +45,7 @@ internal fun modeChoices(stats:JSONObject,country:String):List<String> {
         }
     }
     return ProxyProfiles.modes.filter { mode ->
-        (mode=="mixed" && country.isBlank()) || found.any{available(mode,it)}
+        found.any{available(mode,it)}
     }
 }
 
@@ -147,7 +147,7 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
                 if(connected)runCatching{includeLiveVpn(stats,JSONObject(route.readText()))}
                 if(typesFor==null)countryChoices(stats,mode)
                 else if(advanced){
-                    val choices=modeChoices(stats,typesFor).filter{it!="mixed" && it!="tor"}
+                    val choices=modeChoices(stats,typesFor).filter{it!="tor"}
                     (if(typesFor.isBlank())(listOf("auto")+choices).distinct() else choices)
                         .map{CountryChoice(it,ProxyProfiles.protocolLabel(it),"",0L)}
                 } else connectionTypes(stats,typesFor).map{CountryChoice(it,ProxyProfiles.typeLabel(it),"",0L)}

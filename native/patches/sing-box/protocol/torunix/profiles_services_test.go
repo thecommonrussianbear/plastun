@@ -304,7 +304,7 @@ func TestVPNTransportDiversity(t *testing.T) {
 	makeOne := func(proto, kind string) *candidate {
 		return &candidate{result: result{Protocol: proto, Source: "feed"}, options: fields{"transport": fields{"type": kind}}}
 	}
-	pool := []*candidate{makeOne("vless", "tcp"), makeOne("vless", "tcp"), makeOne("vless", "ws"), makeOne("tuic", ""), makeOne("hysteria2", ""), makeOne("vless", "grpc")}
+	pool := []*candidate{makeOne("vless", "tcp"), makeOne("vless", "tcp"), makeOne("vless", "ws"), makeOne("shadowsocks", ""), makeOne("hysteria2", ""), makeOne("vless", "grpc")}
 	last := pool[1]
 	diversifyVPN(pool)
 	if pool[5] != last {

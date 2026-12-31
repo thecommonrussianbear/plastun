@@ -15,7 +15,7 @@ func TestVPNNetworkRatings(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		var mobile atomic.Bool
-		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Dir: dir, Links: []string{"trojan://pw@host:10", "trojan://pw@host:20", "trojan://pw@host:30"}}, linkChanged: make(chan struct{}, 1), checkNow: make(chan struct{}, 1)}
+		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Dir: dir, Links: []string{"hy2://pw@host:10", "hy2://pw@host:20", "hy2://pw@host:30"}}, linkChanged: make(chan struct{}, 1), checkNow: make(chan struct{}, 1)}
 		g.detectLink = func() string {
 			if mobile.Load() {
 				return mobileLink
@@ -106,7 +106,7 @@ func TestVPNNetworkRatings(t *testing.T) {
 
 func TestVPNNetworkCountry(t *testing.T) {
 	g := &profiles{link: wifiLink, cfg: ProfileOptions{Country: "DE", Rules: []string{"block:b"}}}
-	order := g.preferredOrder([]result{{ID: "a", MS: 1, Country: "PL"}, {ID: "b", MS: 2, Country: "DE"}, {ID: "c", MS: 3, Country: "DE"}})
+	order := g.preferredOrder([]result{{Protocol: "vless", ID: "a", MS: 1, Country: "PL"}, {Protocol: "vless", ID: "b", MS: 2, Country: "DE"}, {Protocol: "vless", ID: "c", MS: 3, Country: "DE"}})
 	if len(order) != 1 || order["c"] != 1 {
 		t.Fatal(order)
 	}

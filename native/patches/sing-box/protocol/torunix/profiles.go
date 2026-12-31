@@ -14,6 +14,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -30,19 +31,21 @@ import (
 )
 
 type ProfileOptions struct {
-	GeoIP    string   `json:"geoip,omitempty"`
-	GeoIP6   string   `json:"geoip6,omitempty"`
-	Dir      string   `json:"dir"`
-	Starter  string   `json:"starter,omitempty"`
-	Mode     string   `json:"mode"`
-	Country  string   `json:"country,omitempty"`
-	Strategy string   `json:"strategy,omitempty"`
-	Links    []string `json:"links,omitempty"`
-	Imported []string `json:"imported,omitempty"`
-	Rules    []string `json:"rules,omitempty"`
-	Watch    bool     `json:"watch,omitempty"`
-	Preview  bool     `json:"preview,omitempty"`
-	Interval int      `json:"interval,omitempty"`
+	AssistTLS bool     `json:"assist_tls,omitempty"`
+	Igareck   bool     `json:"igareck,omitempty"`
+	GeoIP     string   `json:"geoip,omitempty"`
+	GeoIP6    string   `json:"geoip6,omitempty"`
+	Dir       string   `json:"dir"`
+	Starter   string   `json:"starter,omitempty"`
+	Mode      string   `json:"mode"`
+	Country   string   `json:"country,omitempty"`
+	Strategy  string   `json:"strategy,omitempty"`
+	Links     []string `json:"links,omitempty"`
+	Imported  []string `json:"imported,omitempty"`
+	Rules     []string `json:"rules,omitempty"`
+	Watch     bool     `json:"watch,omitempty"`
+	Preview   bool     `json:"preview,omitempty"`
+	Interval  int      `json:"interval,omitempty"`
 }
 type result struct {
 	ServerFamily                      string `json:",omitempty"`
@@ -55,7 +58,7 @@ type result struct {
 type candidate struct {
 	probeStarted                          time.Time
 	probes                                *servicePool
-	onlyEOF, retryHandshake               bool
+	onlyEOF, retryHandshake, retryPartial bool
 	limited, serviceFailure               [serviceCount]bool
 	speedOK, speedFailed                  [serviceCount]byte
 	services                              probeMarks
@@ -108,6 +111,7 @@ type profiles struct {
 	retained    map[string]string
 	removed     map[string]bool
 	secret      map[string]bool
+	feedDates   sync.Map // built-in feed key to last successfully downloaded file commit
 	cache       map[string][]string
 	last        string
 	exportReady bool
@@ -117,10 +121,11 @@ type profiles struct {
 var feeds = []string{
 	"https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/verified.txt",
 	"https://raw.githubusercontent.com/mrdevmohamed/v2ray-configs/main/All_Configs_Sub.txt",
-	"https://raw.githubusercontent.com/CaptchaQ/vless-servers/main/working_all.txt",
-	"https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
 	"https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
-	"https://nyrokume.github.io/vless-hub/sub/all.txt",
+	"https://raw.githubusercontent.com/coloramamoe/vless-parser/main/githubmirror/internet.txt",
+	"https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
+	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS%2BAll_RUS.txt",
 }
 
 func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag string, c ProfileOptions) (adapter.Outbound, error) {
@@ -128,6 +133,12 @@ func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag
 		return nil, os.ErrInvalid
 	}
 	deps := []string{"direct"}
+	if c.AssistTLS {
+		deps = append(deps, "plastun-stream", "plastun-ss")
+	}
+	if c.Igareck {
+		deps = append(deps, "igareck-tcp")
+	}
 	if !c.Preview && c.Mode == "mixed" {
 		deps = append(deps, "tor")
 	}
@@ -167,6 +178,7 @@ func (g *profiles) Start(stage adapter.StartStage, s *adapter.Scope) error {
 	s.Add(func() error { cancel(); <-done; <-cleaned; return nil })
 	return nil
 }
+
 func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksaddr) (net.Conn, error) {
 	g.mu.RLock()
 	if ready := g.firstRoute; ready != nil && g.active == nil {
@@ -189,6 +201,28 @@ func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksadd
 		return nil, errors.New("no verified route")
 	}
 	conn, err := c.live.DialContext(ctx, network, d)
+	// The old tunnel can fail while the scheduler is promoting a standby.
+	// Retry only an unopened TCP stream, once, on a different verified VPN.
+	if conn == nil && network == "tcp" && ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		g.mu.RLock()
+		next := g.active
+		if next != nil && next != c && delivery != nil && delivery.vpnID != "" && g.delivery != nil && g.delivery.vpnID != "" && g.delivery.vpnID != delivery.vpnID {
+			next.users.Add(1)
+			delivery = g.delivery
+		} else {
+			next = nil
+		}
+		g.mu.RUnlock()
+		if next != nil {
+			c.release()
+			c = next
+			if ctx.Err() != nil {
+				c.release()
+				return nil, ctx.Err()
+			}
+			conn, err = c.live.DialContext(ctx, network, d)
+		}
+	}
 	host := d.AddrString()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -197,7 +231,8 @@ func (g *profiles) DialContext(ctx context.Context, network string, d M.Socksadd
 		c.release()
 		return nil, err
 	}
-	return &observedConn{poolConn: &poolConn{Conn: conn, release: c.release}, delivery: delivery, report: func(ok bool) { g.observe(c, host, ok) }}, nil
+	observed := &observedConn{poolConn: &poolConn{Conn: conn, release: c.release}, delivery: delivery, report: func(ok bool) { g.observe(c, host, ok) }}
+	return observed, nil
 }
 func (g *profiles) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
@@ -242,7 +277,10 @@ func (t *requestTimes) read(ctx context.Context, dial httpsDial, target string, 
 	if e != nil || req.URL.Scheme != "https" {
 		return "", "некорректная конфигурация"
 	}
-	req = req.WithContext(httptrace.WithClientTrace(ctx, t.outer()))
+	trace := t.outer()
+	got := trace.GotConn
+	trace.GotConn = func(info httptrace.GotConnInfo) { handshakeReady(ctx); got(info) }
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 	// A nested WebSocket/HTTP transport can emit its own GotConn and
 	// WroteRequest. Only observe socket events on the inner dial.
 	dialCtx := httptrace.WithClientTrace(ctx, t.inner())
@@ -252,6 +290,10 @@ func (t *requestTimes) read(ctx context.Context, dial httpsDial, target string, 
 		conn, err := dial(dialCtx, "tcp", address)
 		if err == nil {
 			t.stamp(&t.dial)
+			if !feed && conn != nil {
+				proxyReady(ctx, time.Since(t.start))
+				conn = &probeIOConn{Conn: conn, times: t}
+			}
 		}
 		return conn, err
 	}}
@@ -326,10 +368,13 @@ func selectFamily(ips []netip.Addr, previous netip.Addr, preferred string) netip
 }
 
 func (g *profiles) activate(ctx context.Context, c *candidate) bool {
+	if c.Protocol != "tor" && !supportedVPN(c.Protocol) {
+		return false
+	}
 	if c.live != nil {
 		return true
 	}
-	c.configureVLESSWebSocket()
+	c.configureWebSocket()
 	p := c.options
 	host, _ := p["server"].(string)
 	if host == "" {
@@ -369,6 +414,7 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 		addr, _ := netip.ParseAddr(pinned)
 		c.ServerFamily = family(addr)
 	}
+	g.cfg.configureTransport(c)
 	registry := service.FromContext[adapter.OutboundRegistry](g.ctx)
 	opts, ok := registry.CreateOptions(c.Protocol)
 	if !ok {
@@ -395,6 +441,9 @@ func (g *profiles) activate(ctx context.Context, c *candidate) bool {
 			}
 		}
 	}
+	if tls, ok := p["tls"].(fields); c.Protocol == "vless" && ok && tls["reality"] != nil && p["transport"] == nil {
+		ob = realityDialer{ob}
+	}
 	c.live = ob
 	c.scope = s
 	return true
@@ -404,6 +453,13 @@ func (c *candidate) release() {
 		c.close()
 	}
 }
+
+// The early route may outlive the worker. Retain immutable link metadata
+// for recovery without sharing the worker's mutable probe state.
+func (c *candidate) earlyRoute(r result) *candidate {
+	return &candidate{result: r, live: c.live, parent: c, manual: c.manual, private: c.private, raw: c.raw, origins: slices.Clone(c.origins)}
+}
+
 func (c *candidate) close() {
 	if c == nil {
 		return
@@ -479,6 +535,11 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	if c.recheck {
 		timeout = 12 * time.Second
 	}
+	// Allow two further full rounds after a slow first reply. The
+	// verifier still stops early when neither origin can be reached.
+	if g.cfg.extendedProbe(c) {
+		timeout = 21 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if !g.trace(ctx, c) {
@@ -538,14 +599,24 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 	}
 	return true
 }
-func (g *profiles) allowed(k string) bool {
-	switch g.cfg.Mode {
-	case "mixed", "auto":
-		return k != "socks" && k != "http"
-	case "manual":
+func supportedVPN(kind string) bool {
+	switch kind {
+	case "vless", "hysteria2", "shadowsocks":
 		return true
-	case "proxy":
-		return k != "vless" && k != "tor"
+	}
+	return false
+}
+func vpnLink(raw string) bool {
+	scheme, _, ok := strings.Cut(raw, "://")
+	return ok && (scheme == "vless" || scheme == "ss" || scheme == "hy2" || scheme == "hysteria2")
+}
+func (g *profiles) allowed(k string) bool {
+	if !supportedVPN(k) {
+		return false
+	}
+	switch g.cfg.Mode {
+	case "auto", "mixed", "manual":
+		return true
 	}
 	return g.cfg.Mode == k
 }
@@ -553,6 +624,18 @@ func (g *profiles) allowed(k string) bool {
 type listResult struct {
 	key   string
 	lines []string
+}
+
+func publicFeedSource(link string) string {
+	u, err := url.Parse(link)
+	if err != nil {
+		return ""
+	}
+	path := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if path[0] == "igareck" && len(path) == 4 {
+		return path[0] + "/" + strings.TrimSuffix(path[3], ".txt")
+	}
+	return path[0]
 }
 
 func (g *profiles) sources() (sources []string, personal int) {
@@ -582,10 +665,30 @@ func interleaveSources(pool []*candidate) {
 	next := make(map[string]int)
 	depth := make(map[*candidate]int, len(pool))
 	for _, c := range pool {
-		depth[c] = next[c.Source]
+		depth[c] = next[c.Source] * 2
+		if strings.HasPrefix(c.Source, "igareck/") || slices.ContainsFunc(c.origins, func(src string) bool { return strings.HasPrefix(src, "igareck/") }) {
+			depth[c] = next[c.Source]
+		} else if !c.private && c.Source != "starter" && c.Protocol != "tor" {
+			depth[c]++
+		}
 		next[c.Source]++
 	}
 	sort.SliceStable(pool, func(i, j int) bool { return depth[pool[i]] < depth[pool[j]] })
+}
+
+// Shuffle only the unstarted public candidates. Keep personal entries in
+// place before applying source/transport fairness and the verified ranking.
+func shufflePublicVPN(pool []*candidate, shuffle func(int, func(int, int))) int {
+	var indices []int
+	for i, c := range pool {
+		if !c.private && !c.manual && c.Protocol != "tor" && c.Source != "personal" && c.Source != "subscription" && c.Source != "import" {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) > 1 {
+		shuffle(len(indices), func(i, j int) { a, b := indices[i], indices[j]; pool[a], pool[b] = pool[b], pool[a] })
+	}
+	return len(indices)
 }
 
 // Interleave feeds within each transport, then give every available
@@ -609,7 +712,7 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 	firstPersonal := true
 	add := func(raw, src string, private bool) {
 		raw = canonical(raw)
-		if raw == "" || len(raw) > 16384 {
+		if !vpnLink(raw) || len(raw) > 16384 {
 			return
 		}
 		kind, p := parseServer(raw)
@@ -619,11 +722,16 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 		if stats != nil {
 			stats.parsed++
 		}
-		b, _ := json.Marshal(p)
-		key := idOf(kind + string(b))
+		key := profileKey(kind, p)
 		id := key[:16]
+		// Preserve explicit personal selection, including its existing pin.
 		if private {
+			b, _ := json.Marshal(p)
+			legacy := idOf(kind + string(b))
+			id = legacy[:16]
+			g.secret[legacy] = true
 			g.secret[key] = true
+			delete(g.retained, key[:16])
 			delete(g.retained, id)
 		}
 		manual := src == "personal" && !g.removed[idOf(raw)] && firstPersonal && !slices.Contains(g.cfg.Rules, "block:"+id)
@@ -636,7 +744,13 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 			}
 			return
 		}
-		if prior := seen[id]; prior != nil {
+		if prior := seen[key]; prior != nil {
+			if kind == "vless" && !prior.private && !private && prior.Source != "import" {
+				remembered := g.retained[prior.ID]
+				if realityPreference(p, raw, remembered) > realityPreference(prior.options, prior.raw, remembered) {
+					prior.raw, prior.options = raw, p
+				}
+			}
 			if stats != nil {
 				stats.duplicates++
 			}
@@ -660,7 +774,7 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 			stats.protocols[kind]++
 		}
 		c := &candidate{result: result{ID: id, Protocol: kind, Source: src}, options: p, raw: raw, private: private, manual: manual}
-		seen[id] = c
+		seen[key] = c
 		pool = append(pool, c)
 	}
 	if g.cfg.Mode == "mixed" && g.tor != nil && !g.cfg.Preview && !slices.Contains(g.cfg.Rules, "block:tor") {
@@ -686,6 +800,12 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 	}
 	for i, s := range sources {
 		key := idOf(s)
+		if i >= personal {
+			if date, ok := g.feedDates.Load(key); ok && !freshCommit(date.(time.Time), time.Now()) {
+				delete(g.cache, key)
+				continue
+			}
+		}
 		if refresh && !slices.Contains(arrived, key) {
 			if old := len(g.cache[key]); old > 0 {
 				g.logUpdate(fmt.Sprintf("%s · используем сохранённый список · строк %d", listName(s, i), old))
@@ -696,11 +816,7 @@ func (g *profiles) load(ctx context.Context, refresh bool, arrived ...string) []
 		}
 		src := "subscription"
 		if i >= personal {
-			u, _ := url.Parse(s)
-			src = strings.Split(u.Path, "/")[1]
-			if u.Hostname() == "nyrokume.github.io" {
-				src = "Nyrokume"
-			}
+			src = publicFeedSource(s)
 		}
 		before := len(pool)
 		if slices.Contains(arrived, key) {
@@ -735,14 +851,20 @@ func (g *profiles) archive() string {
 }
 func (g *profiles) export() {
 	var lines []string
+	exported := map[string]bool{}
 	size := 0
 	for id, s := range g.retained {
 		if g.excluded[id] {
 			continue
 		}
+		if !vpnLink(canonical(s)) {
+			continue
+		}
 		kind, p := parseServer(s)
 		b, _ := json.Marshal(p)
-		if p != nil && !g.secret[idOf(kind+string(b))] {
+		key := profileKey(kind, p)
+		if p != nil && !exported[key] && !g.excluded[key[:16]] && !g.secret[idOf(kind+string(b))] && !g.secret[key] {
+			exported[key] = true
 			size += len(s) + 1
 			lines = append(lines, s)
 		}
@@ -797,6 +919,9 @@ func (g *profiles) selectRoute(c *candidate, cause ...string) {
 		g.delivery = nil
 		if c != nil {
 			g.delivery = &deliveryClock{start: time.Now()}
+			if c.Protocol != "tor" {
+				g.delivery.vpnID = c.ID
+			}
 		}
 		g.broken.Store(false)
 		g.failures.Store(0)
@@ -847,6 +972,42 @@ func (g *profiles) faster(a, b *candidate) bool {
 		return a.MS < b.MS
 	}
 	return a.Score < b.Score
+}
+
+// Distinct profile IDs can share one failing server, even across ports.
+// Public candidates are pinned to a resolved IP before verification.
+func serverIP(c *candidate) netip.Addr {
+	if c.parent != nil {
+		c = c.parent
+	}
+	host, _ := c.options["server"].(string)
+	ip, _ := netip.ParseAddr(host)
+	return ip.Unmap()
+}
+
+func (g *profiles) verifiedBackup(old *candidate, top []*candidate) *candidate {
+	var best, other *candidate
+	failed := serverIP(old)
+	better := func(c, b *candidate) bool {
+		return b == nil || c.SpeedKbps > b.SpeedKbps || c.SpeedKbps == b.SpeedKbps && c.MS < b.MS
+	}
+	for _, c := range top {
+		if c == old || !g.eligible(c) {
+			continue
+		}
+		if better(c, best) {
+			best = c
+		}
+		if g.cfg.Mode == "auto" && failed.IsValid() && c.Protocol != "tor" {
+			if addr := serverIP(c); addr.IsValid() && addr != failed && better(c, other) {
+				other = c
+			}
+		}
+	}
+	if other != nil && best != nil && best.Protocol != "tor" && serverIP(best) == failed {
+		return other
+	}
+	return best
 }
 
 func (g *profiles) shouldSwitch(next, current *candidate) bool {
@@ -912,6 +1073,9 @@ func recordCountry(countries map[string]map[string]int64, c *candidate) bool {
 }
 
 func (g *profiles) eligible(c *candidate) bool {
+	if c.Protocol != "tor" && !supportedVPN(c.Protocol) {
+		return false
+	}
 	if until, ok := g.cooldown[c.ID]; ok && time.Now().Before(until) {
 		return false
 	}
@@ -1042,6 +1206,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 	g.previous = nil
 	g.excluded = nil
 	g.starters = nil
+	proven := map[string]bool{}
+	readData(g.rankFile("proven.json"), &proven)
+	if proven == nil {
+		proven = map[string]bool{}
+	}
 	protected := g.otherScores()
 	readData(g.rankFile("scores.json"), &g.previous)
 	if g.previous == nil {
@@ -1192,6 +1361,12 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				checkAt = time.Time{}
 			}
 		}
+		if c := g.active; c != nil && c.publicCandidate() && !proven[c.ID] && g.delivery.proven(c.ID) && c.raw != "" {
+			proven[c.ID] = true
+			g.retained[c.ID] = c.raw
+			saveData(g.path("verified.json"), g.retained)
+			saveData(g.rankFile("proven.json"), proven)
+		}
 		burst := g.broken.Load()
 		if g.active == nil || !burst && time.Now().Before(healthAt) && g.failures.Load() < 3 {
 			return
@@ -1200,7 +1375,28 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		old := g.active
 		previous := old.result
 		at := time.Now()
-		ok := !burst && measure(ctx, old)
+		// A few failed streams can race successful traffic on startup.
+		// Keep the only working VPN available during one bounded recheck.
+		// An eligible standby still takes priority immediately.
+		rechecking := burst && old.Protocol != "tor" && !slices.ContainsFunc(top, func(c *candidate) bool {
+			return c != old && g.eligible(c)
+		}) && g.beginBurstRecheck(old)
+		var ok bool
+		if rechecking && trace != nil {
+			// Don't block recovery on the optional speed test.
+			t, cancel := context.WithTimeout(ctx, 12*time.Second)
+			ok = trace(t, old) && t.Err() == nil
+			cancel()
+		} else {
+			ok = (!burst || rechecking) && measure(ctx, old)
+		}
+		if rechecking {
+			// Require fresh verification. Another burst during the check wins.
+			burst = !ok || g.broken.Load()
+			if !burst {
+				old.details += " | единственный маршрут подтверждён после обрывов трафика"
+			}
+		}
 		// A failed IP lookup alone does not mean the tunnel stopped working.
 		if !burst && !ok && !old.confirmed && !old.uncertain && trace != nil && g.cfg.Country == "" && ctx.Err() == nil {
 			g.logCheck(old, 0, 0, 0, time.Since(at), false, false)
@@ -1238,13 +1434,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			// surviving verified route before any disk cleanup or new probes.
 			avoid = ""
 			top = slices.DeleteFunc(top, func(c *candidate) bool { return c == old })
-			var backup *candidate
-			for _, c := range top {
-				if g.eligible(c) && (backup == nil || c.SpeedKbps > backup.SpeedKbps ||
-					c.SpeedKbps == backup.SpeedKbps && c.MS < backup.MS) {
-					backup = c
-				}
-			}
+			backup := g.verifiedBackup(old, top)
 			reason := "маршрут недоступен"
 			if burst {
 				reason = "массовые обрывы трафика"
@@ -1305,6 +1495,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		}
 	}
 	for _, r := range prior.Servers {
+		if r.Protocol != "tor" && !supportedVPN(r.Protocol) {
+			continue
+		}
 		if _, ok := history[r.ID]; !ok {
 			remember(r)
 		}
@@ -1370,8 +1563,14 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			}
 			return 1 << 60
 		}
-		diversifyVPN(pool)
-		sort.SliceStable(pool, func(i, j int) bool { return score(pool[i]) < score(pool[j]) })
+		arrange := func(remaining []*candidate) {
+			if n := shufflePublicVPN(remaining, rand.Shuffle); n > 1 {
+				g.logUpdate(fmt.Sprintf("VPN · перемешаны публичные профили перед проверкой · %d", n))
+			}
+			diversifyVPN(remaining)
+			sort.SliceStable(remaining, func(i, j int) bool { return score(remaining[i]) < score(remaining[j]) })
+		}
+		arrange(pool)
 		rows := []result{}
 		pass++
 		if len(pool) > 0 {
@@ -1385,6 +1584,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			candidates[c.ID] = c
 		}
 		for _, r := range prior.Servers {
+			if r.Protocol != "tor" && !supportedVPN(r.Protocol) {
+				continue
+			}
 			if g.previous[r.ID] > 0 && !g.excluded[r.ID] {
 				if candidates[r.ID] != nil {
 					pending[r.ID] = r
@@ -1412,6 +1614,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		}
 		countPublic()
 		var retries recheckQueue
+		recoveries := make(map[string]int)
 		retrying, retried, recovered, sinceRetry := 0, 0, 0, 0
 		rechecksDone := func() bool { return len(retries) == 0 && retrying == 0 }
 		passed, unknown, unstable := 0, 0, 0
@@ -1495,6 +1698,9 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					sources[k] = v
 				}
 				for _, r := range prior.Servers {
+					if r.Protocol != "tor" && !supportedVPN(r.Protocol) {
+						continue
+					}
 					if _, ok := pending[r.ID]; ok {
 						view = append(view, r)
 						c := candidates[r.ID]
@@ -1552,6 +1758,15 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				return
 			}
 			row := rows[idx]
+			// Replenish the standby pool even when another route took over.
+			// Only verified winners reach this point. Bound repeated churn
+			// within a sweep and keep the existing cooldown and worker limit.
+			if row.Protocol != "tor" && firstOnly == 0 && !preview &&
+				dead.raw != "" && recoveries[dead.ID] < 3 && ctx.Err() == nil {
+				recoveries[dead.ID]++
+				retries.addRecovery(dead, g.cooldown[dead.ID], g.cfg.Strategy == "eco")
+				unstable++
+			}
 			if row.Protocol != "tor" && passed > 0 {
 				passed--
 				if row.Country == "" {
@@ -1612,6 +1827,8 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		ready := make(chan outcome)
 		verified := make(chan result)
 		launched, running := 0, 0
+		busyReality := make(map[realityEndpoint]bool)
+		activeReality := make(map[*candidate]realityEndpoint)
 		var headStart <-chan time.Time
 		width := 8
 		slowCount, window := 0, 0
@@ -1644,11 +1861,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 			if len(extra) > 0 {
 				pool = append(pool[:launched], append(extra, pool[launched:]...)...)
 				countPublic()
-				diversifyVPN(pool[launched:])
-				if len(order) > 0 {
-					remaining := pool[launched:]
-					sort.SliceStable(remaining, func(i, j int) bool { return score(remaining[i]) < score(remaining[j]) })
-				}
+				arrange(pool[launched:])
 				for _, c := range extra {
 					if r, ok := cachedRows[c.ID]; ok {
 						pending[r.ID] = r
@@ -1718,7 +1931,22 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					retrying++
 					sinceRetry = 0
 				} else if launched < len(pool) {
+					if len(busyReality) > 0 {
+						i := slices.IndexFunc(pool[launched:], func(next *candidate) bool { return !busyReality[next.realityEndpoint()] })
+						if i < 0 {
+							break
+						}
+						if i > 0 {
+							next := pool[launched+i]
+							copy(pool[launched+1:launched+i+1], pool[launched:launched+i])
+							pool[launched] = next
+						}
+					}
 					c = pool[launched]
+					if endpoint := c.realityEndpoint(); endpoint.host != "" {
+						busyReality[endpoint] = true
+						activeReality[c] = endpoint
+					}
 					launched++
 					sinceRetry++
 				} else {
@@ -1775,6 +2003,10 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					case r = <-ready:
 						headStart = nil
 						running--
+						if endpoint, ok := activeReality[r.c]; ok {
+							delete(busyReality, endpoint)
+							delete(activeReality, r.c)
+						}
 					case early := <-verified:
 						if ctx.Err() != nil {
 							return
@@ -1792,7 +2024,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						if !preview && trace != nil && len(top) < 2 && !slices.ContainsFunc(top, func(other *candidate) bool { return other.ID == early.ID }) && owner.live != nil && g.eligible(&candidate{result: early}) {
 							// Hold a reference while quality measurements return on the worker.
 							owner.users.Add(1)
-							live := &candidate{result: early, live: owner.live, parent: owner, manual: owner.manual}
+							live := owner.earlyRoute(early)
 							top = append(top, live)
 							if g.active == nil {
 								choose()
@@ -1845,12 +2077,42 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						}
 					}
 				}
-				if same && !r.ok && c.onlyEOF && g.recentTraffic(current) {
+				if same && !r.ok && c.onlyEOF && g.recentTraffic(current) && (!current.Limited || g.useful(current)) {
 					c.confirmed, c.uncertain = false, true
 					c.details += " | действующий маршрут передаёт данные"
 				}
 				paused := time.Now().Before(g.cooldown[c.ID])
-				if !recheck && (paused || c.uncertain) && c.Protocol != "tor" &&
+				// Never queue an unsuccessful public candidate again in this
+				// sweep. Recovery of a live connection is handled separately.
+				discard := !r.ok && !same && !paused && ctx.Err() == nil && c.publicCandidate()
+				retryProven := discard && proven[c.ID] && recoveries[c.ID] < 3 && firstOnly == 0 && (!preview || g.cfg.Watch)
+				if retryProven {
+					discard = false
+					recoveries[c.ID]++
+					c.uncertain = true
+					cached = false
+					c.details += fmt.Sprintf(" | работал более 15 минут · повтор %d/3", recoveries[c.ID])
+				} else if discard && (!preview || g.cfg.Watch) && firstOnly == 0 {
+					if proven[c.ID] {
+						delete(proven, c.ID)
+						saveData(g.rankFile("proven.json"), proven)
+					}
+					delete(g.previous, c.ID)
+					delete(history, c.ID)
+					delete(misses, c.ID)
+					if !protected[c.ID] {
+						if _, stored := g.retained[c.ID]; stored {
+							delete(g.retained, c.ID)
+							saveData(g.path("verified.json"), g.retained)
+						}
+					}
+				}
+				skipRetry := discard && c.uncertain
+				if skipRetry {
+					c.uncertain = false
+					c.details += " | без повтора до следующего обхода"
+				}
+				if retryProven || !recheck && (paused || c.uncertain) && (!c.publicCandidate() || same) && c.Protocol != "tor" &&
 					firstOnly == 0 && (!preview || g.cfg.Watch) && ctx.Err() == nil {
 					due := retries.add(c, g.cooldown[c.ID], g.cfg.Strategy == "eco")
 					c.details += " | повтор в очереди · не раньше " + due.Format("15:04:05.000")
@@ -1869,7 +2131,11 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 					g.logCheck(c, pass, end, len(pool), r.elapsed, r.ok, paused)
 				}
 				c.recheck = false
-
+				if skipRetry {
+					problems[c.problem]++
+					c.close()
+					return
+				}
 				if paused {
 					unstable++
 					problems["временная пауза после обрыва"]++
@@ -2029,11 +2295,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 						candidates[c.ID] = c
 					}
 					pool = append(pool[:launched], append(extra, pool[launched:]...)...)
-					diversifyVPN(pool[launched:])
-					if len(order) > 0 {
-						remaining := pool[launched:]
-						sort.SliceStable(remaining, func(i, j int) bool { return score(remaining[i]) < score(remaining[j]) })
-					}
+					arrange(pool[launched:])
 				}
 				countPublic()
 			}
@@ -2089,7 +2351,7 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 		// Require a working peer and either a definite failure or two failed sweeps.
 		if publicOK {
 			for _, id := range failed {
-				if _, stored := g.retained[id]; !stored || protected[id] {
+				if _, stored := g.retained[id]; !stored || protected[id] || proven[id] {
 					continue
 				}
 				misses[id]++
@@ -2133,5 +2395,35 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 				checkAt = time.Now().Add(90 * time.Second)
 			}
 		}
+	}
+}
+
+// Only alter the outer transport of supported VPN profiles. No direct
+// fallback for user traffic. The adapter sits below the TLS implementation.
+func (cfg ProfileOptions) configureTransport(c *candidate) {
+	switch c.Protocol {
+	case "vless", "shadowsocks":
+	default:
+		return
+	}
+	if cfg.Igareck && c.publicCandidate() && c.ServerFamily == "IPv4" {
+		c.options["detour"] = "igareck-tcp"
+		c.details += " | Igareck TCP"
+		return
+	}
+	if cfg.AssistTLS && c.Protocol == "shadowsocks" {
+		c.options["detour"] = "plastun-ss"
+		c.details += " | Anti-DPI · Shadowsocks TCP"
+		return
+	}
+	if !cfg.AssistTLS {
+		return
+	}
+	tls, _ := c.options["tls"].(fields)
+	if tls["enabled"] == true {
+		c.options["detour"] = "plastun-stream"
+		c.details += " | Anti-DPI · Plastun Stream"
+	} else {
+		c.details += " | исходный транспорт"
 	}
 }

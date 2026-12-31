@@ -24,6 +24,17 @@ class SingBoxConfigTest {
     private val json = SingBoxConfig.build(params)
     private val config = JSONObject(json)
 
+    @Test fun standaloneKeepsExistingRules() {
+        val base=SingBoxConfig.build(params.copy(allowLan=true,torPackages=listOf("app.test")))
+        val out=JSONObject(app.plastun.core.ProxyProfiles.standalone(base))
+        val rules=out.getJSONObject("route").getJSONArray("rules")
+        val old=JSONObject(base).getJSONObject("route").getJSONArray("rules")
+        for(i in 0 until old.length()) assertEquals(old.getJSONObject(i).toString(),rules.getJSONObject(i).toString())
+        assertEquals("plastun-stream",rules.getJSONObject(old.length()).getString("outbound"))
+        val protected=SingBoxConfig.build(params.copy(allowLan=false))
+        assertTrue(runCatching { app.plastun.core.ProxyProfiles.standalone(protected) }.isFailure)
+    }
+
     @Test
     fun strictRulesForBothAddressFamilies() {
         for(ipv6 in listOf(false,true)) for(exception in listOf(false,true)) {

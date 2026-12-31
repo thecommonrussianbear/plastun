@@ -5,3 +5,4 @@
 # tor-android / jtorctl
 -keep class org.torproject.jni.** { *; }
 -keep class net.freehaven.tor.control.** { *; }
+-keep class com.igareck.antidpi.PlastunWorker { public static void main(java.lang.String[]); }

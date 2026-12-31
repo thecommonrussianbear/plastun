@@ -66,6 +66,12 @@ android {
 
     sourceSets {
         getByName("main") {
+            if (providers.gradleProperty("plastun.igareck").orNull == "true") {
+                java.srcDir(rootProject.file("native/igareck"))
+                java.srcDir(nativeBuild.dir("igareck/java"))
+                assets.directories.add(nativeBuild.dir("igareck/assets").asFile.path)
+                jniLibs.directories.add(nativeBuild.dir("igareck/stage/lib").asFile.path)
+            }
             // lyrebird executables built by native/build-lyrebird.sh
             jniLibs.directories.add(nativeBuild.dir("jniLibs").asFile.path)
             // Starter resources fetched by scripts/fetch-bundled-resources.sh

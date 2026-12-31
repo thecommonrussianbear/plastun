@@ -16,18 +16,20 @@ import (
 
 // Keep only a small, short-lived in-memory sample. Never persist destinations.
 type trafficWindow struct {
-	since            time.Time
-	lastFailure      time.Time
-	first            string
-	failed, received int
-	multiple         bool
+	since                    time.Time
+	lastFailure, lastSuccess time.Time
+	first                    string
+	failed, received         int
+	multiple                 bool
 }
 
 // Each route selection gets a separate clock. A late read on a retired
 // connection cannot make its replacement look healthy, even for the same ID.
 // Only the application dial path supplies this clock, never a probe.
 type deliveryClock struct {
+	vpnID string
 	start time.Time
+	first atomic.Int64
 	last  atomic.Int64
 	bulk  atomic.Int64
 }
@@ -39,6 +41,9 @@ func (d *deliveryClock) received() {
 	// Refresh long-lived downloads without locking on every packet.
 	now := time.Since(d.start).Nanoseconds() + 1
 	last := d.last.Load()
+	if last == 0 {
+		d.first.CompareAndSwap(0, now)
+	}
 	if last == 0 || now-last >= int64(time.Second) {
 		d.last.CompareAndSwap(last, now)
 	}
@@ -64,6 +69,9 @@ func (g *profiles) keepDuringOutage(c *candidate) bool {
 	}
 	failures := g.failures.Load()
 	recent := g.recentTraffic(c)
+	if c.Limited && (c.confirmed || !c.uncertain || failures >= 3) && !g.useful(c) {
+		return false
+	}
 	if c.confirmed || !c.uncertain {
 		// Three silent closes can also be a block on the control sites.
 		// Require positive live evidence for this narrow exception.
@@ -103,11 +111,12 @@ func (g *profiles) observe(c *candidate, host string, success bool) {
 	w := &g.traffic
 	now := time.Now()
 	if now.Sub(w.since) > 10*time.Second {
-		*w = trafficWindow{since: now}
+		*w = trafficWindow{since: now, lastSuccess: w.lastSuccess}
 		g.failures.Store(0)
 	}
 	if success {
 		w.received++
+		w.lastSuccess = now
 		g.failures.Store(0)
 		return
 	}
@@ -118,6 +127,13 @@ func (g *profiles) observe(c *candidate, host string, success bool) {
 	}
 	w.failed++
 	w.lastFailure = now
+	// Let the first read after a failure refresh the delivery clock even
+	// within its one-second throttle. Preserve concurrent later deliveries.
+	if d := g.delivery; d != nil {
+		if n := d.last.Load(); n > 0 && n-1 <= now.Sub(d.start).Nanoseconds() {
+			d.last.CompareAndSwap(n, 0)
+		}
+	}
 	// One busy destination cannot disqualify a working tunnel. Require a
 	// burst across different destinations, even if a control URL still works.
 	if w.multiple && w.failed >= 3 && w.failed > 2*w.received {
@@ -147,7 +163,8 @@ func (c *observedConn) Read(b []byte) (int, error) {
 		c.delivery.received()
 		if c.delivery != nil && c.bytes.Add(int64(n)) >= 16384 {
 			c.bytes.Store(0)
-			c.delivery.bulk.Store(time.Since(c.delivery.start).Nanoseconds() + 1)
+			now := time.Since(c.delivery.start).Nanoseconds() + 1
+			c.delivery.bulk.Store(now)
 		}
 		c.first.Do(func() { c.report(true) })
 	} else if streamEnded(err) {
@@ -199,4 +216,26 @@ func (c *observedConn) Write(b []byte) (int, error) {
 
 func streamEnded(err error) bool {
 	return err != nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE))
+}
+
+// Consume the evidence once. A second burst without new application data
+// cannot be rescued by successful control requests alone.
+func (g *profiles) beginBurstRecheck(c *candidate) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active != c || !g.broken.Load() || g.traffic.lastSuccess.IsZero() || time.Since(g.traffic.lastSuccess) > 10*time.Second {
+		return false
+	}
+	g.traffic = trafficWindow{}
+	g.failures.Store(0)
+	g.broken.Store(false)
+	return true
+}
+
+func (d *deliveryClock) proven(id string) bool {
+	if d == nil || d.vpnID != id || id == "" {
+		return false
+	}
+	first := d.first.Load()
+	return first > 0 && d.last.Load()-first > int64(15*time.Minute)
 }

@@ -18,7 +18,7 @@ PROBE = "app.plastun.probe"
 # Only this documentation address is captured. No change to the runner default route.
 TARGET = "192.0.2.123"
 HOST = "api64.ipify.org"
-PROXIES = {"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic"}
+PROXIES = {"vless", "shadowsocks", "hysteria2"}
 
 
 def desktop_config(root, starter, offline):

@@ -11,14 +11,14 @@ import (
 
 func TestVPNUpdateJournal(t *testing.T) {
 	const url = "https://hidden.example/list?token=secret"
-	const raw = "trojan://pw@192.0.2.1:443"
+	const raw = "hy2://pw@192.0.2.1:443"
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Links: []string{"sub+" + url}}, cache: map[string][]string{}, secret: map[string]bool{}}
 	key := idOf(url)
 	name := g.listNameByKey(key)
 	data := strings.Join([]string{raw, raw + "#label", "http://username:password@hidden.example:88", "bad line"}, "\n")
 	encoded := base64.StdEncoding.EncodeToString([]byte(data))
 	lines := g.decodeList(name, encoded, "", 123*time.Millisecond)
-	if len(lines) != 4 {
+	if len(lines) != 2 {
 		t.Fatal("valid subscription rejected")
 	}
 	g.applyList(listResult{key, lines})
@@ -43,7 +43,7 @@ func TestVPNUpdateJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Личная подписка №1", "HTTP 200", "123 мс", "Base64 · строк 4", "разобрано 3 из 4", "пропущено 1", "не подходят по типу 1", "дубликатов 1", "протоколы · trojan 1", "без изменений", "список изменился", "19 мс · HTTP 503", "список не заменён", "нет подходящих записей", "пустой ответ", "другая ошибка"} {
+	for _, want := range []string{"Личная подписка №1", "HTTP 200", "123 мс", "Base64 · строк 4", "разобрано 2 из 2", "пропущено 0", "не подходят по типу 0", "дубликатов 1", "протоколы · hysteria2 1", "без изменений", "список изменился", "19 мс · HTTP 503", "список не заменён", "нет подходящих записей", "пустой ответ", "другая ошибка"} {
 		if !strings.Contains(string(log), want) {
 			t.Fatalf("missing %q in %s", want, log)
 		}
@@ -51,6 +51,31 @@ func TestVPNUpdateJournal(t *testing.T) {
 	for _, private := range []string{"hidden.example", "secret", "192.0.2.1", "pw@", "password", "label", "token=", encoded, key} {
 		if strings.Contains(string(log), private) {
 			t.Fatal("leaked private data")
+		}
+	}
+}
+
+func TestSupportedVPNOnly(t *testing.T) {
+	rejected := []string{"trojan://pw@host:443", "vmess://invalid", "tuic://id:pw@host:443", "socks5://host:1080", "https://host:443", "http://host:80"}
+	valid := []string{"vless://id@host:443?security=tls", "ss://aes-256-gcm:pw@host:443", "hy2://pw@host:443"}
+	for _, mode := range []string{"auto", "manual", "mixed", "vmess", "trojan", "tuic", "http", "socks", "proxy"} {
+		g := &profiles{cfg: ProfileOptions{Mode: mode, Dir: t.TempDir(), Links: append(rejected, valid...)}, secret: map[string]bool{}, cache: map[string][]string{idOf(feeds[0]): rejected}}
+		for _, c := range g.load(context.Background(), false) {
+			if !supportedVPN(c.Protocol) {
+				t.Fatalf("%s queued %s", mode, c.Protocol)
+			}
+		}
+		for _, kind := range []string{"trojan", "vmess", "tuic", "http", "socks"} {
+			c := &candidate{result: result{Protocol: kind}, live: recoveryEndpoint{}}
+			if g.allowed(kind) || g.eligible(c) || g.activate(context.Background(), c) {
+				t.Fatal(mode, kind)
+			}
+		}
+		if g.decodeList("test", strings.Join(rejected, "\n"), "", 0) != nil {
+			t.Fatal("unsupported feed")
+		}
+		if n := len(g.decodeList("test", strings.Join(append(rejected, valid...), "\n"), "", 0)); n != 3 {
+			t.Fatal(n)
 		}
 	}
 }

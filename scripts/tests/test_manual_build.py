@@ -391,8 +391,8 @@ class AdditionalChecks(unittest.TestCase):
     def test_public_feeds(self):
         import base64
         feeds=runpy.run_path(str(ROOT/"scripts/check-feeds.py"))
-        self.assertEqual(6,len(feeds["catalog"]()))
-        body=b"trojan://abc@example.org:443#tag\nvmess://sample"
+        self.assertEqual(7,len(feeds["catalog"]()))
+        body=b"hy2://pw@example.org:443\nss://fixture\ntrojan://abc@example.org:443#tag\nvmess://sample"
         for value in [body,base64.b64encode(body).rstrip(b"=")]:
             self.assertEqual(2,feeds["count"](value))
         self.assertEqual(0,feeds["count"](b"<html>maintenance</html>"))

@@ -3,7 +3,7 @@ package torunix
 import (
 	"archive/zip"
 	"context"
-	"encoding/base64"
+
 	"encoding/json"
 	"fmt"
 	"github.com/sagernet/sing-box/adapter"
@@ -21,12 +21,12 @@ import (
 )
 
 func TestServerLinks(t *testing.T) {
-	for _, s := range []string{"socks5://host:90", "http://host:8080", "https://host:443", "trojan://secret@host:443", "hy2://pw@host:443", "tuic://id:pw@host:443", "vless://id@host:443?security=tls", "ss://aes-256-gcm:pw@host:80"} {
+	for _, s := range []string{"hy2://secret@host:443", "hy2://pw@host:443", "vless://id@host:443?security=tls", "ss://aes-256-gcm:pw@host:80"} {
 		if _, p := parseServer(s); p == nil {
 			t.Fatal(s)
 		}
 	}
-	for _, s := range []string{"vless://id@host:443", "socks://host", "http://:80", "file:///etc/passwd", "vless://id@host:443?security=reality", "tuic://id@host:443"} {
+	for _, s := range []string{"vless://id@host:443", "socks://host", "socks5://host:90", "http://host:8080", "https://host:443", "tuic://id:pw@host:443", "trojan://pw@host:443", "http://:80", "file:///etc/passwd", "vless://id@host:443?security=reality", "tuic://id@host:443"} {
 		if _, p := parseServer(s); p != nil {
 			t.Fatal(s)
 		}
@@ -34,7 +34,7 @@ func TestServerLinks(t *testing.T) {
 }
 func TestPrivateNeverShared(t *testing.T) {
 	a := "vless://private@host:443?security=tls"
-	b := "trojan://other@host:443"
+	b := "hy2://other@host:443"
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "mixed", Links: []string{a}, Imported: []string{a + "#same", b, b}}, retained: map[string]string{"a": a, "b": b}, secret: map[string]bool{}}
 	if n := len(g.load(context.Background(), false)); n != 2 {
 		t.Fatal(n)
@@ -55,7 +55,7 @@ func TestPrivateNeverShared(t *testing.T) {
 func TestProfileFullSweep(t *testing.T) {
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true}}
 	for i := 1; i <= 61; i++ {
-		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i))
 	}
 	var calls atomic.Int32
 	g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
@@ -72,7 +72,7 @@ func TestProfileFullSweep(t *testing.T) {
 	readData(g.path("routes.json"), &report)
 	var stats map[string]map[string]int64
 	readData(g.path("countries.json"), &stats)
-	if stats["DE"]["_manual:trojan"] != 99 || stats["DE"]["trojan"] != 39 {
+	if stats["DE"]["_manual:hysteria2"] != 99 || stats["DE"]["hysteria2"] != 39 {
 		t.Fatal(stats)
 	}
 	if calls.Load() != 61 || report.Checked != 61 || len(report.Servers) != 61 || report.Servers[0].MS != 39 {
@@ -80,7 +80,7 @@ func TestProfileFullSweep(t *testing.T) {
 	}
 }
 func TestProfileRotationAndCountry(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Country: "NL", Strategy: "private", Links: []string{"trojan://pw@host:10", "trojan://pw@host:20", "trojan://pw@host:40"}}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Country: "NL", Strategy: "private", Links: []string{"hy2://pw@host:10", "hy2://pw@host:20", "hy2://pw@host:40"}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -129,7 +129,7 @@ func TestProfileRetainedWhileInUse(t *testing.T) {
 	}
 }
 func TestNoEmptyArchive(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}, retained: map[string]string{"one": "trojan://pw@host:443"}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}, retained: map[string]string{"one": "hy2://pw@host:443"}}
 	g.export()
 	if _, err := os.Stat(g.archive()); err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestNoEmptyArchive(t *testing.T) {
 	}
 }
 func TestFailedProbeRemovesStaleScore(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{"trojan://pw@host:443"}}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{"hy2://pw@host:443"}}}
 	g.rank(context.Background(), func(_ context.Context, c *candidate) bool { c.Score = 10; c.MS = 10; return true })
 	if len(g.previous) != 1 {
 		t.Fatal("missing initial score")
@@ -156,13 +156,10 @@ func TestProtocolOptions(t *testing.T) {
 	if a["password"] != "u:p" || a["obfs"].(fields)["password"] != "test" {
 		t.Fatal(a)
 	}
-	_, b := parseServer("tuic://id:pass@example.org:443?congestion_control=bbr&udp_relay_mode=quic")
-	if b["congestion_control"] != "bbr" || b["udp_relay_mode"] != "quic" {
-		t.Fatal(b)
-	}
+
 }
 func TestOrigins(t *testing.T) {
-	link := "trojan://secret@example.org:443"
+	link := "hy2://secret@example.org:443"
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Imported: []string{link}}, cache: map[string][]string{}, secret: map[string]bool{}}
 	for _, feed := range feeds {
 		g.cache[idOf(feed)] = []string{link, link + "#duplicate"}
@@ -174,7 +171,7 @@ func TestOrigins(t *testing.T) {
 }
 
 func TestContinuousPreviewRefresh(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Watch: true, Links: []string{"trojan://test@host:443"}}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Watch: true, Links: []string{"hy2://test@host:443"}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var calls atomic.Int32
@@ -193,7 +190,7 @@ func TestContinuousPreviewRefresh(t *testing.T) {
 		for {
 			var rows map[string]map[string]int64
 			readData(g.path("countries.json"), &rows)
-			if rows["DE"]["trojan"] == int64(i) {
+			if rows["DE"]["hysteria2"] == int64(i) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -214,7 +211,7 @@ func TestContinuousPreviewRefresh(t *testing.T) {
 
 func TestOfflinePreviewPreservesWorkingPool(t *testing.T) {
 	dir := t.TempDir()
-	link := "trojan://pass@example.org:443"
+	link := "hy2://pass@example.org:443"
 	kind, p := parseServer(link)
 	b, _ := json.Marshal(p)
 	id := idOf(kind + string(b))[:16]
@@ -236,7 +233,7 @@ func TestOfflinePreviewPreservesWorkingPool(t *testing.T) {
 }
 
 func TestEarlyReportBeforeSlowPeer(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{"trojan://pw@host:10", "trojan://pw@host:20"}}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{"hy2://pw@host:10", "hy2://pw@host:20"}}}
 	var observed atomic.Bool
 	g.rank(context.Background(), func(ctx context.Context, c *candidate) bool {
 		if c.options["server_port"].(int) == 20 {
@@ -262,8 +259,8 @@ func TestEarlyReportBeforeSlowPeer(t *testing.T) {
 }
 
 func TestLiveImportMergedOnce(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "mixed", Links: []string{"trojan://private@host:10"}}, secret: map[string]bool{}}
-	saveData(g.path("import-next.json"), []string{"trojan://private@host:10", "trojan://other@host:20", "trojan://other@host:20"})
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "mixed", Links: []string{"hy2://private@host:10"}}, secret: map[string]bool{}}
+	saveData(g.path("import-next.json"), []string{"hy2://private@host:10", "hy2://other@host:20", "hy2://other@host:20"})
 	if !g.takeImports() || g.takeImports() {
 		t.Fatal("import not consumed once")
 	}
@@ -291,11 +288,6 @@ func TestTransportParameters(t *testing.T) {
 			t.Fatal(tr)
 		}
 	}
-	raw := base64.StdEncoding.EncodeToString([]byte(`{"add":"example.org","port":"443","id":"id","tls":"tls","net":"grpc","path":"/stream"}`))
-	_, p := parseServer("vmess://" + raw)
-	if p == nil || p["transport"].(fields)["service_name"] != "stream" {
-		t.Fatal(p)
-	}
 	if _, p := parseServer("vless://id@example.org:443?security=tls&type=unsupported"); p != nil {
 		t.Fatal("unexpected fallback")
 	}
@@ -321,7 +313,7 @@ func TestFailureHistoryAcrossRestarts(t *testing.T) {
 	feeds = nil
 	defer func() { feeds = original }()
 	links := map[string]string{}
-	for _, link := range []string{"trojan://pass@example.org:443", "trojan://pass@example.net:443"} {
+	for _, link := range []string{"hy2://pass@example.org:443", "hy2://pass@example.net:443"} {
 		kind, p := parseServer(link)
 		b, _ := json.Marshal(p)
 		links[idOf(kind + string(b))[:16]] = link
@@ -331,7 +323,7 @@ func TestFailureHistoryAcrossRestarts(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Dir: dir, Preview: true, Mode: "auto"}}
 		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
 			c.Country, c.MS = "DE", 50
-			return i == 2 || (i != 1 && c.raw == "trojan://pass@example.org:443")
+			return i == 2 || (i != 1 && c.raw == "hy2://pass@example.org:443")
 		})
 		if len(g.retained) != want {
 			t.Fatalf("pass %d: retained %d, want %d", i, len(g.retained), want)
@@ -340,7 +332,7 @@ func TestFailureHistoryAcrossRestarts(t *testing.T) {
 }
 
 func TestRefreshDelayAndStaleNotification(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "mixed", Interval: 45, Imported: []string{"trojan://new@host:20"}}}
+	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "mixed", Interval: 45, Imported: []string{"hy2://new@host:20"}}}
 	if g.refreshDelay() != time.Minute {
 		t.Fatal("offline retry delayed")
 	}
@@ -348,12 +340,12 @@ func TestRefreshDelayAndStaleNotification(t *testing.T) {
 	if g.refreshDelay() != 3*time.Minute {
 		t.Fatal("eco retry")
 	}
-	g.cache = map[string][]string{"feed": {"trojan://pw@host:443"}}
+	g.cache = map[string][]string{"feed": {"hy2://pw@host:443"}}
 	if g.refreshDelay() != 45*time.Minute {
 		t.Fatal("custom interval lost")
 	}
-	saveData(g.path("import-next.json"), []string{"trojan://old@host:10", "trojan://old@host:10"})
-	if !g.takeImports() || len(g.cfg.Imported) != 2 || g.cfg.Imported[0] != "trojan://new@host:20" {
+	saveData(g.path("import-next.json"), []string{"hy2://old@host:10", "hy2://old@host:10"})
+	if !g.takeImports() || len(g.cfg.Imported) != 2 || g.cfg.Imported[0] != "hy2://new@host:20" {
 		t.Fatal("stale import replaced current settings")
 	}
 }
@@ -361,7 +353,7 @@ func TestRefreshDelayAndStaleNotification(t *testing.T) {
 func TestRefreshWhileSweeping(t *testing.T) {
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir(), Mode: "auto", Preview: true, Strategy: "private"}}
 	for i := 1; i <= 6; i++ {
-		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i))
 	}
 	var count atomic.Int32
 	var delayed atomic.Bool
@@ -415,7 +407,7 @@ func TestIndependentTraceFallback(t *testing.T) {
 func TestThreeDayRouteRecovery(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Dir: dir, Links: []string{"trojan://pw@host:443"}}}
+		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Dir: dir, Links: []string{"hy2://pw@host:443"}}}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		start := time.Now()
@@ -442,7 +434,7 @@ func TestThreeDayRouteRecovery(t *testing.T) {
 			synctest.Wait()
 			var row result
 			readData(g.path("route.json"), &row)
-			if (row.Protocol == "trojan") != sample.up {
+			if (row.Protocol == "hysteria2") != sample.up {
 				t.Fatalf("at %s: %+v", sample.at, row)
 			}
 		}
@@ -461,7 +453,7 @@ func TestConnectBeforeSlowListAndQuality(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Mode: "mixed", Country: "NL", Dir: dir, Links: []string{
-			"trojan://pw@host:11", "trojan://pw@host:22", "trojan://pw@host:33", "vless://user@host:77",
+			"hy2://pw@host:11", "hy2://pw@host:22", "hy2://pw@host:33", "vless://user@host:77",
 		}}, cache: map[string][]string{}, secret: map[string]bool{}}
 		lists := make(chan listResult)
 		done := make(chan struct{})
@@ -495,7 +487,7 @@ func TestConnectBeforeSlowListAndQuality(t *testing.T) {
 		synctest.Wait()
 		var row result
 		readData(g.path("route.json"), &row)
-		if row.MS != 22 || row.Country != "NL" || row.Protocol != "trojan" {
+		if row.MS != 22 || row.Country != "NL" || row.Protocol != "hysteria2" {
 			t.Fatalf("first route not available before feed completion: %+v", row)
 		}
 		close(lists)
@@ -505,9 +497,9 @@ func TestConnectBeforeSlowListAndQuality(t *testing.T) {
 }
 
 func TestConnectFromFirstSubscriptionWithPin(t *testing.T) {
-	g := &profiles{cfg: ProfileOptions{Mode: "trojan", Dir: t.TempDir(), Strategy: "private", Links: []string{"sub+https://one.example", "sub+https://two.example"}}, cache: map[string][]string{}, secret: map[string]bool{}}
+	g := &profiles{cfg: ProfileOptions{Mode: "hysteria2", Dir: t.TempDir(), Strategy: "private", Links: []string{"sub+https://one.example", "sub+https://two.example"}}, cache: map[string][]string{}, secret: map[string]bool{}}
 	key := idOf("https://one.example")
-	lines := []string{"trojan://pw@host:10", "trojan://pw@host:20", "vmess://invalid"}
+	lines := []string{"hy2://pw@host:10", "hy2://pw@host:20", "vmess://invalid"}
 	g.cache[key] = lines
 	id := g.load(context.Background(), false)[1].ID
 	g.cfg.Rules = []string{"pin:" + id}
@@ -545,7 +537,7 @@ func TestConnectFromFirstSubscriptionWithPin(t *testing.T) {
 func TestColdStartWithoutGeoIP(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/starter"
-	if err := os.WriteFile(path, []byte("trojan://pw@host:20\nvless://id@host:443?security=tls\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("hy2://pw@host:20\nvless://id@host:443?security=tls\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: dir, Starter: path}}
@@ -555,7 +547,7 @@ func TestColdStartWithoutGeoIP(t *testing.T) {
 		t.Fatal("no provisional route")
 	}
 	g.active.close()
-	for _, cfg := range []ProfileOptions{{Mode: "mixed", Strategy: "private"}, {Mode: "manual"}, {Mode: "trojan"}} {
+	for _, cfg := range []ProfileOptions{{Mode: "mixed", Strategy: "private"}, {Mode: "manual"}, {Mode: "hysteria2"}} {
 		cfg.Starter = path
 		h := &profiles{cfg: cfg}
 		h.readStarter()
@@ -629,7 +621,7 @@ func TestLateTorInReports(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Mode: "mixed", Dir: dir, Strategy: "private"}, tor: initialOutbound{}}
 		for port := 1; port <= 12; port++ {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", port))
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -705,7 +697,7 @@ func TestLargeRankingRefresh(t *testing.T) {
 	dir := t.TempDir()
 	g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "mixed", Strategy: "private"}}
 	for i := 1; i <= count; i++ {
-		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://fixture@host.invalid:%d", i))
+		g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://fixture@host.invalid:%d", i))
 	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -752,7 +744,7 @@ func TestFastestVerifiedRoute(t *testing.T) {
 	g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "auto"}}
 	slow := &candidate{result: result{ID: "a", Country: "AU", Protocol: "vless", SpeedKbps: 500, MS: 20, Score: 10}}
 	fast := &candidate{result: result{ID: "b", Country: "AU", Protocol: "vless", SpeedKbps: 1900, MS: 80, Score: 70}}
-	overseas := &candidate{result: result{ID: "c", Country: "DE", Protocol: "trojan", SpeedKbps: 4000, MS: 90}}
+	overseas := &candidate{result: result{ID: "c", Country: "DE", Protocol: "hysteria2", SpeedKbps: 4000, MS: 90}}
 	if !g.faster(fast, slow) || !g.faster(overseas, fast) || !g.eligible(overseas) {
 		t.Fatal("global throughput")
 	}
@@ -785,8 +777,8 @@ func TestSwitchThreshold(t *testing.T) {
 	}
 }
 func TestPersonalConfirmedFailures(t *testing.T) {
-	link := "trojan://pw@host:10"
-	cfg := ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{link, "trojan://pw@host:20"}}
+	link := "hy2://pw@host:10"
+	cfg := ProfileOptions{Dir: t.TempDir(), Mode: "auto", Strategy: "private", Preview: true, Links: []string{link, "hy2://pw@host:20"}}
 	for i := 0; i < 4; i++ {
 		g := &profiles{cfg: cfg}
 		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
@@ -805,7 +797,7 @@ func TestFailureUsesFastestRemainingInCountry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Country: "AU", Dir: dir}}
 		for _, port := range []int{10, 20, 30, 40} {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", port))
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -838,7 +830,7 @@ func TestFailureUsesFastestRemainingInCountry(t *testing.T) {
 		}
 		var report map[string]map[string]int64
 		readData(g.path("countries.json"), &report)
-		if report["AU"]["_speed:trojan"] != 1000 {
+		if report["AU"]["_speed:hysteria2"] != 1000 {
 			t.Fatal(report)
 		}
 		cancel()
@@ -854,7 +846,7 @@ func TestAutomaticSpeedSwitch(t *testing.T) {
 				g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Country: country}}
 				release := map[int]chan struct{}{}
 				for _, port := range []int{10, 20, 30, 40} {
-					g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", port))
+					g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", port))
 					release[port] = make(chan struct{})
 				}
 				ctx, cancel := context.WithCancel(context.Background())
@@ -944,11 +936,11 @@ func TestFeedFairness(t *testing.T) {
 func TestLiveCountrySurvivesPartialSweep(t *testing.T) {
 	g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}}
 	g.active = &candidate{result: result{Country: "DE", Protocol: "vless", MS: 2478}}
-	rows := map[string]map[string]int64{"AU": {"trojan": 120}}
+	rows := map[string]map[string]int64{"AU": {"hysteria2": 120}}
 	g.publishCountries(rows)
 	var report map[string]map[string]int64
 	readData(g.path("countries.json"), &report)
-	if report["DE"]["vless"] != 2478 || report["AU"]["trojan"] != 120 || rows["DE"] != nil {
+	if report["DE"]["vless"] != 2478 || report["AU"]["hysteria2"] != 120 || rows["DE"] != nil {
 		t.Fatal(report, rows)
 	}
 	g.active = nil
@@ -996,7 +988,7 @@ func TestVPNReconnectTraffic(t *testing.T) {
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 					var stage atomic.Int32
-					g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Country: country, Strategy: "private", Links: []string{"trojan://pw@host:10", "trojan://pw@host:20"}}, checkNow: make(chan struct{}, 1)}
+					g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Country: country, Strategy: "private", Links: []string{"hy2://pw@host:10", "hy2://pw@host:20"}}, checkNow: make(chan struct{}, 1)}
 					go g.rank(ctx, func(_ context.Context, c *candidate) bool {
 						port := c.options["server_port"].(int)
 						ep := recoveryEndpoint{port: port, stage: &stage, reserve: reserve}
@@ -1074,7 +1066,7 @@ func TestVPNSweepContinuity(t *testing.T) {
 		permits := make(chan struct{}, 4)
 		seen := make(chan string, total*2)
 		for i := 1; i <= total; i++ {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i))
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1138,7 +1130,7 @@ func TestVPNIncrementalCountries(t *testing.T) {
 		codes := []string{"PL", "AU", "DE", "PL"}
 		gates := make([]chan struct{}, len(codes))
 		for i := range codes {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i+1))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i+1))
 			gates[i] = make(chan struct{})
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1171,7 +1163,7 @@ func TestVPNIncrementalCountries(t *testing.T) {
 				synctest.Wait()
 				var early map[string]map[string]int64
 				readData(g.path("countries.json"), &early)
-				if len(early) != 1 || early["PL"]["trojan"] != 20 || early["PL"]["_speed:trojan"] != 0 {
+				if len(early) != 1 || early["PL"]["hysteria2"] != 20 || early["PL"]["_speed:hysteria2"] != 0 {
 					t.Fatalf("before speed test: %v", early)
 				}
 				close(speedGate)
@@ -1179,7 +1171,7 @@ func TestVPNIncrementalCountries(t *testing.T) {
 			synctest.Wait()
 			var stats map[string]map[string]int64
 			readData(g.path("countries.json"), &stats)
-			if len(stats) != min(i+1, 3) || stats[code]["_speed:trojan"] != int64(1000*(i+1)) {
+			if len(stats) != min(i+1, 3) || stats[code]["_speed:hysteria2"] != int64(1000*(i+1)) {
 				t.Fatalf("after %d: %v", i+1, stats)
 			}
 		}
@@ -1189,7 +1181,7 @@ func TestVPNIncrementalCountries(t *testing.T) {
 func checkVPNCountryTwoMisses(t *testing.T) {
 	dir := t.TempDir()
 	for i, expected := range []bool{true, true, true, true, true, false} {
-		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Preview: true, Links: []string{"trojan://pw@host:1", "trojan://pw@host:2", "trojan://pw@host:3"}}}
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Preview: true, Links: []string{"hy2://pw@host:1", "hy2://pw@host:2", "hy2://pw@host:3"}}}
 		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
 			port := c.options["server_port"].(int)
 			c.MS = 10
@@ -1204,7 +1196,7 @@ func checkVPNCountryTwoMisses(t *testing.T) {
 		})
 		var stats map[string]map[string]int64
 		readData(g.path("countries.json"), &stats)
-		if (stats["PL"] != nil) != expected || i == 3 && stats["PL"]["_speed:trojan"] != 1000 {
+		if (stats["PL"] != nil) != expected || i == 3 && stats["PL"]["_speed:hysteria2"] != 1000 {
 			t.Fatalf("pass %d: %v", i+1, stats)
 		}
 	}
@@ -1275,7 +1267,7 @@ func checkGeoProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Mode: "auto", Dir: dir, Strategy: "private"}}
 		for i := 1; i <= 1612; i++ {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i))
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

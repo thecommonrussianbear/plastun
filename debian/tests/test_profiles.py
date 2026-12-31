@@ -131,14 +131,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(settings_ui.connection_types(data,"au"),[("tor","Tor")])
         self.assertEqual(settings_ui.connection_types(data,"de"),[("auto","VPN"),("tor","Tor")])
         self.assertEqual(len(settings_ui.countries({},"tor")),1+len(settings_ui.EXIT_COUNTRY_NAMES))
-        speeds={"DE":{"vless":12,"_speed:vless":1300},"AU":{"trojan":91,"_speed:trojan":2400,"vless":45,"_speed:vless":950}}
+        speeds={"DE":{"vless":12,"_speed:vless":1300},"AU":{"hysteria2":91,"_speed:hysteria2":2400,"vless":45,"_speed:vless":950}}
         rows=settings_ui.countries(speeds,"auto")
         self.assertEqual(rows[1][0],"au")
-        self.assertIn("2,40 Мбит/с · TROJAN 91 мс",rows[1][1])
+        self.assertIn("2,40 Мбит/с · HYSTERIA2 91 мс",rows[1][1])
         self.assertIn("vless",dict(settings_ui.protocols(data,"de")))
         self.assertNotIn("tor",dict(settings_ui.protocols(data,"au")))
-        self.assertEqual(set(dict(settings_ui.mode_choices(data,"au"))),{"mixed","tor"})
-        self.assertEqual(set(dict(settings_ui.mode_choices({},""))),{"mixed"})
+        self.assertEqual(set(dict(settings_ui.mode_choices(data,"au"))),{"tor"})
+        self.assertEqual(set(dict(settings_ui.mode_choices({},""))),set())
         for protocol in settings_ui.PROTOCOLS:
             stats={"AU":{protocol:42}}
             self.assertIn(protocol,dict(settings_ui.mode_choices(stats,"au")))
@@ -157,7 +157,7 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             path=folder/"sources.json"
-            bad="trojan://pw@host:443"
+            bad="hy2://pw@host:443"
             keep="sub+https://example.org"
             path.write_text(json.dumps({"proxy_links":[bad+"#label",keep]}))
             marker=folder/"removed-personal.json"
@@ -167,7 +167,7 @@ class ProfileTests(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_ranking(self):
-        items=settings_ui.countries({"DE":{"trojan":50,"socks":1},"NL":{"vless":38}},"mixed")
+        items=settings_ui.countries({"DE":{"hysteria2":50,"socks":1},"NL":{"vless":38}},"mixed")
         self.assertEqual([x[0] for x in items[:3]],["","nl","de"])
         self.assertNotIn("SOCKS",items[2][1])
         self.assertIn("VLESS 38",items[1][1])
@@ -175,8 +175,8 @@ class ProfileTests(unittest.TestCase):
     def test_zip(self):
         with tempfile.TemporaryDirectory() as t:
             path=Path(t)/"lists.zip"
-            with zipfile.ZipFile(path,"w") as z:z.writestr("all.txt","socks5://test.example:8080\n"*2)
-            self.assertEqual(resources.import_zip(path),["socks5://test.example:8080"])
+            with zipfile.ZipFile(path,"w") as z:z.writestr("all.txt","hy2://pw@test.example:8080\n"*2)
+            self.assertEqual(resources.import_zip(path),["hy2://pw@test.example:8080"])
             with zipfile.ZipFile(path,"w") as z:z.writestr("../all.txt","x")
             with self.assertRaises(ValueError):resources.import_zip(path)
 
@@ -184,8 +184,8 @@ class ProfileTests(unittest.TestCase):
     def test_system_import_publishes_only_public_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
-            cfg=resources.validate_settings({"proxy_links":["trojan://personal@host:443"],
-                "imported_links":["trojan://shared@host:443"]})
+            cfg=resources.validate_settings({"proxy_links":["hy2://personal@host:443"],
+                "imported_links":["hy2://shared@host:443"]})
             sentinel=folder/"untouched"
             sentinel.write_text("unchanged")
             result=folder/"import-next.json"
@@ -203,7 +203,7 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             path=Path(t)/"config"
             settings_ui.write_value(path,"proxy_links",[],["sub+https://example.net/feed"])
-            settings_ui.write_value(path,"imported_links",[],["socks://example.org:1234"])
+            settings_ui.write_value(path,"imported_links",[],["hy2://test@example.org:1234"])
             policy=resources.settings(path)
             opts=resources.profile_options(policy,path.parent)
             self.assertEqual(opts["mode"],"auto")
@@ -513,9 +513,9 @@ class ProfileTests(unittest.TestCase):
                 self.assertTrue(preview)
 
     def test_ignore_malformed_country_cache(self):
-        rows=dict(settings_ui.countries({"DE":{"tor":None,"vless":-1},"NL":[],"FR":{"trojan":65}},"mixed"))
+        rows=dict(settings_ui.countries({"DE":{"tor":None,"vless":-1},"NL":[],"FR":{"hysteria2":65}},"mixed"))
         self.assertEqual(set(rows),{"","fr"})
-        self.assertIn("TROJAN 65",rows["fr"])
+        self.assertIn("HYSTERIA2 65",rows["fr"])
 
     def test_filter_country_in_terminal(self):
         from unittest.mock import MagicMock
@@ -598,7 +598,7 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             folder=Path(t)
             config=folder/"sources.json"
-            link="trojan://pw@host:443"
+            link="hy2://pw@host:443"
             config.write_text(json.dumps({"imported_links":[link]}))
             archive=folder/"links.zip"
             with zipfile.ZipFile(archive,"w") as z:z.writestr("all.txt",link)

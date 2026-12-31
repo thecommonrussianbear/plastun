@@ -20,7 +20,7 @@ def listen(transport):
 
 
 def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
-    quic=proto in ("tuic","hysteria2")
+    quic=proto=="hysteria2"
     with listen(socket.SOCK_DGRAM if quic else socket.SOCK_STREAM) as remote_sock,listen(socket.SOCK_STREAM) as tcp:
         remote=remote_sock.getsockname()[1]
         local=tcp.getsockname()[1]
@@ -28,11 +28,8 @@ def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
     server=dict(type=proto,tag="server",listen="127.0.0.1",listen_port=remote)
     client=dict(type=proto,tag="client",server="127.0.0.1",server_port=remote)
     credentials={"password":secrets.token_hex(16)}
-    if proto in ("vless","vmess"):
+    if proto=="vless":
         credentials={"uuid":str(uuid.uuid4())}
-    if proto=="vmess":client["security"]="auto"
-    if proto=="tuic":credentials["uuid"]=str(uuid.uuid4())
-    if proto in ("socks","http"):credentials["username"]="local"
     if proto=="shadowsocks":
         credentials["method"]="aes-256-gcm"
         server.update(credentials)
@@ -134,8 +131,8 @@ if __name__=="__main__":
             if minutes not in (1,15,60,180):raise ValueError("Invalid duration")
             check(str(Path(sys.argv[1]).resolve()),Path(name),"shadowsocks",seconds=minutes*60)
             sys.exit(0)
-        cases=[(p,None) for p in ("hysteria2","tuic","shadowsocks","socks","http")]
-        cases.extend((p,t) for p in ("vless","trojan","vmess")
+        cases=[(p,None) for p in ("hysteria2","shadowsocks")]
+        cases.extend((p,t) for p in ("vless",)
                      for t in (None,"ws","httpupgrade","http","grpc"))
         failed=[]
         for proto,transport in cases:

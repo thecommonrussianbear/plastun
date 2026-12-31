@@ -3,6 +3,7 @@ package torunix
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,6 +24,13 @@ func probeBudget(previous int64, congested bool) time.Duration {
 	return time.Duration(budget) * time.Millisecond
 }
 
+// Bundled profiles also appear in downloaded lists. Use the same timing
+// regardless of which source happened to finish first.
+func (cfg ProfileOptions) extendedProbe(c *candidate) bool {
+	return c.Protocol != "tor" && (cfg.Strategy == "private" || cfg.Mode == "manual" ||
+		c.Source == "starter" || slices.Contains(c.origins, "starter") || c.retryPartial)
+}
+
 // Require valid replies from two services, including a content check.
 func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch probeRequest) bool {
 	c.services = probeMarks{}
@@ -37,11 +45,24 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	}()
 	eof, earlyTimeouts := 0, 0
 	budget := probeBudget(max(c.previousMS, c.MS), c.congested || c.recheck)
-	if c.recheck && c.retryHandshake {
+	if cfg.extendedProbe(c) && !c.recheck {
+		// A small, explicitly selected pool can afford to wait for HTTPS
+		// after a slow handshake. The outer profile deadline still applies.
 		budget = 7 * time.Second
-		c.details += " | повтор после таймаута установки туннеля"
+	} else if c.recheck && c.retryPartial {
+		// Start with a fresh quorum, including a different pair of origins.
+		budget = 7 * time.Second
+		c.details += " | повтор после частичного ответа HTTPS"
+	} else if c.recheck && c.retryHandshake {
+		budget = 7 * time.Second
+		c.details += " | повтор после таймаута установки туннеля или TLS"
 	}
-	c.details += " | лимит раунда=" + budget.String()
+	coldReality := !c.recheck && c.MS == 0 && (c.Source == "starter" || slices.Contains(c.origins, "starter")) && c.realityEndpoint().host != ""
+	if coldReality {
+		c.details += " | первый раунд Reality до 12s"
+	} else {
+		c.details += " | лимит раунда=" + budget.String()
+	}
 	hits, hard, timeouts := 0, 0, 0
 	var ip, cc string
 	var ms int64
@@ -63,11 +84,22 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		// With one valid reply, leave time for a different origin if both
 		// complementary requests stall. Never extend the profile deadline.
 		limit := budget
+		// A cold starter Reality handshake and HTTPS can take nearly ten seconds.
+		// Leave live health checks and ordinary feed candidates on their normal deadlines.
+		if roundNumber == 1 && coldReality {
+			limit = 12 * time.Second
+		}
 		if deadline, ok := ctx.Deadline(); ok && roundNumber > 1 && hits < 2 {
 			limit = min(limit, max(time.Second, time.Until(deadline)/2))
 		}
 		c.details += fmt.Sprintf(" · бюджет раунда %d мс", limit.Milliseconds())
-		t, cancel := context.WithTimeout(ctx, limit)
+		grace := cfg.AssistTLS && c.Protocol != "tor" && roundNumber == 1 && !c.recheck
+		maxWait := limit
+		if grace {
+			maxWait += 3 * time.Second
+			c.details += " · резерв на установку соединения до 3000 мс"
+		}
+		t, cancel := context.WithTimeout(ctx, maxWait)
 		defer cancel()
 		out := make(chan probeReply, len(urls))
 		for _, url := range urls {
@@ -76,9 +108,18 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 				if size := probeServices[probeIndex(url)].size; size > 0 {
 					n = size
 				}
-				v := fetch(t, url, n)
+				request := t
+				if grace {
+					var stop func()
+					request, stop = handshakeBudget(t, limit)
+					if c.Protocol == "shadowsocks" {
+						request = context.WithValue(request, slowDialKey{}, limit/2)
+					}
+					defer stop()
+				}
+				v := fetch(request, url, n)
 				v.url = url
-				if err := t.Err(); err != nil {
+				if err := context.Cause(request); err != nil {
 					// Discard late data, but keep the transport's timeout stage.
 					// A late EOF must not be counted as a definitive refusal.
 					if err == context.Canceled && ctx.Err() == nil {
@@ -216,7 +257,10 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	}
 	// Destination outages must not stop the search after one pair of
 	// timeouts. Don't fan out if the VPN server itself could not be reached.
-	if ctx.Err() == nil && hits < 2 && earlyTimeouts < 2 && hard < 3 {
+	// One valid reply proves this server can carry HTTPS. In that
+	// case a silent sibling must not prevent the final independent check.
+	usedReserve := ctx.Err() == nil && (hits == 1 || hits == 0 && earlyTimeouts < 2 && hard < 3)
+	if usedReserve {
 		c.details += " | резервные сервисы"
 		first := plan.reserve(textCheck)
 		if hits == 1 && content {
@@ -232,6 +276,8 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 		switch {
 		case ctx.Err() != nil:
 			c.details += " | проверка остановлена · " + ctx.Err().Error()
+		case usedReserve:
+			c.details += " | резервные сервисы проверены · недостаточно независимых ответов"
 		case earlyTimeouts >= 2:
 			c.details += " | резервные сайты пропущены · два таймаута до TLS к сервису"
 		case hard >= 3:
@@ -279,4 +325,28 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 	}
 	c.IP, c.Country, c.MS, c.Score = ip, cc, ms, ms
 	return true
+}
+
+// Each origin has its own handshake clock. A responsive sibling cannot
+// extend a stalled TCP dial. The enclosing round still bounds the body.
+type handshakeTimerKey struct{}
+type slowDialKey struct{}
+
+// Leave time for the destination TLS handshake when proxy setup used
+// half the budget. The outer round still caps total time at limit + 3s.
+func proxyReady(ctx context.Context, elapsed time.Duration) {
+	if threshold, ok := ctx.Value(slowDialKey{}).(time.Duration); ok && elapsed >= threshold {
+		handshakeReady(ctx)
+	}
+}
+
+func handshakeBudget(parent context.Context, limit time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
+	return context.WithValue(ctx, handshakeTimerKey{}, timer), func() { timer.Stop(); cancel(nil) }
+}
+func handshakeReady(ctx context.Context) {
+	if timer, ok := ctx.Value(handshakeTimerKey{}).(*time.Timer); ok {
+		timer.Stop()
+	}
 }

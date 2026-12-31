@@ -3,6 +3,7 @@ package torunix
 import (
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"testing"
 
 	"github.com/sagernet/sing-box/option"
@@ -22,7 +23,7 @@ func TestVLESSWebSocketShareLink(t *testing.T) {
 			t.Fatal("profile identity changed before activation")
 		}
 		c := &candidate{raw: raw, options: p, result: result{Protocol: kind}}
-		c.configureVLESSWebSocket()
+		c.configureWebSocket()
 		b, err := json.Marshal(p)
 		if err != nil {
 			t.Fatal(err)
@@ -56,7 +57,7 @@ func TestVLESSWebSocketBoundaries(t *testing.T) {
 		raw := prefix + query
 		kind, p := parseServer(raw)
 		c := &candidate{raw: raw, options: p, result: result{Protocol: kind}}
-		c.configureVLESSWebSocket()
+		c.configureWebSocket()
 		if got := p["tls"].(fields)["server_name"]; got != want {
 			t.Errorf("SNI for %q: got %q, want %q", query, got, want)
 		}
@@ -65,23 +66,31 @@ func TestVLESSWebSocketBoundaries(t *testing.T) {
 		raw := prefix + "path=" + url.QueryEscape(path)
 		kind, p := parseServer(raw)
 		c := &candidate{raw: raw, options: p, result: result{Protocol: kind}}
-		c.configureVLESSWebSocket()
+		c.configureWebSocket()
 		tr := p["transport"].(fields)
 		if tr["max_early_data"] != nil || tr["path"] != path {
 			t.Errorf("unexpected path rewrite %q: %v", path, tr)
 		}
 	}
-	for _, raw := range []string{"trojan://pw@origin.example:443?type=ws", "vless://id@origin.example:443?security=tls&type=httpupgrade"} {
+	for _, raw := range []string{"hy2://pw@origin.example:443?type=ws", "vless://id@origin.example:443?security=tls&type=httpupgrade"} {
 		raw += "&host=cdn.example&path=%2Fws%3Fed%3D2048"
 		kind, p := parseServer(raw)
 		c := &candidate{raw: raw, options: p, result: result{Protocol: kind}}
 		before, _ := json.Marshal(p)
-		c.configureVLESSWebSocket()
+		c.configureWebSocket()
 		after, _ := json.Marshal(p)
 		if p == nil || string(before) != string(after) {
 			t.Fatalf("unrelated profile changed: %s", after)
 		}
 	}
 	empty := &candidate{result: result{Protocol: "vless"}}
-	empty.configureVLESSWebSocket()
+	empty.configureWebSocket()
+}
+
+func TestDistinctPublicFiles(t *testing.T) {
+	for i, link := range feeds {
+		if checkSource(publicFeedSource(link)) != "список №"+strconv.Itoa(i+1) {
+			t.Fatal("wrong source", i)
+		}
+	}
 }

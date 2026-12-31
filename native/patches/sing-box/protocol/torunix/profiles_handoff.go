@@ -13,10 +13,10 @@ import (
 // Preview and the VPN may be different processes. Pass only recently
 // downloaded built-in lists, never a live route, subscription or probe result.
 type previewFeed struct {
-	Started  time.Time
-	Interval int
-	Body     []byte
-	Digest   string
+	Started, Modified time.Time
+	Interval          int
+	Body              []byte
+	Digest            string
 }
 
 func (g *profiles) feedPath(link string) string {
@@ -33,7 +33,12 @@ func (g *profiles) offerFeed(link string, lines []string, started time.Time) {
 		return
 	}
 	body := strings.Join(lines, "\n")
-	saveData(g.feedPath(link), previewFeed{started, g.cfg.Interval, []byte(body), idOf(link + "\n" + body)})
+	date, _ := g.feedDates.Load(idOf(link))
+	modified, _ := date.(time.Time)
+	if !freshCommit(modified, time.Now()) {
+		return
+	}
+	saveData(g.feedPath(link), previewFeed{started, modified, g.cfg.Interval, []byte(body), idOf(link + "\n" + body)})
 }
 
 func (g *profiles) takeFeed(link string) (listResult, time.Time) {
@@ -59,6 +64,10 @@ func (g *profiles) takeFeed(link string) (listResult, time.Time) {
 		item.Interval != g.cfg.Interval || item.Digest != idOf(link+"\n"+body) {
 		return empty, time.Time{}
 	}
+	if !freshCommit(item.Modified, time.Now()) {
+		return empty, time.Time{}
+	}
+	g.feedDates.Store(idOf(link), item.Modified)
 	return listResult{idOf(link), strings.Split(body, "\n")}, item.Started
 }
 

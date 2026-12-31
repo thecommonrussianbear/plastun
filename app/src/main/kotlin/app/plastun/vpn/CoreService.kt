@@ -487,7 +487,12 @@ class CoreService : VpnService() {
 
                 // White lists: bridges only through VLESS servers, so no vanilla bridges.
                 val profile = if (privateRouting) null else app.plastun.core.ProxyProfiles.load(paths.settings)
-                profileMode = profile?.optString("mode","auto") ?: "tor"
+                profileMode = profile?.let {
+                    when (val path=app.plastun.core.ProxyProfiles.connection(it)) {
+                        "vpn" -> it.optString("mode","auto")
+                        else -> path
+                    }
+                } ?: "tor"
                 val torApps = appRules.packages(AppRules.Mode.TOR).isNotEmpty()
                 val needsTor = app.plastun.core.ProxyProfiles.needsTor(profileMode,torApps)
                 whitelist = if (needsTor && whitelistMode) loadWhitelist() else emptyList()
@@ -540,7 +545,10 @@ class CoreService : VpnService() {
                 // The network may have changed while sing-box was starting.
                 onNetworkChanged()
 
-                if (profileMode != "tor") launch { profileLoop() }
+                if (profileMode == "standalone") {
+                    status.update { it.copy(torSummary="Anti-DPI · прямой выход, IP не скрыт",torBootstrap=100) }
+                    dispatch(CoreEvent.VpnReady)
+                } else if (profileMode != "tor") launch { profileLoop() }
                 if (needsTor) {
                     paths.torSocks.delete()
                     routeFile.delete()
@@ -1241,7 +1249,7 @@ class CoreService : VpnService() {
                     val data = org.json.JSONObject(java.io.File(file.parentFile, "progress.json").readText())
                     val total = data.optInt("Total")
                     val checked = data.optInt("Checked")
-                    val counts = app.plastun.core.ProxyProfiles.progressText(data)
+                    val counts = app.plastun.core.ProxyProfiles.progressText(data, label.isNotEmpty() && !label.startsWith("TOR"))
                     when {
                         label.isNotEmpty() && total > 0 -> "$label\nОбход №${data.optInt("Pass",1)} · $counts"
                         label.isNotEmpty() -> label

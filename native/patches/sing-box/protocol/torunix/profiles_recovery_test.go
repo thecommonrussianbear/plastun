@@ -75,7 +75,7 @@ func TestVPNRealTraffic(t *testing.T) {
 	}
 	a, b := makeVPN("route-a"), makeVPN("route-b")
 	dir := t.TempDir()
-	g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Links: []string{"trojan://pw@host:10", "trojan://pw@host:20"}}, checkNow: make(chan struct{}, 1)}
+	g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Links: []string{"hy2://pw@host:10", "hy2://pw@host:20"}}, checkNow: make(chan struct{}, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	defer func() { cancel(); <-done }()
@@ -160,7 +160,7 @@ func TestVPNDeadPrefix(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Mode: "auto", Strategy: "private", Dir: dir}}
 		for i := 1; i <= 101; i++ {
-			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("trojan://pw@host:%d", i))
+			g.cfg.Links = append(g.cfg.Links, fmt.Sprintf("hy2://pw@host:%d", i))
 		}
 		var calls [102]atomic.Int32
 		ctx, cancel := context.WithCancel(context.Background())
@@ -202,7 +202,7 @@ func TestVPNDeadPrefix(t *testing.T) {
 
 func TestFirstConfirmedFailure(t *testing.T) {
 	dir := t.TempDir()
-	cfg := ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Preview: true, Links: []string{"trojan://pw@host:1", "trojan://pw@host:2"}}
+	cfg := ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Preview: true, Links: []string{"hy2://pw@host:1", "hy2://pw@host:2"}}
 	for pass := 1; pass <= 3; pass++ {
 		g := &profiles{cfg: cfg}
 		g.rank(context.Background(), func(_ context.Context, c *candidate) bool {
@@ -289,7 +289,7 @@ func TestDelayedSubscription(t *testing.T) {
 		readData(g.path("progress.json"), &state)
 	}
 	select {
-	case lists <- listResult{idOf("https://example.org/list"), []string{"trojan://pw@host:10"}}:
+	case lists <- listResult{idOf("https://example.org/list"), []string{"hy2://pw@host:10"}}:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -298,5 +298,220 @@ func TestDelayedSubscription(t *testing.T) {
 	readData(g.path("progress.json"), &state)
 	if state.Loading || state.Total != 1 || state.Checked != 1 {
 		t.Fatal(state)
+	}
+}
+
+func TestSoleVPNBurstRecheck(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Links: []string{"hy2://pw@host:10"}}, checkNow: make(chan struct{}, 1)}
+			var initial *candidate
+			var rechecked bool
+			go g.rank(ctx, func(_ context.Context, c *candidate) bool {
+				if initial == nil {
+					initial = c
+				} else if initial == c {
+					rechecked = true
+				}
+				c.MS, c.Score, c.SpeedKbps = 10, 10, 1000
+				return initial == c && (!rechecked || verified)
+			})
+			synctest.Wait()
+			c := g.active
+			if c == nil {
+				t.Fatal("missing initial route")
+			}
+			burst := func() {
+				for _, host := range []string{"one.test", "two.test", "three.test"} {
+					g.observe(c, host, false)
+				}
+				synctest.Wait()
+			}
+			g.observe(c, "app.test", true)
+			burst()
+			if !rechecked || (g.active == c) != verified {
+				t.Fatalf("verified=%v rechecked=%v active=%v", verified, rechecked, g.active == c)
+			}
+			if verified {
+				burst()
+				if g.active == c {
+					t.Fatal("reused stale traffic evidence")
+				}
+			}
+		})
+	}
+}
+
+func TestRecoverWinnerDuringSweep(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		links := []string{"hy2://pw@host:10"}
+		for i := 11; i < 211; i++ {
+			links = append(links, fmt.Sprintf("hy2://pw@host:%d", i))
+		}
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Links: links}, checkNow: make(chan struct{}, 1)}
+		go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+			if c.raw == links[0] {
+				c.MS, c.Score, c.SpeedKbps = 10, 10, 1000
+				return true
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(7 * time.Second):
+			}
+			c.uncertain = true
+			return false
+		})
+		synctest.Wait()
+		active := func() *candidate { g.mu.Lock(); defer g.mu.Unlock(); return g.active }
+		old := active()
+		if old == nil {
+			t.Fatal("missing winner")
+		}
+		for loss := 1; loss <= 3; loss++ {
+			for _, host := range []string{"one.test", "two.test", "three.test"} {
+				g.observe(old, host, false)
+			}
+			synctest.Wait()
+			if active() != nil {
+				t.Fatal("failed route still active")
+			}
+			time.Sleep(44 * time.Second)
+			synctest.Wait()
+			if active() != nil {
+				t.Fatal("cooldown bypassed")
+			}
+			time.Sleep(16 * time.Second)
+			synctest.Wait()
+			if current := active(); current == nil || current == old || current.ID != old.ID {
+				t.Fatalf("winner not verified again in 60 seconds after loss %d", loss)
+			}
+			old = active()
+		}
+	})
+}
+
+func TestEarlyRouteCanRecover(t *testing.T) {
+	owner := &candidate{raw: "hy2://pw@host:443", private: true, manual: true, origins: []string{"starter"}}
+	live := owner.earlyRoute(result{ID: "early", Protocol: "hysteria2", Source: "starter"})
+	owner.origins[0] = "changed"
+	live.close()
+	var q recheckQueue
+	q.addRecovery(live, time.Time{}, false)
+	q[0].at = time.Now()
+	c := q.take()
+	if c.raw != owner.raw || c.options["server"] != "host" || !c.private || !c.manual || c.origins[0] != "starter" || c.parent != nil || c.ID != "early" {
+		t.Fatal("lost early route metadata")
+	}
+}
+
+func TestRealityProbeScheduling(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var links []string
+		for i, host := range []string{"one.test", "one.test", "two.test"} {
+			links = append(links, fmt.Sprintf("vless://00000000-0000-4000-8000-%012d@%s:443?security=reality&sni=example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome", i+1, host))
+		}
+		g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Strategy: "private", Links: links}}
+		var one, two, overlap atomic.Int32
+		go g.rank(ctx, func(ctx context.Context, c *candidate) bool {
+			switch c.realityEndpoint().host {
+			case "one.test":
+				if one.Add(1) > 1 {
+					overlap.Add(1)
+				}
+				defer one.Add(-1)
+			case "two.test":
+				two.Add(1)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+			return false
+		})
+		synctest.Wait()
+		if one.Load() != 1 || two.Load() != 1 {
+			t.Fatalf("first batch %d %d", one.Load(), two.Load())
+		}
+		time.Sleep(1500 * time.Millisecond)
+		synctest.Wait()
+		if overlap.Load() != 0 || one.Load() != 1 {
+			t.Fatal("missing or simultaneous second probe")
+		}
+	})
+}
+
+func TestSwitchDuringDial(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		next := &candidate{result: result{ID: "second", Protocol: "hysteria2"}, live: initialOutbound{}}
+		old := &candidate{result: result{ID: "first", Protocol: "vless"}}
+		g := &profiles{active: old, delivery: &deliveryClock{vpnID: old.ID}}
+		old.live = probeTestChannel{dial: func(context.Context, string, string) (net.Conn, error) {
+			g.mu.Lock()
+			g.active = next
+			g.delivery = &deliveryClock{vpnID: next.ID}
+			g.mu.Unlock()
+			old.close()
+			if cancelled {
+				cancel()
+			}
+			return nil, io.EOF
+		}}
+		conn, err := g.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
+		cancel()
+		if cancelled {
+			if conn != nil || err == nil {
+				t.Fatal("retried cancelled request")
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+		}
+		if old.users.Load() != 0 || next.users.Load() != 0 {
+			t.Fatal("leaked route reference")
+		}
+	}
+}
+
+func TestBackupDiversity(t *testing.T) {
+	makeVPN := func(id, host string, speed int64) *candidate {
+		return &candidate{result: result{Protocol: "vless", ID: id, SpeedKbps: speed}, options: fields{"server": host}}
+	}
+	g := &profiles{cfg: ProfileOptions{Mode: "auto"}}
+	old := makeVPN("old", "192.0.2.1", 120)
+	same := makeVPN("alias", "::ffff:192.0.2.1", 100)
+	other := makeVPN("other", "192.0.2.2", 70)
+	slow := makeVPN("slow", "192.0.2.3", 40)
+	early := &candidate{parent: old, result: old.result}
+	pool := []*candidate{same, slow, other}
+	if g.verifiedBackup(early, pool) != other {
+		t.Fatal("missed independent standby")
+	}
+	g.cfg.Rules = []string{"block:other"}
+	if g.verifiedBackup(early, pool) != slow {
+		t.Fatal("used blocked standby")
+	}
+	g.cfg.Rules = []string{"pin:alias"}
+	if g.verifiedBackup(early, pool) != same {
+		t.Fatal("ignored pin")
+	}
+	g.cfg.Rules = nil
+	if g.verifiedBackup(early, pool[:1]) != same {
+		t.Fatal("discarded only backup")
+	}
+	g.cooldown = map[string]time.Time{"alias": time.Now().Add(time.Minute)}
+	if g.verifiedBackup(early, pool[:1]) != nil {
+		t.Fatal("bypassed cooldown")
 	}
 }

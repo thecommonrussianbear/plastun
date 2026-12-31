@@ -8,6 +8,21 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.*
 
 class ProxyProfilesTest {
+    @Test fun activeRouteBeforeRanking() {
+        val live = JSONObject("""{"ID":"pl","Protocol":"vless","Country":"PL","MS":2300}""")
+        val report = JSONObject("""{"Working":0,"Servers":[]}""")
+        val row = ProxyProfiles.rankingRows(report,live).single()
+        assertEquals("pl",row.first)
+        assertFalse(ProxyProfiles.progressText(report,true).contains("Работают 0"))
+        assertTrue(row.second.startsWith("Активен · PL VLESS"))
+        assertEquals(0,report.getJSONArray("Servers").length())
+        assertTrue(ProxyProfiles.rankingRows(report,JSONObject("""{"Recovering":true}""")).isEmpty())
+        assertTrue(ProxyProfiles.rankingRows(report,null).isEmpty())
+        report.getJSONArray("Servers").put(live)
+        assertEquals(1,ProxyProfiles.rankingRows(report,live).size)
+        assertFalse(ProxyProfiles.rankingRows(report,null).single().second.contains("Активен"))
+    }
+
     @Test fun counterIncludesUnlocatedRoutesOnce(){
         val data=JSONObject("""{"Checked":8,"Total":1612,"Working":3,"Countries":2,"Failed":5,"Unknown":1}""")
         val expected="Проверено 8/1612 · Работают 3 · Стран 2 · Ошибок 5"
@@ -34,8 +49,8 @@ class ProxyProfilesTest {
     @Test fun importPreservesLatestSettingsAndDeduplicates(){
         val dir=Files.createTempDirectory("merge").toFile()
         try{
-            val a="trojan://a@example.org:443"
-            val b="trojan://b@example.org:443"
+            val a="hy2://a@example.org:443"
+            val b="hy2://b@example.org:443"
             assertEquals(1,ProxyProfiles.mergeImported(dir,listOf(a,a)))
             ProxyProfiles.update(dir,"mode","vless")
             assertEquals(1,ProxyProfiles.mergeImported(dir,listOf(a,b)))
@@ -50,7 +65,7 @@ class ProxyProfilesTest {
     @Test fun pruneConfirmedLinks(){
         val dir=Files.createTempDirectory("prune").toFile()
         try{
-            val uri="trojan://pw@host:443"
+            val uri="hy2://pw@host:443"
             ProxyProfiles.save(dir,JSONObject().put("links",JSONArray().put(uri+"#label").put("sub+https://example.org")))
             val hash=java.security.MessageDigest.getInstance("SHA-256").digest(uri.toByteArray()).joinToString(""){"%02x".format(it)}
             java.io.File(dir,"removed-personal.json").writeText(JSONObject().put(hash,true).toString())
@@ -77,14 +92,35 @@ class ProxyProfilesTest {
             assertTrue(runCatching { ProxyProfiles.previewConfig(active) }.isFailure)
         } finally { dir.deleteRecursively() }
     }
+    @Test fun pathsAreExplicitAndProtocolSurvives() {
+        val dir=Files.createTempDirectory("routes").toFile()
+        try {
+            ProxyProfiles.save(dir, JSONObject().put("mode","vless"))
+            assertTrue(ProxyProfiles.outbound(dir,dir,"",false)!!.getBoolean("assist_tls"))
+            ProxyProfiles.selectConnection(dir,"standalone")
+            assertNull(ProxyProfiles.outbound(dir,dir,"",true))
+            ProxyProfiles.save(dir,ProxyProfiles.load(dir).put("connection","assisted"))
+            assertEquals("vpn",ProxyProfiles.connection(ProxyProfiles.load(dir)))
+            assertEquals("VPN(+Anti-DPI)",ProxyProfiles.typeLabel("vpn"))
+            val assisted=ProxyProfiles.outbound(dir,dir,"",false)!!
+            assertTrue(assisted.getBoolean("assist_tls"))
+            assertFalse(assisted.has("connection"))
+            assertEquals("vless",assisted.getString("mode"))
+            ProxyProfiles.selectConnection(dir,"vpn")
+            assertTrue(ProxyProfiles.outbound(dir,dir,"",false)!!.getBoolean("assist_tls"))
+            assertTrue(runCatching{ProxyProfiles.selectConnection(dir,"unknown")}.isFailure)
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun defaultsAndTor() {
         val tmp=Files.createTempDirectory("profile").toFile()
         try {
             val out=ProxyProfiles.outbound(tmp,tmp,"de",true)!!
             assertEquals("auto",out.getString("mode"))
-            ProxyProfiles.save(tmp,JSONObject("""{"mode":"mixed","rules":["pin:tor"]}"""))
+            java.io.File(tmp,"profiles.json").writeText("""{"mode":"vmess","rules":["pin:0123456789abcdef"],"links":["trojan://a@host:443","hy2://pw@host:443"]}""")
             val migrated=ProxyProfiles.outbound(tmp,tmp,"",false)!!
             assertEquals("auto",migrated.getString("mode"))
+            assertEquals("hy2://pw@host:443",migrated.getJSONArray("links").getString(0))
             assertEquals(0,migrated.getJSONArray("rules").length())
             assertEquals("DE",out.getString("country"))
             ProxyProfiles.save(tmp,JSONObject().put("mode","tor"))
@@ -104,15 +140,16 @@ class ProxyProfilesTest {
         return ProxyProfiles.readZip(bytes.toByteArray().inputStream())
     }
     @Test fun importMerge(){
-        assertEquals(listOf("socks5://host:90"),read("socks5://host:90",2))
+        assertEquals(listOf("hy2://a@host:443"),read("socks5://host:90\nhy2://a@host:443",2))
+        assertTrue(runCatching{read("socks5://host:90")}.isFailure)
         assertTrue(runCatching{read("sub+https://host")}.isFailure)
     }
     @Test fun twentyThousandUniqueServersSurviveReimport(){
         val tmp = Files.createTempDirectory("large-import").toFile()
         try {
-            val privateLink = "trojan://personal@private.invalid:443"
+            val privateLink = "hy2://personal@private.invalid:443"
             ProxyProfiles.update(tmp, "links", JSONArray().put(privateLink))
-            val links = (1..20000).map { "trojan://fixture$it@public.invalid:443" }
+            val links = (1..20000).map { "hy2://fixture$it@public.invalid:443" }
             val decoded = read(links.joinToString("\n"), 2)
             assertEquals(links, decoded)
             assertEquals(20000, ProxyProfiles.mergeImported(tmp, decoded))
@@ -125,15 +162,15 @@ class ProxyProfilesTest {
         }
     }
     @Test fun largeArchive(){
-        val line="trojan://"+"x".repeat(8170)+"@host:443"
+        val line="hy2://"+"x".repeat(8170)+"@host:443"
         assertEquals(listOf(line),read(line,4100))
         assertTrue(runCatching{read(line,8200)}.isFailure)
     }
     @Test fun countryProtocolsFollowCore(){
-        fun filtered(mode:String)=listOf("tor","vless","trojan","http","socks").filter{ProxyProfiles.accepts(mode,it)}
-        assertEquals(listOf("tor","vless","trojan"),filtered("mixed"))
-        assertEquals(listOf("vless","trojan"),filtered("auto"))
-        assertEquals(listOf("trojan","http","socks"),filtered("proxy"))
+        val allowed=listOf("vless","hysteria2","shadowsocks")
+        val all=allowed+listOf("tor","vmess","trojan","tuic","http","socks")
+        for(mode in listOf("auto","manual"))assertEquals(allowed,all.filter{ProxyProfiles.accepts(mode,it)})
+        assertEquals(listOf("tor"),all.filter{ProxyProfiles.accepts("tor",it)})
     }
     @Test fun badSettings(){
         val tmp=Files.createTempDirectory("tmp").toFile()
@@ -146,7 +183,7 @@ class ProxyProfilesTest {
         try{
             val valid=JSONObject().put("links",JSONArray().put("sub+https://example.org/list"))
                 .put("rules",JSONArray().put("pin:tor").put("favorite:0123456789abcdef"))
-                .put("imported",JSONArray().put("trojan://pw@example.org:443")).put("interval",15)
+                .put("imported",JSONArray().put("hy2://pw@example.org:443")).put("interval",15)
             ProxyProfiles.save(tmp,valid)
             for((key,value) in listOf("rules" to JSONArray().put("pin:any"),"interval" to 5.5,
                 "imported" to JSONArray().put("sub+https://example.org/list"),

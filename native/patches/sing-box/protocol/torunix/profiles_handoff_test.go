@@ -11,7 +11,7 @@ import (
 )
 
 func TestVPNPreviewHandoff(t *testing.T) {
-	const profile = "trojan://test-credential@one.invalid:443"
+	const profile = "hy2://test-credential@one.invalid:443"
 	const subscription = "https://private.invalid/secret"
 	t.Run("single use and fresh verification", func(t *testing.T) {
 		dir := t.TempDir()
@@ -21,6 +21,7 @@ func TestVPNPreviewHandoff(t *testing.T) {
 			preview := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Preview: true, Watch: true}}
 			start := time.Now()
 			for _, link := range feeds {
+				preview.feedDates.Store(idOf(link), start)
 				preview.offerFeed(link, []string{profile}, start)
 			}
 			time.Sleep(8 * time.Second)
@@ -79,6 +80,7 @@ func TestVPNPreviewHandoff(t *testing.T) {
 			if _, err := os.Stat(preview.feedPath(subscription)); !os.IsNotExist(err) {
 				t.Fatal("saved personal subscription")
 			}
+			preview.feedDates.Store(idOf(feeds[0]), time.Now())
 			preview.offerFeed(feeds[0], []string{profile}, time.Now().Add(-tc.age))
 			out := &rejectedFeedOutbound{}
 			g := &profiles{cfg: ProfileOptions{Dir: dir, Mode: "auto", Links: preview.cfg.Links}, direct: out}

@@ -81,7 +81,7 @@ func TestVPNPreviewIncrementalFeeds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		g := &profiles{cfg: ProfileOptions{Mode: "auto", Dir: dir, Preview: true, Watch: true, Links: []string{"trojan://secret@local.invalid:443"}}}
+		g := &profiles{cfg: ProfileOptions{Mode: "auto", Dir: dir, Preview: true, Watch: true, Links: []string{"hy2://secret@local.invalid:443"}}}
 		probe := func(_ context.Context, c *candidate) bool {
 			c.Country, c.MS, c.Score = "DE", 90, 90
 			return true
@@ -106,11 +106,11 @@ func TestVPNPreviewIncrementalFeeds(t *testing.T) {
 			}
 		}
 		check(true, 0, 0)
-		lists <- listResult{idOf(feeds[0]), []string{"trojan://pw@one.invalid:443", "trojan://pw@one.invalid:443"}}
+		lists <- listResult{idOf(feeds[0]), []string{"hy2://pw@one.invalid:443", "hy2://pw@one.invalid:443"}}
 		check(true, 1, 1)
-		lists <- listResult{idOf(feeds[1]), []string{"trojan://pw@one.invalid:443"}}
+		lists <- listResult{idOf(feeds[1]), []string{"hy2://pw@one.invalid:443"}}
 		check(true, 2, 1)
-		lists <- listResult{idOf(feeds[2]), []string{"trojan://pw@two.invalid:443"}}
+		lists <- listResult{idOf(feeds[2]), []string{"hy2://pw@two.invalid:443"}}
 		check(true, 3, 2)
 		close(lists)
 		check(false, 3, 2)

@@ -47,7 +47,7 @@ func TestVPNLimitedTransfer(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Dir: dir}, cooldown: map[string]time.Time{}}
-		a := &candidate{result: result{Protocol: "vmess", ID: "aaa", Limited: true, MS: 3878}, live: recoveryEndpoint{}}
+		a := &candidate{result: result{Protocol: "shadowsocks", ID: "aaa", Limited: true, MS: 3878}, live: recoveryEndpoint{}}
 		b := &candidate{result: result{Protocol: "vless", ID: "bbb", Limited: true, MS: 3255}, live: recoveryEndpoint{}}
 		g.selectRoute(a)
 		if !g.shouldSwitch(b, a) {
@@ -91,6 +91,49 @@ func TestVPNLimitedTransfer(t *testing.T) {
 		g.rescue(context.Background(), a, []*candidate{a, b}, test)
 		if g.active != b || checks != 2 {
 			t.Fatal("degraded route retained")
+		}
+	})
+}
+
+func TestVPNHandshakeBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		a, stopA := handshakeBudget(parent, 3*time.Second)
+		defer stopA()
+		b, stopB := handshakeBudget(parent, 3*time.Second)
+		defer stopB()
+		time.Sleep(2 * time.Second)
+		handshakeReady(a)
+		time.Sleep(2 * time.Second)
+		if a.Err() != nil || context.Cause(b) != context.DeadlineExceeded {
+			t.Fatal("deadlines leaked between requests")
+		}
+		time.Sleep(2 * time.Second)
+		if a.Err() != context.DeadlineExceeded {
+			t.Fatal("profile timeout lost")
+		}
+	})
+}
+
+func TestProxySetupReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		a, stop := handshakeBudget(ctx, 3*time.Second)
+		defer stop()
+		b, stopB := handshakeBudget(ctx, 3*time.Second)
+		defer stopB()
+		time.Sleep(2 * time.Second)
+		proxyReady(context.WithValue(a, slowDialKey{}, 1500*time.Millisecond), 2*time.Second)
+		proxyReady(b, 2*time.Second)
+		time.Sleep(2 * time.Second)
+		if a.Err() != nil || context.Cause(b) != context.DeadlineExceeded {
+			t.Fatal("wrong reserve")
+		}
+		time.Sleep(3 * time.Second)
+		if a.Err() != context.DeadlineExceeded {
+			t.Fatal("outer limit lost")
 		}
 	})
 }

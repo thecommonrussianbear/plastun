@@ -34,7 +34,7 @@ def main(binary):
                 time.sleep(3)
                 try:
                     route=json.loads((root/"route.json").read_text(encoding="utf-8"))
-                    if route.get("Protocol") not in {"vless","vmess","trojan","shadowsocks","hysteria2","tuic"}:
+                    if route.get("Protocol") not in {"vless","shadowsocks","hysteria2"}:
                         continue
                     if not ipaddress.ip_address(route["IP"]).is_global:
                         continue

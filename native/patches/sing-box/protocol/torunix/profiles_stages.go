@@ -16,6 +16,7 @@ import (
 // Callbacks can run after RoundTrip returns. Record only timings and stages,
 // never raw addresses, certificate subjects, redirects or remote error text.
 type requestTimes struct {
+	firstWrite, firstRead                   atomic.Int64
 	start                                   time.Time
 	tcpStart, tcpOK, dial, tls, sent, first atomic.Int64
 	status, size                            int
@@ -69,6 +70,8 @@ func (t *requestTimes) describe() string {
 	}
 	step("TCP", &t.tcpOK)
 	step("канал", &t.dial)
+	step("запись в канал", &t.firstWrite)
+	step("данные из канала", &t.firstRead)
 	version := "TLS"
 	if v := t.version.Load(); v != 0 {
 		version = tls.VersionName(uint16(v))
@@ -175,4 +178,26 @@ func setupError(err error) string {
 		}
 	}
 	return "ошибка инициализации протокола"
+}
+
+// DialEarlyConn may send the proxy request only when HTTPS starts.
+// Observe successful I/O at the tunnel boundary without copying any bytes.
+type probeIOConn struct {
+	net.Conn
+	times *requestTimes
+}
+
+func (c *probeIOConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.times.firstWrite.Load() == 0 {
+		c.times.stamp(&c.times.firstWrite)
+	}
+	return n, err
+}
+func (c *probeIOConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.times.firstRead.Load() == 0 {
+		c.times.stamp(&c.times.firstRead)
+	}
+	return n, err
 }

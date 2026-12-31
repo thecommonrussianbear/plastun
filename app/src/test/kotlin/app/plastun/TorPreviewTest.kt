@@ -114,16 +114,16 @@ class TorPreviewTest {
         assertEquals(listOf("auto","tor"),app.plastun.ui.connectionTypes(data,"de"))
         val allTor=app.plastun.ui.countryChoices(JSONObject(),"tor")
         assertTrue(allTor.size>100 && allTor.any{it.matches("Австр") && it.code=="au"})
-        val speeds=JSONObject("""{"AU":{"vless":45,"_speed:vless":950,"trojan":70,"_speed:trojan":2500},"DE":{"vless":10,"_speed:vless":1200}}""")
+        val speeds=JSONObject("""{"AU":{"vless":45,"_speed:vless":950,"hysteria2":70,"_speed:hysteria2":2500},"DE":{"vless":10,"_speed:vless":1200}}""")
         val fastest=app.plastun.ui.countryChoices(speeds,"auto")[1]
         assertEquals("au",fastest.code)
         assertEquals(2500L,fastest.speed)
         assertEquals(70L,fastest.latency)
         assertTrue(fastest.label().contains("Мбит/с"))
         assertEquals(listOf("","de"),app.plastun.ui.countryChoices(data,"vless").map{it.code})
-        assertEquals(listOf("mixed","tor"),app.plastun.ui.modeChoices(data,"au"))
-        assertEquals(listOf("mixed"),app.plastun.ui.modeChoices(JSONObject(),""))
-        for(protocol in listOf("tor","vless","trojan","shadowsocks","vmess","tuic","hysteria2","http","socks")){
+        assertEquals(listOf("tor"),app.plastun.ui.modeChoices(data,"au"))
+        assertEquals(emptyList<String>(),app.plastun.ui.modeChoices(JSONObject(),""))
+        for(protocol in listOf("tor","vless","hysteria2","shadowsocks")){
             val stats=JSONObject().put("AU",JSONObject().put(protocol,42))
             assertTrue(protocol in app.plastun.ui.modeChoices(stats,"au"))
             assertFalse(protocol in app.plastun.ui.modeChoices(stats,"de"))
@@ -141,7 +141,7 @@ class TorPreviewTest {
     @Test fun searchableLiveDirectory(){
         val data=JSONObject().put("DE",JSONObject().put("tor",4).put("http",2))
             .put("NL",JSONObject().put("vless",15))
-        val rows=app.plastun.ui.countryChoices(data,"mixed")
+        val rows=app.plastun.ui.countryChoices(data,"tor")
         assertEquals("",rows.first().code)
         assertEquals("de",rows[1].code)
         assertTrue(rows[1].matches("ГЕРМ"))

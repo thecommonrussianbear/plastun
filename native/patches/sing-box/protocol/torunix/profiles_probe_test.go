@@ -187,7 +187,7 @@ func TestVPNRetryAddress(t *testing.T) {
 	b := netip.MustParseAddr("2001:db8::1")
 	local := netip.MustParseAddr("127.0.0.1")
 	masked := netip.MustParseAddr("::ffff:192.0.2.1")
-	c := &candidate{raw: "trojan://secret@one.example:443", options: fields{"server": a.String()}}
+	c := &candidate{raw: "hy2://secret@one.example:443", options: fields{"server": a.String()}}
 	q := recheckQueue{{original: c}}
 	retry := q.take()
 	for _, ips := range [][]netip.Addr{{a, b}, {local, masked, b}, {b, a}} {
@@ -200,5 +200,94 @@ func TestVPNRetryAddress(t *testing.T) {
 	}
 	if retry.options["server"] != "one.example" || retry.options["tls"].(fields)["server_name"] != "one.example" {
 		t.Fatal("retry did not preserve DNS or SNI")
+	}
+}
+
+func TestRealityEarlyEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"early close", io.EOF, 4},
+		{"truncated handshake", io.ErrUnexpectedEOF, 4},
+		{"refused", syscall.ECONNREFUSED, 1},
+		{"timeout", context.DeadlineExceeded, 1},
+		{"certificate", x509.UnknownAuthorityError{}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			r := realityDialer{probeTestChannel{dial: func(ctx context.Context, n, a string) (net.Conn, error) {
+				calls++
+				return nil, tc.err
+			}}}
+			_, err := r.DialContext(context.Background(), "tcp", M.ParseSocksaddr("test.invalid:443"))
+			if calls != tc.want || err != tc.err {
+				t.Fatal(calls, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	r := realityDialer{probeTestChannel{dial: func(context.Context, string, string) (net.Conn, error) {
+		calls++
+		cancel()
+		return nil, io.EOF
+	}}}
+	if _, err := r.DialContext(ctx, "tcp", M.Socksaddr{}); err != context.Canceled || calls != 1 {
+		t.Fatal(calls, err)
+	}
+}
+
+func TestTunnelIOStages(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	times := &requestTimes{start: time.Now()}
+	c := &probeIOConn{Conn: a, times: times}
+	go func() {
+		var buf [4]byte
+		if _, err := io.ReadFull(b, buf[:]); err == nil {
+			b.Write(buf[:])
+		}
+		b.Close()
+	}()
+	c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c.Write([]byte("test")); err != nil || times.firstWrite.Load() == 0 || times.firstRead.Load() != 0 {
+		t.Fatal(err, times.describe())
+	}
+	var buf [4]byte
+	if _, err := io.ReadFull(c, buf[:]); err != nil || string(buf[:]) != "test" || times.firstRead.Load() == 0 {
+		t.Fatal(err, times.describe())
+	}
+	if strings.Contains(times.describe(), "test") {
+		t.Fatal("leaked payload")
+	}
+}
+
+func TestVPNTransportSelection(t *testing.T) {
+	for _, test := range []struct {
+		kind                                       string
+		enabled, worker, reality, detour, fragment bool
+	}{
+		{"vless", false, false, false, false, false},
+		{"vless", true, false, false, false, true},
+		{"vless", true, true, false, true, false},
+		{"vless", true, false, true, false, true},
+		{"vless", true, true, true, true, false},
+		{"hysteria2", true, false, false, false, false},
+		{"tuic", true, true, false, false, false},
+		{"shadowsocks", true, false, false, false, false},
+	} {
+		tls := fields{"enabled": true}
+		if test.reality {
+			tls["reality"] = fields{"enabled": true}
+		}
+		c := &candidate{result: result{Protocol: test.kind, Source: "starter", ServerFamily: "IPv4"}, options: fields{"tls": tls}}
+		(ProfileOptions{AssistTLS: test.enabled, Igareck: test.worker}).configureTransport(c)
+		if (c.options["detour"] == "igareck-tcp") != test.detour || (c.options["detour"] == "plastun-stream") != test.fragment {
+			t.Fatalf("unexpected transport %+v", test)
+		}
 	}
 }
