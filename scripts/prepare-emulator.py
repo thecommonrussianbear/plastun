@@ -1,6 +1,8 @@
 """Install CI emulator dependencies with bounded retries before starting tests."""
 
 import os
+import re
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -48,18 +50,56 @@ def install(root, manager, packages):
         time.sleep(10 * attempt)
 
 
+def resolve37(catalog):
+    # sdkmanager uses independent platform and image package identifiers.
+    packages = {line.split("|", 1)[0].strip() for line in catalog.splitlines()}
+    def level(pattern):
+        values = [m[1] for package in packages if (m := re.fullmatch(pattern, package))]
+        if not values:
+            raise ValueError("No stable API 37 package matching " + pattern)
+        return max(values, key=lambda v: tuple(map(int, v.split("."))))
+    return (level(r"platforms;android-(37(?:\.[0-9]+)?)"),
+            level(r"system-images;android-(37(?:\.[0-9]+)?);google_apis;x86_64"))
+
+
+def resolve_outputs(root, manager):
+    for attempt in range(3):
+        try:
+            catalog = subprocess.check_output([str(manager), "--list", "--channel=0"],
+                                              text=True, timeout=90)
+            platform, image = resolve37(catalog)
+            break
+        except (subprocess.SubprocessError, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(10)
+    print(f"Android 17 SDK platform {platform}, emulator image {image}")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        print(f"platform={platform}", file=out)
+        print(f"level={image}", file=out)
+        print(f"image={root}/system-images/android-{image}/google_apis/x86_64", file=out)
+
+
 def main():
     root = Path(os.environ["ANDROID_HOME"]).resolve()
     manager = root / "cmdline-tools/latest/bin/sdkmanager"
+    if sys.argv[1:] == ["--resolve37"]:
+        return resolve_outputs(root, manager)
+    platform, image = API, API
+    if API == "37":
+        platform = os.environ["PLASTUN_PLATFORM"]
+        image = os.environ["PLASTUN_IMAGE"]
+        if not all(re.fullmatch(r"37(?:\.[0-9]+)?", v) for v in (platform, image)):
+            raise ValueError("API 37 required")
     # Also prepare the packages installed by android-emulator-runner so its
     # own setup has no large downloads left. sdkmanager validates the archives.
     install(root, manager, {
         "platform-tools": ["adb"],
-        f"platforms;android-{API}": ["android.jar"],
+        f"platforms;android-{platform}": ["android.jar"],
         "build-tools;37.0.0": ["aapt2"],
         "emulator": ["emulator"],
     })
-    install(root, manager, {IMAGE: ["system.img", "ramdisk.img", "source.properties"]})
+    install(root, manager, {f"system-images;android-{image};google_apis;x86_64": ["system.img", "ramdisk.img", "source.properties"]})
 
 
 if __name__ == "__main__":

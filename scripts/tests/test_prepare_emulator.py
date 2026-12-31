@@ -71,3 +71,26 @@ class InstallationTests(unittest.TestCase):
         self.valid()
         (self.directory / "package.xml").write_text('<repository><localPackage path="other"/></repository>')
         self.assertFalse(sdk.installed(self.root, sdk.IMAGE, ["system.img"]))
+
+class Android17Tests(unittest.TestCase):
+    def test_independent_packages(self):
+        catalog = """platforms;android-37.0 | 1
+        platforms;android-37.2 | 2
+        platforms;android-38 | 1
+        system-images;android-37;google_apis;x86_64 | 4
+        system-images;android-37.2;google_apis;arm64-v8a | 2"""
+        self.assertEqual(sdk.resolve37(catalog), ("37.2", "37"))
+        self.assertEqual(sdk.resolve37(catalog.replace("37;google","37.0;google")), ("37.2", "37.0"))
+        with self.assertRaises(ValueError):
+            sdk.resolve37(catalog.replace("37;google","36;google"))
+        with self.assertRaises(ValueError):
+            sdk.resolve37(catalog.replace("platforms;android-37","platforms;android-36"))
+
+    def test_resolved_packages_are_installed(self):
+        import os
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, ANDROID_HOME=root,
+                PLASTUN_PLATFORM="37.2", PLASTUN_IMAGE="37.0"), patch.object(sdk, "API", "37"), \
+                patch.object(sdk, "install") as install:
+            sdk.main()
+            self.assertIn("platforms;android-37.2", install.call_args_list[0].args[2])
+            self.assertIn("system-images;android-37.0;google_apis;x86_64", install.call_args_list[1].args[2])

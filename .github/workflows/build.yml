@@ -1155,26 +1155,29 @@ jobs:
 
       - name: Resolve Android SDK path
         id: sdk-path
-        run: echo "image=${ANDROID_HOME:?}/system-images/android-37/google_apis/x86_64" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/prepare-emulator.py --resolve37
 
       - name: Restore Android system image
         id: emulator-image
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.sdk-path.outputs.image }}
-          key: android-image-${{ runner.os }}-37-google_apis-x86_64-v1
+          key: android-image-${{ runner.os }}-${{ steps.sdk-path.outputs.level }}-google_apis-x86_64-v2
 
       - name: Prepare emulator SDK with retries
         timeout-minutes: 15
-        run: |
-          PLASTUN_API=37 python3 scripts/prepare-emulator.py
+        env:
+          PLASTUN_API: '37'
+          PLASTUN_PLATFORM: ${{ steps.sdk-path.outputs.platform }}
+          PLASTUN_IMAGE: ${{ steps.sdk-path.outputs.level }}
+        run: python3 scripts/prepare-emulator.py
 
       - name: Save verified Android system image
         if: steps.emulator-image.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.sdk-path.outputs.image }}
-          key: android-image-${{ runner.os }}-37-google_apis-x86_64-v1
+          key: android-image-${{ runner.os }}-${{ steps.sdk-path.outputs.level }}-google_apis-x86_64-v2
 
       - name: Emulator test
         env:
@@ -1183,13 +1186,16 @@ jobs:
           PLASTUN_PUBLIC_TEST: ${{ inputs.public_test || inputs.publish }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 37
+          api-level: ${{ steps.sdk-path.outputs.platform }}
+          system-image-api-level: ${{ steps.sdk-path.outputs.level }}
           arch: x86_64
           target: google_apis
           force-avd-creation: false
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
+          script: |
+            test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 37
+            bash scripts/android-suite.sh e2e-apks/plastun-x86_64-debug.apk e2e-apks/probe.apk
 
       - name: Capture individual Android outcomes even after a failure
         id: device

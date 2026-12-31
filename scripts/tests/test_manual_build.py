@@ -118,7 +118,11 @@ class ManualBuildTests(unittest.TestCase):
         self.assertEqual(y.count("scripts/check-matrix.py"),2)
         self.assertEqual(y.count("scripts/check-bundle.py"),1)
         self.assertIn("api-level: 35",y)
-        self.assertIn("api-level: 37",y)
+        api37=y.split("  android37:\n")[1]
+        self.assertIn("api-level: ${{ steps.sdk-path.outputs.platform }}",api37)
+        self.assertIn("system-image-api-level: ${{ steps.sdk-path.outputs.level }}",api37)
+        self.assertIn("ro.build.version.sdk",api37)
+        self.assertIn("PLASTUN_API: '37'",api37)
         self.assertEqual(ci["EXPECTED"]["e2e"],ci["EXPECTED"]["android37"])
         self.assertIn("sha256sum --strict -c SHA256SUMS.release",y)
         self.jobs["android35"]["outputs"].update({"android_idle":"failure"})
