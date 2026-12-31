@@ -45,6 +45,8 @@ sed -e "s|/etc/plastun/|$base/|g" -e "s/^User=plastun$/User=$name/" \
     "$base/root/usr/lib/systemd/system/plastun-preview.service" > "$file"
 cat >> "$file" <<EOF
 PrivateNetwork=yes
+# The test service is started by systemd, outside the workflow environment.
+Environment=PYTHONFAULTHANDLER=1
 BindReadOnlyPaths=$base/root/usr/lib/plastun:/usr/lib/plastun
 BindReadOnlyPaths=$base/root/usr/share/plastun:/usr/share/plastun
 EOF

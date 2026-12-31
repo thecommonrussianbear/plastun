@@ -32,10 +32,12 @@ class StageDesktopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             stage_core(root, portable=True)
-            subprocess.run([sys.executable, "-c", r"""
-import curses, json, runpy
+            subprocess.run([sys.executable, "-X", "faulthandler", "-c", r"""
+import curses, faulthandler, json, runpy
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+# Dump all thread stacks before the parent times out, even if the UI hangs.
+faulthandler.dump_traceback_later(20, exit=True)
 client = runpy.run_path("plastun.py")
 app = client["Application"].__new__(client["Application"])
 app.config = Path("sources.json")
@@ -51,14 +53,22 @@ app.start = MagicMock()
 screen = MagicMock()
 screen.getmaxyx.return_value = (18, 50)
 screen.get_wch.side_effect = map(ord, "4i7\ni2\x1bq")
-with patch.object(curses, "has_colors", return_value=False):
+# Keep the real settings and sync paths. A short-lived UI test must not
+# exit while a daemon is opening an HTTPS connection to GitHub.
+with (patch.dict(client["resources"].DEFAULTS, automatic_updates=False),
+      patch.object(client["settings_ui"].Profiles, "check") as update_check,
+      patch.object(curses, "has_colors", return_value=False),
+      patch.object(curses, "curs_set"),
+      patch.object(curses, "mousemask", create=True)):
     client["interface"](screen, app)
+update_check.assert_not_called()
 assert app.pin.interval_seconds == 420
 assert app.pin.current == "AB"*20 and app.tick.call_count >= 8
 assert json.loads(app.config.read_text()) == {"exit_probe_interval_minutes":7}
 app.stop.assert_not_called()
 app.start.assert_not_called()
-"""], cwd=root, check=True)
+faulthandler.cancel_dump_traceback_later()
+"""], cwd=root, check=True, timeout=30)
 
     def test_windows_sing_box_config_argument_is_relative(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Thread
 from unittest.mock import MagicMock, patch
 
 import plastun_logs as logs
@@ -271,6 +272,33 @@ class LogTests(unittest.TestCase):
             self.assertIn(expected, details)
         for secret in ("SECRET", "secret", "example", "localhost", "https://", "192.0.2."):
             self.assertNotIn(secret, details)
+
+    def test_automatic_release_check_at_startup_and_next_day(self):
+        view = settings_ui.Profiles(self.root / "sing-box", self.profiles, portable_data=self.root)
+        self.addCleanup(view.close)
+        config = self.root / "sources.json"
+        workers = []
+
+        def track_worker(*args, **kwargs):
+            worker = Thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        # Exercise the default policy and real background worker without network
+        # access. Finish each worker before advancing the clock or removing mocks.
+        with (patch.object(settings_ui, "check_release", return_value="") as check,
+              patch("threading.Thread", side_effect=track_worker),
+              patch("time.monotonic") as clock):
+            for elapsed, expected in ((0, 1), (1, 1), (86399, 1), (86400, 2)):
+                clock.return_value = 100 + elapsed
+                view.sync(config, active=True)
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+                self.assertEqual(len(workers), expected)
+                self.assertEqual(check.call_count, expected)
+                check.assert_called_with(self.profiles, manual=False)
+                self.assertFalse(view.checking)
 
     def test_release_trace_reports_validated_versions_and_safe_error_categories(self):
         with patch("http.client.HTTPSConnection") as connection, patch.object(settings_ui, "APP_VERSION", "1.2.3"):

@@ -46,6 +46,10 @@ on:
 permissions:
   contents: read
 
+# Applies to both Build and Full Test, including Python child processes.
+env:
+  PYTHONFAULTHANDLER: "1"
+
 concurrency:
   # Reserve the version selection and publication together, across both workflows and refs.
   group: ${{ inputs.publish && 'plastun-release' || format('plastun-{0}-{1}', github.workflow, github.ref) }}
@@ -84,6 +88,10 @@ jobs:
           if-no-files-found: error
       - name: Check shared policy and desktop packaging
         run: |
+          python3 - <<'PY'
+          import faulthandler, platform, ssl
+          print(f"Python {platform.python_version()} · {ssl.OPENSSL_VERSION} · faulthandler={faulthandler.is_enabled()}")
+          PY
           python3 scripts/shared-policy.py --check
           git ls-files -z -- '*.sh' | xargs -0 -n1 bash -n
           python3 -m compileall -q debian portable scripts appimage windows
@@ -741,13 +749,13 @@ jobs:
           path: input
       - name: Exercise installed preview unit in a private network namespace
         id: service_restart
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash scripts/check-systemd.sh input/*.deb
+        run: sudo env PYTHONFAULTHANDLER=1 GITHUB_ACTIONS="$GITHUB_ACTIONS" bash scripts/check-systemd.sh input/*.deb
 
       - run: dpkg-deb -x input/*.deb cold-root
       - name: Linux TUN traffic, forced termination and restart
         id: tun_restart
         timeout-minutes: 4
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" python3 scripts/check-tun-restart.py cold-root/usr/lib/plastun/sing-box
+        run: sudo env PYTHONFAULTHANDLER=1 GITHUB_ACTIONS="$GITHUB_ACTIONS" python3 scripts/check-tun-restart.py cold-root/usr/lib/plastun/sing-box
       - name: Linux first VPN and separate Tor HTTPS
         id: normal
         if: inputs.full && (inputs.public_test || inputs.publish)
@@ -755,7 +763,7 @@ jobs:
         timeout-minutes: 12
         run: |
           # Match the packaged Tor ABI and isolate the TUN from the Actions host.
-          docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
+          docker run --rm -e PYTHONFAULTHANDLER --cap-add=NET_ADMIN --device=/dev/net/tun \
             -v "$PWD:/work:ro" -w /work -v "$GITHUB_OUTPUT:/result" -e GITHUB_OUTPUT=/result \
             debian:13 bash -ec '
               apt-get update -qq
@@ -769,7 +777,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         run: |
-          sudo env GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 scripts/cold-start.py cold-root/usr/lib/plastun/sing-box cold-root/usr/share/plastun
+          sudo env PYTHONFAULTHANDLER=1 GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 scripts/cold-start.py cold-root/usr/lib/plastun/sing-box cold-root/usr/share/plastun
 
   linux-packages:
     outputs:
@@ -795,7 +803,7 @@ jobs:
       - name: Install RPM and Flatpak
         if: inputs.full
         run: |
-          docker run --rm -v "$PWD/dist:/packages:ro" fedora:43 bash -ec 'dnf install -y /packages/*.rpm && plastun --check'
+          docker run --rm -e PYTHONFAULTHANDLER -v "$PWD/dist:/packages:ro" fedora:43 bash -ec 'dnf install -y /packages/*.rpm && plastun --check'
           export FLATPAK_USER_DIR="$RUNNER_TEMP/plastun-flatpak"
           flatpak install --user --noninteractive --no-deps --bundle dist/*.flatpak
           flatpak info --user --show-location app.plastun.Client
