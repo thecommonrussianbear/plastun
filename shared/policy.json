@@ -4,8 +4,7 @@
     "tor": "Tor",
     "manual": "Вручную",
     "vless": "VLESS",
-    "hysteria2": "Hysteria2",
-    "shadowsocks": "Shadowsocks"
+    "hysteria2": "Hysteria2"
   },
   "strategy_labels": {
     "auto": "Авто",

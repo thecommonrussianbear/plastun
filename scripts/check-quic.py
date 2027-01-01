@@ -30,27 +30,38 @@ def check(binary,tmp,proto,transport=None,check_only=False,seconds=0):
     credentials={"password":secrets.token_hex(16)}
     if proto=="vless":
         credentials={"uuid":str(uuid.uuid4())}
-    if proto=="shadowsocks":
-        credentials["method"]="aes-256-gcm"
-        server.update(credentials)
-    else:
-        server["users"]=[credentials]
+    server["users"]=[credentials]
     client.update(credentials)
-    if proto not in ("socks","http","shadowsocks"):
+    if proto not in ("socks","http"):
         alpn="h3" if quic else "h2" if transport in ("grpc","http") else "http/1.1"
         common={"enabled":True,"alpn":[alpn]}
         server["tls"]=dict(**common,certificate_path="cert.pem",key_path="key.pem")
         client["tls"]=dict(**common,server_name="localhost",certificate_path="cert.pem")
-    if transport:
+    if transport and not quic:
         tr={"type":transport}
         if transport=="grpc":tr["service_name"]="test"
         else:tr["path"]="/test"
         if transport=="httpupgrade":tr["host"]="localhost"
         if transport=="http":tr["host"]=["localhost"]
         server["transport"]=client["transport"]=tr
+    if quic:
+        client.update(detour="plastun-stream",initial_packet_size=1200)
     config={"inbounds":[server,dict(type="socks",tag="entry",listen="127.0.0.1",listen_port=local)],
-        "outbounds":[client,dict(type="direct",tag="direct")],
+        "outbounds":[client,dict(type="direct",tag="direct"),dict(type="plastun-stream",tag="plastun-stream")],
         "route":{"rules":[{"inbound":"server","outbound":"direct"}],"final":"client"}}
+    if quic and transport=="standalone":
+        # Send the client's real QUIC handshake through a local UDP forwarder.
+        with listen(socket.SOCK_DGRAM) as relay:
+            port=relay.getsockname()[1]
+        client.pop("detour")
+        client["server_port"]=port
+        config["outbounds"][-1]["standalone"]=True
+        config["inbounds"].append(dict(type="direct",tag="relay",network="udp",
+            listen="127.0.0.1",listen_port=port,override_address="127.0.0.1",override_port=remote))
+        config["route"]["rules"].extend([
+            dict(inbound="relay",action="sniff"),
+            dict(inbound="relay",network="udp",protocol="quic",udp_connect=True,outbound="plastun-stream"),
+            dict(inbound="relay",action="reject")])
     (tmp/"test.json").write_text(json.dumps(config))
     if check_only:
         subprocess.run([binary,"check","-c","test.json"],cwd=tmp,check=True,timeout=15)
@@ -129,9 +140,10 @@ if __name__=="__main__":
         if "--soak" in sys.argv:
             minutes=int(sys.argv[sys.argv.index("--soak")+1])
             if minutes not in (1,15,60,180):raise ValueError("Invalid duration")
-            check(str(Path(sys.argv[1]).resolve()),Path(name),"shadowsocks",seconds=minutes*60)
+            check(str(Path(sys.argv[1]).resolve()),Path(name),"vless",seconds=minutes*60)
             sys.exit(0)
-        cases=[(p,None) for p in ("hysteria2","shadowsocks")]
+        cases=[("hysteria2",None)]
+        cases.append(("hysteria2","standalone"))
         cases.extend((p,t) for p in ("vless",)
                      for t in (None,"ws","httpupgrade","http","grpc"))
         failed=[]

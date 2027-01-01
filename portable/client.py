@@ -302,7 +302,7 @@ class Application:
                 if os.getenv("PLASTUN_PACKAGE")!="flatpak":self.proxy.enable(PORT)
             self.progress, self.index, self.generation = 0, 0, 0
             self.since = self.connected_at = time.monotonic()
-            self.message = "Подключение Tor…" if self.checks.tor_enabled else "Подключение VPN…"
+            self.message = "Запуск Anti-DPI…" if resources.standalone(self.checks.policy) else "Подключение Tor…" if self.checks.tor_enabled else "Подключение VPN…"
         except Exception:
             self.stop()
             raise
@@ -454,8 +454,9 @@ class Application:
             self.schedule_restart()
             return
         if not getattr(self.checks,"tor_enabled",True):
-            self.exit_label=resources.profile_status(DATA/"state"/"profiles")
-            self.progress=100 if " | IP " in self.exit_label else 0
+            dpi=resources.standalone(self.checks.policy)
+            self.exit_label=resources.ANTI_STATUS if dpi else resources.profile_status(DATA/"state"/"profiles")
+            self.progress=100 if dpi or " | IP " in self.exit_label else 0
             if now>=self.next_update and not self.updater:
                 self.background_update()
                 self.next_update=now+900
@@ -470,7 +471,7 @@ class Application:
                                  and not self.checks.activating and (not self.pin.fixed or self.pin.current != core.PENDING)),
                             (self.generation, self.exit_worker, self.pin.current), self.checks.profile, self.pin):
             self.message = "Выбран более быстрый маршрут Tor для новых соединений"
-        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current, self.routes.active) if ready and not resources.profile_options(self.checks.policy,DATA/"state"/"profiles") and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
+        self.exit_label = self.exit_monitor.tick((self.checks.epoch, self.exit_worker, self.pin.current, self.routes.active) if ready and not resources.uses_vpn(self.checks.policy) and (not self.pin.fixed or self.pin.current != core.PENDING) else None, now)
         if self.checks.resumed:
             self.next_update = now
         if not unhealthy and now >= self.next_update and self.updater is None:
@@ -569,8 +570,9 @@ def terminal(screen, app,profiles):
         elif page is None or page.mode != app.mode:
             page = settings_ui.SettingsPage(app.config, app.mode, app.set_probe_option)
         profiles.sync(app.config,bool(app.children))
-        effective=getattr(getattr(app,"checks",None),"policy",profiles.policy) if app.children else profiles.policy
-        using=resources.profile_options(effective,profiles.folder)
+        checks_state = getattr(app, "checks", None) if app.children else None
+        effective = getattr(checks_state, "policy", profiles.policy)
+        using=resources.uses_vpn(effective)
         height, width = screen.getmaxyx()
         screen.erase()
 
@@ -585,7 +587,7 @@ def terminal(screen, app,profiles):
         put(1, "PLASTUN   /   " + ("WINDOWS 11" if WINDOWS else "LINUX"), colors[0])
         column = 2
         for index, name in enumerate(TABS):
-            title = name if width >= 64 else name[:4]
+            title = name if width >= 68 else name[:4]
             label = f"[{index + 1} {title}]" if index == tab else f" {index + 1} {title} "
             put(3, label, selected if index == tab else colors[1], col=column)
             column += len(label) + 1
@@ -593,15 +595,20 @@ def terminal(screen, app,profiles):
         if height < 18 or width < 50:
             put(6, "Увеличьте терминал до 50 × 18")
         elif tab == 0:
-            route=resources.profile_status(profiles.folder) if using and app.children else ""
+            route = ""
+            if using and app.children:
+                route = resources.profile_status(profiles.folder) if getattr(checks_state,"tor_enabled",True) else app.exit_label
             ready=" | IP " in route if using else app.progress>=100
             status="○ Отключено"
             if app.children:status="● Подключено" if ready else "Подключение…"
             if route.startswith("Восстановление соединения"):status="Восстановление соединения"
             system="Системный прокси" if app.mode=="proxy" else "VPN / TUN"
             put(6,status+"   "+system,colors[2] if app.children and ready else colors[0])
-            if using:
-                put(8,resources.type_label(using["mode"])+" · "+(using["country"].upper() or "Авто"))
+            if resources.standalone(effective):
+                put(8,resources.ANTI_STATUS)
+                line=""
+            elif using:
+                put(8,resources.type_label(effective["profile_mode"])+" · "+(effective.get("exit_country","").upper() or "Авто"))
                 line=route
                 if not app.children and effective.get("preview_enabled",True):
                     line=resources.profile_progress(profiles.folder,True).removeprefix(" · ")
@@ -624,7 +631,7 @@ def terminal(screen, app,profiles):
                 if app.exit_status:
                     for i in range(2):
                         put(11+i,app.exit_status[i*(width-4):(i+1)*(width-4)])
-                else:
+                elif not resources.standalone(effective):
                     put(11,settings_ui.route_summary(effective))
             put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
         elif tab == 1:
@@ -649,7 +656,7 @@ def terminal(screen, app,profiles):
             title = "Проверки VPN" if checks else "Обновления" if tab == 4 else "Журнал"
             put(5, title + " · последние 12 часов", colors[0])
             count = max(1, height - 10)
-            visible = settings_ui.wrap_updates(tuple(lines), width) if tab == 4 else lines
+            visible = settings_ui.wrap_updates(tuple(lines), width)
             offset = min(offset, max(0, len(visible) - count))
             end = len(visible) - offset
             for index, line in enumerate(visible[max(0, end - count):end]):
@@ -658,7 +665,7 @@ def terminal(screen, app,profiles):
             page.draw(screen, 5, height-3, colors[0], selected)
         if tab != 3:
             put(height - 4, profiles.message or app.message, colors[0])
-            hint=(settings_ui.network_keys(bool(app.children),width-4) if tab==0 else
+            hint=(settings_ui.network_keys(bool(app.children),width-4,resources.standalone(effective)) if tab==0 else
                   "U Скачать · E Зеркала · M Режим" if tab==1 else "↑/↓ Листать · End В конец")
             if tab == 4:
                 hint = ("K Обновления" if checks else "K Проверки VPN") + " · " + hint
@@ -697,6 +704,7 @@ def terminal(screen, app,profiles):
                     app.restart_count = 0
                     app.start()
             elif tab == 0 and key in (ord("n"), ord("N")):
+                if resources.standalone(effective):continue
                 if using and app.children:(profiles.folder/"next").touch()
                 else:app.change_exit()
             elif key in (ord("m"), ord("M")):
@@ -732,7 +740,7 @@ def main():
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--scheduled", nargs="?", const="", default=None, metavar="SOCKS")
     parser.add_argument("--recover-resources", nargs="?", const="", default=None, metavar="SOCKS")
-    for flag in ("--proxy-guard","--gui","--tray","--terminal","--check-update"):
+    for flag in ("--proxy-guard","--check-update"):
         parser.add_argument(flag,action="store_true")
     args = parser.parse_args()
     if args.check_update:
@@ -797,10 +805,7 @@ def main():
                     raise SystemExit(0)
                 signal.signal(signal.SIGTERM, terminate)
             locale.setlocale(locale.LC_ALL, "")
-            if args.gui or args.tray or WINDOWS and not args.terminal:
-                import dashboard
-                dashboard.run(app,DATA/"state"/"profiles",Path(native("sing-box")),args.tray)
-            else:curses.wrapper(interface, app)
+            curses.wrapper(interface, app)
         finally:
             app.close()
 

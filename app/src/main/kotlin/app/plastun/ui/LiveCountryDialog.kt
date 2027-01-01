@@ -3,6 +3,10 @@ package app.plastun.ui
 import android.app.AlertDialog
 import android.content.Context
 import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import android.text.SpannableString
+import android.text.style.RelativeSizeSpan
 import android.text.Editable
 import android.text.TextWatcher
 import android.widget.ArrayAdapter
@@ -63,15 +67,20 @@ internal fun countryChoices(stats:JSONObject,mode:String):List<CountryChoice> {
         }
         val best=protocols.first()
         val speed=data.optLong("_speed:"+best)
-        val rate=if(speed>0)String.format(locale,"%.2f Мбит/с · ",speed/1000.0) else ""
-        val detail="\n"+rate+protocols.joinToString(" · "){it.removePrefix("_manual:").uppercase()+" "+data.getLong(it)+" мс"}
+        val detail=protocols.joinToString("\n",prefix="\n"){key->
+            val kbps=data.optLong("_speed:$key")
+            val rate=if(kbps>0)String.format(locale," · %.2f Мбит/с",kbps/1000.0) else ""
+            key.removePrefix("_manual:").uppercase()+" "+data.getLong(key)+" мс"+rate
+        }
         CountryChoice(code,name,detail,data.getLong(best),speed)
     }
     return listOf(CountryChoice("","Авто","",0L))+rows.sortedWith(compareByDescending<CountryChoice>{it.speed}.thenBy{it.latency}.thenBy{it.name})
 }
 
-internal fun connectionTypes(stats:JSONObject,country:String):List<String> =
-    if(country.isBlank() || "auto" in modeChoices(stats,country))listOf("auto","tor") else listOf("tor")
+internal fun vpnProtocolChoices(stats: JSONObject, country: String): List<String> {
+    val measured = modeChoices(stats, country).filterNot { it == "tor" }
+    return if (country.isBlank() && "auto" !in measured) listOf("auto") + measured else measured
+}
 
 internal fun includeLiveVpn(stats: JSONObject, route: JSONObject) {
     val code = route.optString("Country").uppercase()
@@ -88,14 +97,35 @@ internal fun includeLiveVpn(stats: JSONObject, route: JSONObject) {
     }
 }
 
+internal class RouteAdapter(context: Context): ArrayAdapter<String>(context,android.R.layout.simple_list_item_1){
+    override fun getView(position:Int,convertView:View?,parent:ViewGroup):View {
+        val row=super.getView(position,convertView,parent) as TextView
+        val label=getItem(position).orEmpty()
+        val start=label.indexOf('\n')
+        val pad=(10*context.resources.displayMetrics.density).toInt()
+        row.setPaddingRelative(2*pad,pad,2*pad,pad)
+        row.setSingleLine(false)
+        row.layoutParams?.height=ViewGroup.LayoutParams.WRAP_CONTENT
+        row.ellipsize=null
+        row.setBackgroundColor(if(position%2==0) 0 else
+            (row.currentTextColor and 0x00ffffff) or 0x10000000)
+        if(start>=0)row.text=SpannableString(label).apply {
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,start,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(RelativeSizeSpan(0.76f),start+1,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return row
+    }
+}
+
 internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,mode:String,
-                           strict:Boolean,typesFor:String?=null,advanced:Boolean=false,live:()->Boolean={false},select:(String)->Unit) {
+                           strict:Boolean,typesFor:String?=null,live:()->Boolean={false},select:(String)->Unit) {
     val search=EditText(context).apply {
         hint="Название или код страны"
         if(typesFor!=null)visibility=View.GONE
         setSingleLine(true)
     }
-    val adapter=ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
+    val adapter = if (typesFor == null) RouteAdapter(context)
+        else ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
     var all=emptyList<CountryChoice>()
     var visible=all
     fun draw(){
@@ -113,7 +143,7 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
         override fun afterTextChanged(s:Editable?){}
     })
     val dialog=AlertDialog.Builder(context).apply {
-        if(typesFor==null)setCustomTitle(search) else setTitle("Тип подключения")
+        if(typesFor==null)setCustomTitle(search) else setTitle("Протокол VPN")
     }
         .setAdapter(adapter){_,i->visible.getOrNull(i)?.let{select(it.code)}}
         .setNegativeButton("Отмена",null).show()
@@ -146,15 +176,13 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
                 if(!strict)TorPreview.merge(folder,stats)
                 if(connected)runCatching{includeLiveVpn(stats,JSONObject(route.readText()))}
                 if(typesFor==null)countryChoices(stats,mode)
-                else if(advanced){
-                    val choices=modeChoices(stats,typesFor).filter{it!="tor"}
-                    (if(typesFor.isBlank())(listOf("auto")+choices).distinct() else choices)
-                        .map{CountryChoice(it,ProxyProfiles.protocolLabel(it),"",0L)}
-                } else connectionTypes(stats,typesFor).map{CountryChoice(it,ProxyProfiles.typeLabel(it),"",0L)}
+                else vpnProtocolChoices(stats,typesFor).map {
+                    CountryChoice(it,ProxyProfiles.protocolLabel(it),"",0L)
+                }
             }
             if(rows!=null && dialog.isShowing){
                 all=rows
-                if(typesFor!=null)dialog.setTitle(if(rows.isEmpty())"Сначала выберите страну «Авто»" else if(advanced)"Протокол VPN" else "Тип подключения")
+                if(typesFor!=null)dialog.setTitle(if(rows.isEmpty())"Сначала выберите страну «Авто»" else "Протокол VPN")
                 draw()
             }
             if(strict)break

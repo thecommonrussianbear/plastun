@@ -25,12 +25,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -175,13 +177,17 @@ private fun TabBar(current: Tab, onSelect: (Tab) -> Unit) {
                 Modifier
                     .weight(1f)
                     .background(if (selected) Px.Green else Px.Bg)
-                    .clickable { onSelect(t) }
-                    .padding(vertical = 16.dp),
+                    .selectable(selected, role = Role.Tab) { onSelect(t) }
+                    .heightIn(min = 48.dp)
+                    .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     t.label,
-                    style = MaterialTheme.typography.titleSmall.copy(
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.SansSerif,
                         color = if (selected) Px.Bg else Px.Text,
                     ),
                 )
@@ -258,7 +264,7 @@ private fun CountryPreview() {
                     val snapshot = options.snapshot()
                     if (snapshot.strictPrivacy || cancelled.get()) return@launch
                     val extra = ProxyProfiles.outbound(paths.settings, folder, snapshot.exitCountry, true) ?: return@launch
-                    if (extra.optString("mode") in setOf("auto","vless") && extra.optString("strategy") != "private") {
+                    if (ProxyProfiles.usesStarter(extra)) {
                         BundledResources.install(context.applicationContext, paths)
                         if(cancelled.get())return@launch
                         extra.put("starter",paths.resource(BundledResources.WHITELIST_VLESS).absolutePath)
@@ -294,8 +300,11 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
     val paths=remember{Paths(context)}
     val folder=remember{File(paths.singBox,"profiles")}
     val strict=remember { options.strictPrivacy }
-    var mode by remember {mutableStateOf(runCatching{if(strict)"tor" else ProxyProfiles.load(paths.settings).optString("mode","auto")}.getOrDefault("tor"))}
-    var path by remember { mutableStateOf(if(strict) "tor" else runCatching { ProxyProfiles.connection(ProxyProfiles.load(paths.settings)) }.getOrDefault("vpn")) }
+    val initialProfile = remember(paths,strict) {
+        if (strict) null else runCatching { ProxyProfiles.load(paths.settings) }.getOrNull()
+    }
+    var mode by remember { mutableStateOf(initialProfile?.optString("mode","auto") ?: "tor") }
+    var path by remember { mutableStateOf(initialProfile?.let { ProxyProfiles.connection(it) } ?: "tor") }
     val standalone=path=="standalone"
     var selectedCountry by remember {mutableStateOf(options.exitCountry)}
     val activeMode=if(status.phase.active)status.profileMode else if(path=="vpn") mode else path
@@ -339,6 +348,18 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
         val reconnecting by Reconnector.busy.collectAsState()
         PixelPanel("СТАТУС", accent = if (status.phase == CorePhase.FAILED) Px.Red else Px.GreenDim) {
             Text(view.title, style = MaterialTheme.typography.titleMedium)
+            when (view.action) {
+                StatusView.Action.CONNECT ->
+                    PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
+                StatusView.Action.NONE ->
+                    PixelButton(view.actionLabel, {}, Modifier.fillMaxWidth(), enabled = false)
+                StatusView.Action.STOP -> PixelButton(
+                    view.actionLabel,
+                    { CoreService.stop(context, "app button") },
+                    Modifier.fillMaxWidth(),
+                    kind = PixelButtonKind.DANGER,
+                )
+            }
             when {
                 status.phase.active -> {
                     Text(ProxyProfiles.typeLabel(activeMode)+" "+status.traffic, style = MaterialTheme.typography.titleSmall)
@@ -356,12 +377,12 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
                     "! ${status.error.orEmpty()}",
                     style = MaterialTheme.typography.bodyMedium.copy(color = Px.Red),
                 )
-                status.phase == CorePhase.STOPPING -> Text("> останавливаю tor и sing-box", style = MaterialTheme.typography.bodySmall)
-                else -> Text("> туннель выключен", style = MaterialTheme.typography.bodySmall)
+                status.phase == CorePhase.STOPPING -> Text("Отключение…", style = MaterialTheme.typography.bodySmall)
+                else -> Unit
             }
             if (status.phase.active && !remember(status.phase) { Battery.isUnrestricted(context) }) {
                 Text(
-                    "! Android может усыпить VPN: НАСТР → РАБОТА В ФОНЕ → «Разрешить»",
+                    "! Android может усыпить VPN: НАСТР → СИСТЕМА И СВЕДЕНИЯ → РАБОТА В ФОНЕ → «Разрешить»",
                     style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
                 )
             }
@@ -376,7 +397,7 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
             }
         }
 
-        val liveVpn = androidx.compose.runtime.rememberUpdatedState(status.connected && activeMode != "tor")
+        val liveVpn = androidx.compose.runtime.rememberUpdatedState(status.connected && activeMode != "tor" && activeMode != "standalone")
         val countryScope=androidx.compose.runtime.rememberCoroutineScope()
         if(!standalone) PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
             showRouteChoices(context,countryScope,folder,mode,strict,live={liveVpn.value}){code->
@@ -389,9 +410,8 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
         PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(path), {
             val choices=listOf("tor","standalone","vpn")
             fun choose(choice:String) {
-                if(saveOption(context){ ProxyProfiles.selectConnection(paths.settings,choice) }) {
+                if(saveOption(context){ mode = ProxyProfiles.selectConnection(paths.settings,choice) }) {
                     path=choice
-                    mode=ProxyProfiles.load(paths.settings).optString("mode","auto")
                     Reconnector.settingsChanged(context,"mode")
                 }
             }
@@ -407,20 +427,7 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
                 }.show()
         },Modifier.fillMaxWidth(),enabled=!strict)
         if(standalone) Text("Прямое соединение · IP не скрыт",style=MaterialTheme.typography.bodySmall,color=Px.Amber)
-        if(path=="vpn") Text("VLESS, Hysteria2 и Shadowsocks. Anti-DPI применяется к TCP-соединениям VLESS и Shadowsocks.",style=MaterialTheme.typography.bodySmall)
-        when (view.action) {
-            StatusView.Action.CONNECT ->
-                PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
-            StatusView.Action.NONE ->
-                PixelButton(view.actionLabel, {}, Modifier.fillMaxWidth(), enabled = false)
-            StatusView.Action.STOP -> PixelButton(
-                view.actionLabel,
-                { CoreService.stop(context, "app button") },
-                Modifier.fillMaxWidth(),
-                kind = PixelButtonKind.DANGER,
-            )
-        }
-
+        if(path=="vpn") Text("Протокол · "+ProxyProfiles.protocolLabel(mode),style=MaterialTheme.typography.bodySmall)
         if (activeMode!="standalone" && (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING)) {
             PixelButton(
                 if (status.changingExit) "Проверяем выход…" else "Сменить сервер",
@@ -441,7 +448,7 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
             if(!strict) RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
             RouteLine("локальная сеть", if (allowLan) "НАПРЯМУЮ" else "БЛОК")
             RouteLine("всё остальное (TCP)", ProxyProfiles.typeLabel(activeMode))
-            RouteLine("QUIC к зарубежным сайтам", "БЛОК → TCP")
+            RouteLine("QUIC к зарубежным сайтам", if (activeMode=="standalone" && !strictUdp) "ANTI-DPI" else "БЛОК → TCP")
             RouteLine("прочий UDP", if (strictUdp) "БЛОК" else "НАПРЯМУЮ")
         }
     }
@@ -615,33 +622,20 @@ private fun LogScreen() {
     val scroll = rememberScrollState()
     var followEnd by remember { mutableStateOf(true) }
     // Follow new output only while the reader is already at the end.
-    LaunchedEffect(text) { if (followEnd) scroll.scrollTo(scroll.maxValue) }
+    LaunchedEffect(kind, scroll.maxValue) { if (followEnd && !scroll.isScrollInProgress) scroll.scrollTo(scroll.maxValue) }
     LaunchedEffect(scroll.isScrollInProgress) {
         if (!scroll.isScrollInProgress) followEnd = scroll.value >= scroll.maxValue - 32
     }
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (group in listOf(LogKind.entries.take(2), LogKind.entries.drop(2))) {
-            val primary = LogKind.CHECKS in group
-            Row(
-                if (primary) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                for (k in group) {
-                    val selected = k == kind
-                    Box(
-                        (if (primary) Modifier.weight(1f) else Modifier)
-                            .border(2.dp, if (selected) Px.Green else Px.Border)
-                            .background(if (selected) Px.Green else Px.Bg)
-                            .clickable { kind = k; followEnd = true }
-                            .padding(horizontal = 6.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(k.label, textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
-                    }
-                }
-            }
-        }
+        PixelButton("Журнал · ${kind.label} ▾", {
+            AlertDialog.Builder(context)
+                .setTitle("Выберите журнал")
+                .setSingleChoiceItems(LogKind.entries.map { it.label }.toTypedArray(), kind.ordinal) { dialog, i ->
+                    kind = LogKind.entries[i]
+                    followEnd = true
+                    dialog.dismiss()
+                }.show()
+        })
         if (kind == LogKind.CHECKS) {
             if (remember(paths) { Options(paths).strictPrivacy }) {
                 Text("Проверки VPN скрыты в строгом режиме", style = MaterialTheme.typography.bodyMedium)
@@ -774,9 +768,11 @@ private fun SettingsScreen(status: CoreStatus) {
     ScreenColumn {
         ProfileSettings(paths, status)
         AntiDpiPanel(paths)
-        WhitelistPanel(paths)
-        CustomBridgesPanel(paths)
-        ExitCountryPanel(paths)
+        SettingsSection("МОСТЫ И ВЫХОД TOR") {
+            WhitelistPanel(paths)
+            CustomBridgesPanel(paths)
+            ExitCountryPanel(paths)
+        }
         NetworkPolicyPanel(paths)
         AlwaysOnPanel()
         SettingsSection("РАЗДАЧА И ДОСТУП") {
@@ -823,12 +819,15 @@ private fun optionError(context: Context) {
 private fun SettingsSection(title: String, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PixelButton(
-            "${if (expanded) "−" else "+"} $title",
-            { expanded = !expanded },
-            Modifier.fillMaxWidth(),
-            height = 40.dp,
-        )
+        Row(
+            Modifier.fillMaxWidth().background(Px.Panel)
+                .clickable { expanded = !expanded }
+                .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(if (expanded) "−" else "+", style = MaterialTheme.typography.titleMedium)
+        }
         if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
     }
 }
@@ -1054,7 +1053,7 @@ private fun SourceEditor(settings: SourceSettings, name: String, label: String) 
 private fun ExitCountryPanel(paths: Paths) {
     val context = LocalContext.current
     val options = remember(paths) { Options(paths) }
-    var intervalMinutes by remember(paths) { mutableStateOf(options.exitProbeIntervalMinutes) }
+    var intervalMinutes by remember(paths) { androidx.compose.runtime.mutableIntStateOf(options.exitProbeIntervalMinutes) }
     var fixed by remember(paths) { mutableStateOf(options.fixedExit) }
     PixelPanel("ВЫХОД TOR") {
         PixelButton(if (fixed) "Режим: фиксированный" else "Режим: автоматический", {
@@ -1143,7 +1142,7 @@ private fun NetworkPolicyPanel(paths: Paths) {
         )
         PolicySwitch(
             "СТРОГИЙ UDP",
-            "Блокировать зарубежный UDP вместо выхода напрямую. QUIC блокируется всегда; приложениям может понадобиться TCP.",
+            "Блокировать зарубежный UDP вместо выхода напрямую. В режиме Anti-DPI это также отключает QUIC к зарубежным сайтам.",
             remember { runCatching { options.strictUdp }.getOrDefault(false) },
             { options.strictUdp = it }, ::changed,
         )
@@ -1519,7 +1518,7 @@ private const val STATUS_REPLY_MS = 3_000L
 
 @Composable
 private fun ProfileSettings(paths: Paths, status: CoreStatus) {
-    val liveEnabled = androidx.compose.runtime.rememberUpdatedState(status.phase.vpnUp && status.profileMode != "tor")
+    val liveEnabled = androidx.compose.runtime.rememberUpdatedState(status.phase.vpnUp && status.profileMode !in setOf("tor","standalone"))
     val context=LocalContext.current
     val scope=androidx.compose.runtime.rememberCoroutineScope()
     val folder=File(paths.singBox,"profiles")
@@ -1565,9 +1564,9 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
     PixelPanel("ДОПОЛНИТЕЛЬНО") {
         val protocol=data.optString("mode","auto")
         val prefsOptions=remember{app.plastun.core.Options(paths)}
-        if(protocol!="tor" && !prefsOptions.strictPrivacy){
+        if(ProxyProfiles.connection(data)=="vpn" && !prefsOptions.strictPrivacy){
             PixelButton("Протокол VPN · "+ProxyProfiles.protocolLabel(protocol),{
-                showRouteChoices(context,scope,folder,protocol,false,prefsOptions.exitCountry,true){change("mode",it)}
+                showRouteChoices(context,scope,folder,protocol,false,prefsOptions.exitCountry,live={liveEnabled.value}){change("mode",it)}
             })
         }
         PixelButton("Стратегия · "+SharedPolicy.STRATEGY_LABELS.getValue(data.optString("strategy","auto")),{
@@ -1603,7 +1602,7 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
                 return@PixelButton
             }
             val reportFile=File(folder,"routes.json")
-            val adapter=android.widget.ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
+            val adapter=RouteAdapter(context)
             var stats=JSONObject()
             var ids=listOf<String>()
             // The standard dialog title can truncate the recheck count after two lines.
@@ -1665,7 +1664,16 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
             }
             dialog.setOnDismissListener { refresh.cancel() }
         })
-        PixelButton("Сбросить правила",{change("rules",org.json.JSONArray())})
+        if (lines("rules").isNotEmpty()) {
+            PixelButton("Сбросить правила", {
+                AlertDialog.Builder(context)
+                    .setTitle("Сбросить правила серверов?")
+                    .setMessage("Будут удалены закрепления, избранное и блокировки серверов.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Сбросить") { _, _ -> change("rules", org.json.JSONArray()) }
+                    .show()
+            }, kind = PixelButtonKind.DANGER)
+        }
         val enabled=prefs.getBoolean("enabled",true)
         PixelButton("Автопроверка обновлений · "+if(enabled)"вкл" else "выкл",{prefs.edit().putBoolean("enabled",!enabled).apply();rev++})
         PixelButton("Проверить обновления",{scope.launch{

@@ -8,6 +8,19 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.*
 
 class ProxyProfilesTest {
+    @Test fun failedProfileWriteLeavesNoTemporaryFileAndReleasesLock() {
+        val dir = Files.createTempDirectory("profile-write").toFile()
+        try {
+            val target = dir.resolve("profiles.json")
+            assertTrue(target.mkdir())
+            assertTrue(runCatching { ProxyProfiles.save(dir, JSONObject()) }.isFailure)
+            assertFalse(dir.resolve("profiles.tmp").exists())
+            assertTrue(target.delete())
+            ProxyProfiles.update(dir, "interval", 45)
+            assertEquals(45, ProxyProfiles.load(dir).getInt("interval"))
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun activeRouteBeforeRanking() {
         val live = JSONObject("""{"ID":"pl","Protocol":"vless","Country":"PL","MS":2300}""")
         val report = JSONObject("""{"Working":0,"Servers":[]}""")
@@ -21,6 +34,19 @@ class ProxyProfilesTest {
         report.getJSONArray("Servers").put(live)
         assertEquals(1,ProxyProfiles.rankingRows(report,live).size)
         assertFalse(ProxyProfiles.rankingRows(report,null).single().second.contains("Активен"))
+    }
+
+    @Test fun retiredRoutesAreNotShownAsActiveOrMeasured() {
+        val retired = JSONObject("""{"ID":"old","Protocol":"shadowsocks"}""")
+        val report = JSONObject().put("Servers", JSONArray().put(retired))
+        assertNull(ProxyProfiles.liveVpn(retired))
+        assertTrue(ProxyProfiles.rankingRows(report, retired).isEmpty())
+    }
+
+    @Test fun rankingSeparatesMetricsWithoutInventingStability() {
+        val live = JSONObject("""{"ID":"a","Protocol":"hysteria2","Country":"DE","MS":35,"SpeedKbps":921,"IP":"192.0.2.4"}""")
+        assertEquals(listOf("Активен · DE HYSTERIA2","35 мс · 921 кбит/с","192.0.2.4"),
+            ProxyProfiles.rankingRows(JSONObject(),live).single().second.lines())
     }
 
     @Test fun counterIncludesUnlocatedRoutesOnce(){
@@ -92,21 +118,29 @@ class ProxyProfilesTest {
             assertTrue(runCatching { ProxyProfiles.previewConfig(active) }.isFailure)
         } finally { dir.deleteRecursively() }
     }
+    @Test fun onlyPublicVlessModesUseStarter() {
+        for (mode in ProxyProfiles.modes) {
+            val profile = JSONObject().put("mode",mode)
+            assertEquals(mode in listOf("auto","vless"),ProxyProfiles.usesStarter(profile))
+            assertFalse(ProxyProfiles.usesStarter(profile.put("strategy","private")))
+        }
+    }
+
     @Test fun pathsAreExplicitAndProtocolSurvives() {
         val dir=Files.createTempDirectory("routes").toFile()
         try {
             ProxyProfiles.save(dir, JSONObject().put("mode","vless"))
             assertTrue(ProxyProfiles.outbound(dir,dir,"",false)!!.getBoolean("assist_tls"))
-            ProxyProfiles.selectConnection(dir,"standalone")
+            assertEquals("vless",ProxyProfiles.selectConnection(dir,"standalone"))
             assertNull(ProxyProfiles.outbound(dir,dir,"",true))
             ProxyProfiles.save(dir,ProxyProfiles.load(dir).put("connection","assisted"))
             assertEquals("vpn",ProxyProfiles.connection(ProxyProfiles.load(dir)))
-            assertEquals("VPN(+Anti-DPI)",ProxyProfiles.typeLabel("vpn"))
+            assertEquals("VPN",ProxyProfiles.typeLabel("vpn"))
             val assisted=ProxyProfiles.outbound(dir,dir,"",false)!!
             assertTrue(assisted.getBoolean("assist_tls"))
             assertFalse(assisted.has("connection"))
             assertEquals("vless",assisted.getString("mode"))
-            ProxyProfiles.selectConnection(dir,"vpn")
+            assertEquals("vless",ProxyProfiles.selectConnection(dir,"vpn"))
             assertTrue(ProxyProfiles.outbound(dir,dir,"",false)!!.getBoolean("assist_tls"))
             assertTrue(runCatching{ProxyProfiles.selectConnection(dir,"unknown")}.isFailure)
         } finally { dir.deleteRecursively() }
@@ -117,7 +151,7 @@ class ProxyProfilesTest {
         try {
             val out=ProxyProfiles.outbound(tmp,tmp,"de",true)!!
             assertEquals("auto",out.getString("mode"))
-            java.io.File(tmp,"profiles.json").writeText("""{"mode":"vmess","rules":["pin:0123456789abcdef"],"links":["trojan://a@host:443","hy2://pw@host:443"]}""")
+            java.io.File(tmp,"profiles.json").writeText("""{"mode":"vmess","rules":["pin:0123456789abcdef"],"links":["ss://aes-256-gcm:pw@host:443","trojan://a@host:443","hy2://pw@host:443"]}""")
             val migrated=ProxyProfiles.outbound(tmp,tmp,"",false)!!
             assertEquals("auto",migrated.getString("mode"))
             assertEquals("hy2://pw@host:443",migrated.getJSONArray("links").getString(0))
@@ -167,8 +201,8 @@ class ProxyProfilesTest {
         assertTrue(runCatching{read(line,8200)}.isFailure)
     }
     @Test fun countryProtocolsFollowCore(){
-        val allowed=listOf("vless","hysteria2","shadowsocks")
-        val all=allowed+listOf("tor","vmess","trojan","tuic","http","socks")
+        val allowed=listOf("vless","hysteria2")
+        val all=allowed+listOf("tor","shadowsocks","vmess","trojan","tuic","http","socks")
         for(mode in listOf("auto","manual"))assertEquals(allowed,all.filter{ProxyProfiles.accepts(mode,it)})
         assertEquals(listOf("tor"),all.filter{ProxyProfiles.accepts("tor",it)})
     }

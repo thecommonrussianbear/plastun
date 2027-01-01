@@ -30,6 +30,7 @@ permissions:
 
 jobs:
   validate:
+    if: github.repository == 'thecommonrussianbear/plastun'
     # The called workflow restricts all jobs except release to read access.
     permissions:
       contents: write

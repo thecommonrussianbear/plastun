@@ -57,6 +57,7 @@ concurrency:
 
 jobs:
   version:
+    if: github.repository == 'thecommonrussianbear/plastun'
     runs-on: ubuntu-24.04
     outputs:
       apk: ${{ steps.version.outputs.apk }}
@@ -381,7 +382,7 @@ jobs:
       - name: Install Debian 13 build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-tk python3-psutil openssl systemd gcc libc6-dev xvfb xauth python3-venv libpython3.13 tor xz-utils binutils squashfs-tools patchelf libglib2.0-bin gsettings-desktop-schemas
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-psutil openssl systemd gcc libc6-dev python3-venv libpython3.13 tor xz-utils binutils squashfs-tools patchelf libglib2.0-bin gsettings-desktop-schemas
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -420,15 +421,13 @@ jobs:
       - name: Linux desktop controls
         if: inputs.full
         id: desktop
-        run: |
-          set -e
-          for scale in 1 1.25 1.5 2; do
-            xvfb-run -a -s "-screen 0 1920x1440x24" python3 scripts/check-dashboard.py "$scale"
-          done
+        run: python3 scripts/check-tui.py
       - name: Linux transport round trips over loopback
         if: inputs.full
         id: quic
-        run: python3 scripts/check-quic.py native/build/linux/sing-box
+        run: |
+          python3 scripts/check-quic.py native/build/linux/sing-box
+          python3 scripts/check-discovery.py native/build/linux/sing-box
       - name: Check all six public feeds without logging server details
         id: feeds
         if: inputs.full && (inputs.public_test || inputs.publish)
@@ -614,7 +613,6 @@ jobs:
       desktop: ${{ steps.desktop.outcome }}
       quic: ${{ steps.quic.outcome }}
       transports: ${{ steps.transports.outcome }}
-      tray: ${{ steps.tray.outcome }}
       duplicate: ${{ steps.duplicate.outcome }}
       recovery: ${{ steps.recovery.outcome }}
       tor_preview: ${{ steps.tor_preview.outcome }}
@@ -636,7 +634,7 @@ jobs:
           PYTHON: python
         run: bash scripts/fetch-bundled-resources.sh --debian
       - name: Install packaging dependencies
-        run: python -m pip install psutil==6.1.1 pyinstaller==6.16.0 windows-curses==2.4.1 pystray==0.19.5 Pillow==11.3.0
+        run: python -m pip install psutil==6.1.1 pyinstaller==6.16.0 windows-curses==2.4.1 Pillow==11.3.0
       - name: Build portable executable
         id: portable_build
         env:
@@ -691,17 +689,16 @@ jobs:
         if: inputs.full
         id: scale
         run: python scripts/check-scale.py
-      - name: Tray controls and isolated autostart registry
-        if: inputs.full
-        id: tray
-        run: python windows/check-tray.py
       - name: Validate Windows transport configurations
         id: transports
         run: python scripts/check-transports.py native/build/windows/sing-box.exe
       - name: Windows transport round trips over loopback
         if: inputs.full
         id: quic
-        run: python scripts/check-quic.py native/build/windows/sing-box.exe
+        run: |
+          python scripts/check-quic.py native/build/windows/sing-box.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check-discovery.py native/build/windows/sing-box.exe
       - name: Windows country cache, empty VPN cache, search and progress
         if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
         working-directory: debian/tests
@@ -712,13 +709,7 @@ jobs:
       - name: Exercise desktop controls
         if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: desktop
-        run: |
-          $failedScales = @()
-          foreach ($scale in "1","1.25","1.5","2") {
-            python scripts/check-dashboard.py $scale
-            if ($LASTEXITCODE -ne 0) { $failedScales += $scale }
-          }
-          if ($failedScales.Count) { throw "Dashboard failed at scales $($failedScales -join ', ')" }
+        run: python scripts/check-tui.py
       - name: Check Windows proxy and process ownership
         if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         run: python windows/smoke_test.py
@@ -726,11 +717,11 @@ jobs:
         if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: recovery
         run: python windows/windows-recovery.py
-      - name: Launch packaged EXE in tray mode
+      - name: Launch packaged EXE in TUI mode
         if: ${{ inputs.full && !cancelled() && steps.portable_build.outcome == 'success' }}
         id: duplicate
         shell: pwsh
-        run: ./windows/tray-start.ps1
+        run: ./windows/tui-start.ps1
       - name: Check packaged configs
         if: ${{ !cancelled() && steps.portable_build.outcome == 'success' }}
         run: |
@@ -1305,7 +1296,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GH_REPO: thecommonrussianbear/plastun
           RELEASE_TAG: v${{ needs.version.outputs.apk }}
           SIGN_KEY: ${{ secrets.PLASTUN_RELEASE_ED25519_B64 }}
         run: |

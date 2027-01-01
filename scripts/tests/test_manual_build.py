@@ -130,11 +130,11 @@ class ManualBuildTests(unittest.TestCase):
         self.assertEqual(cfg["route"]["rules"][0]["override_port"],12345)
 
     def test_optional_network_and_local_failures(self):
-        self.jobs["windows"]["outputs"].update({"mixed_live":"failure","tray":"success"})
+        self.jobs["windows"]["outputs"].update({"mixed_live":"failure","desktop":"success"})
         self.assertEqual([],self.failures())
         self.assertEqual(["windows/mixed_live"],self.failures(True))
-        self.jobs["windows"]["outputs"]["tray"]="failure"
-        self.assertIn("windows/tray",self.failures())
+        self.jobs["windows"]["outputs"]["desktop"]="failure"
+        self.assertIn("windows/desktop",self.failures())
 
     def test_disabled_probes_and_missing_jobs(self):
         self.jobs["e2e"]["outputs"].update({"android_vpn":"skipped","android_preview":"skipped"})
@@ -155,6 +155,10 @@ class ManualBuildTests(unittest.TestCase):
             self.assertIn("        required: false", workflow.split("      release:\n", 1)[1].split("\n\n", 1)[0])
         self.assertIn("inputs.publish && 'plastun-release' ||", y)
         self.assertIn("run: python3 scripts/build-version.py", y)
+        repo = "thecommonrussianbear/plastun"
+        for workflow, job in ((y, "version"), (full, "validate")):
+            self.assertIn(f"  {job}:\n    if: github.repository == '{repo}'", workflow)
+        self.assertIn("GH_REPO: "+repo, y)
         self.assertIn("uses: ./.github/workflows/build.yml",full)
         self.assertIn("      full: true",full)
         self.assertIn("publish: ${{ inputs.publish }}",full)
@@ -181,7 +185,7 @@ class ManualBuildTests(unittest.TestCase):
         self.assertNotIn("reactivecircus/android-emulator-runner",y)
         self.assertIn('"bash", "scripts/android-suite.sh"',(ROOT/"scripts/run-api37.py").read_text())
         self.assertIn("scripts/check-systemd.sh",y)
-        self.assertIn("windows/check-tray.py",y)
+        self.assertIn("windows/tui-start.ps1",y)
 
     def test_build_does_not_depend_on_device_or_network_checks(self):
         import re
@@ -200,7 +204,7 @@ class ManualBuildTests(unittest.TestCase):
                 if any(t in step for t in ("scripts/check-switches.sh", "scripts/check-sources.sh",
                          "scripts/cold-start.py","scripts/check-tor-preview.py","scripts/mixed-live.py",
                          "scripts/check-routing-live.py","scripts/check-feeds.py","scripts/check-tun-restart.py",
-                         "scripts/check-dashboard.py","android-routing-config","flatpak run --user")):
+                         "scripts/check-tui.py","android-routing-config","flatpak run --user")):
                     self.assertRegex(step,r"(?m)^        if: .*inputs\.full",step)
         for job,target in (("apk","arm"),("e2e-apks","emulator")):
             self.assertIn("PLASTUN_ANDROID_TARGET: "+target,jobs[job])
@@ -391,10 +395,10 @@ class AdditionalChecks(unittest.TestCase):
     def test_public_feeds(self):
         import base64
         feeds=runpy.run_path(str(ROOT/"scripts/check-feeds.py"))
-        self.assertEqual(7,len(feeds["catalog"]()))
+        self.assertEqual(6,len(feeds["catalog"]()))
         body=b"hy2://pw@example.org:443\nss://fixture\ntrojan://abc@example.org:443#tag\nvmess://sample"
         for value in [body,base64.b64encode(body).rstrip(b"=")]:
-            self.assertEqual(2,feeds["count"](value))
+            self.assertEqual(1,feeds["count"](value))
         self.assertEqual(0,feeds["count"](b"<html>maintenance</html>"))
 
     def test_manual_gates(self):

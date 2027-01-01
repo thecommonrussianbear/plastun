@@ -125,7 +125,6 @@ var feeds = []string{
 	"https://raw.githubusercontent.com/coloramamoe/vless-parser/main/githubmirror/internet.txt",
 	"https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
-	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS%2BAll_RUS.txt",
 }
 
 func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag string, c ProfileOptions) (adapter.Outbound, error) {
@@ -134,7 +133,7 @@ func newProfiles(ctx context.Context, r adapter.Router, l log.ContextLogger, tag
 	}
 	deps := []string{"direct"}
 	if c.AssistTLS {
-		deps = append(deps, "plastun-stream", "plastun-ss")
+		deps = append(deps, "plastun-stream")
 	}
 	if c.Igareck {
 		deps = append(deps, "igareck-tcp")
@@ -291,7 +290,6 @@ func (t *requestTimes) read(ctx context.Context, dial httpsDial, target string, 
 		if err == nil {
 			t.stamp(&t.dial)
 			if !feed && conn != nil {
-				proxyReady(ctx, time.Since(t.start))
 				conn = &probeIOConn{Conn: conn, times: t}
 			}
 		}
@@ -601,14 +599,14 @@ func (g *profiles) probe(ctx context.Context, c *candidate) bool {
 }
 func supportedVPN(kind string) bool {
 	switch kind {
-	case "vless", "hysteria2", "shadowsocks":
+	case "vless", "hysteria2":
 		return true
 	}
 	return false
 }
 func vpnLink(raw string) bool {
 	scheme, _, ok := strings.Cut(raw, "://")
-	return ok && (scheme == "vless" || scheme == "ss" || scheme == "hy2" || scheme == "hysteria2")
+	return ok && (scheme == "vless" || scheme == "hy2" || scheme == "hysteria2")
 }
 func (g *profiles) allowed(k string) bool {
 	if !supportedVPN(k) {
@@ -2401,19 +2399,21 @@ func (g *profiles) scan(ctx context.Context, measure, trace func(context.Context
 // Only alter the outer transport of supported VPN profiles. No direct
 // fallback for user traffic. The adapter sits below the TLS implementation.
 func (cfg ProfileOptions) configureTransport(c *candidate) {
-	switch c.Protocol {
-	case "vless", "shadowsocks":
-	default:
+	if cfg.AssistTLS && c.Protocol == "hysteria2" {
+		// Preserve negotiated obfuscation. Its wire packets are not Initials.
+		if c.options["obfs"] == nil {
+			c.options["detour"] = "plastun-stream"
+			c.options["initial_packet_size"] = 1200
+			c.details += " | Anti-DPI · QUIC"
+		}
+		return
+	}
+	if c.Protocol != "vless" {
 		return
 	}
 	if cfg.Igareck && c.publicCandidate() && c.ServerFamily == "IPv4" {
 		c.options["detour"] = "igareck-tcp"
 		c.details += " | Igareck TCP"
-		return
-	}
-	if cfg.AssistTLS && c.Protocol == "shadowsocks" {
-		c.options["detour"] = "plastun-ss"
-		c.details += " | Anti-DPI · Shadowsocks TCP"
 		return
 	}
 	if !cfg.AssistTLS {

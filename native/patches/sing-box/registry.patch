@@ -103,3 +103,24 @@ diff --git a/dns/transport/fakeip/store.go b/dns/transport/fakeip/store.go
  	return address, nil
  }
  
+diff --git a/route/rule/rule_action.go b/route/rule/rule_action.go
+index 6fd1707..9db5708 100644
+--- a/route/rule/rule_action.go
++++ b/route/rule/rule_action.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/tlsspoof"
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/protocol/plastunstream"
+ 	"github.com/sagernet/sing/common"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	F "github.com/sagernet/sing/common/format"
+@@ -495,6 +496,8 @@ func (r *RuleActionSniff) build() error {
+ 		case C.ProtocolDNS:
+ 			r.StreamSniffers = append(r.StreamSniffers, sniff.StreamDomainNameQuery)
+ 			r.PacketSniffers = append(r.PacketSniffers, sniff.DomainNameQuery)
++		case "plastun-discovery":
++			r.PacketSniffers = append(r.PacketSniffers, plastunstream.DiscordDiscovery)
+ 		case C.ProtocolSTUN:
+ 			r.PacketSniffers = append(r.PacketSniffers, sniff.STUNMessage)
+ 		case C.ProtocolBitTorrent:

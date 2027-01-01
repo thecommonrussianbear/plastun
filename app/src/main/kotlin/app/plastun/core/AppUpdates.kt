@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 object AppUpdates {
     private const val repo = "thecommonrussianbear/plastun"
-    private val pattern = Regex("""(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-dev)?""")
+    private val pattern = Regex("""(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-dev|-reality\.(?:0|[1-9][0-9]{0,8}))?""")
     private fun version(value: String): List<Int> {
         val match=requireNotNull(pattern.matchEntire(value))
         return (1..3).map { match.groupValues[it].toInt() } + if(match.groupValues[4].isEmpty()) 1 else 0

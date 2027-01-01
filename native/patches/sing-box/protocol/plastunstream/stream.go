@@ -6,9 +6,11 @@ package plastunstream
 import (
 	"context"
 	"encoding/binary"
+	"hash/maphash"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,51 +28,87 @@ import (
 )
 
 type Options struct {
-	Opaque     bool `json:"opaque,omitempty"`
 	Standalone bool `json:"standalone,omitempty"`
 }
 
 var snapshot = func(net.Conn) string { return "" }
 var firstSegment = func(net.Conn, []byte) (int, error, bool) { return 0, nil, false }
 
-func facebookHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	return host == "facebook.com" || strings.HasSuffix(host, ".facebook.com") || host == "fbcdn.net" || strings.HasSuffix(host, ".fbcdn.net")
+// First four variants retain the existing Android TCP and TLS behavior.
+// The remaining variants use compatible TCP positions from Igareck.
+const strategyCount = 12
+
+func compatibleCuts(strategy uint64, hello []byte, mid, offset int) []int {
+	name := tf.IndexTLSServerName(hello)
+	if name == nil {
+		return nil
+	}
+	host := name.Index
+	// SNI data starts with the list length, name type and name length.
+	ext := host - 5
+	var positions []int
+	switch strategy {
+	case 4:
+		positions = []int{1, ext + 1, host + 1, mid - 2, mid, mid + 2, host + name.Length - 1}
+	case 5:
+		positions = []int{1, mid, 1220}
+	case 6:
+		positions = []int{host + 1}
+	case 7:
+		positions = []int{ext + 1}
+	case 8:
+		positions = []int{ext + 4}
+	case 9:
+		positions = []int{mid}
+	case 10:
+		positions = []int{2}
+	case 11:
+		positions = []int{1}
+	}
+	slices.Sort(positions)
+	cuts := positions[:0]
+	for _, p := range slices.Compact(positions) {
+		if p > offset && p < len(hello) {
+			cuts = append(cuts, p-offset)
+		}
+	}
+	return cuts
 }
 
-// Keep separate generations for page and CDN connections. No browsing
-// history, credentials or user bytes are retained. Never replay a write.
+// Only salted hashes of destinations live in the per-network cache.
+var endpointSeed = maphash.MakeSeed()
+
 type selection struct{ generation atomic.Uint64 }
 
 func (s *selection) apply(c *firstRecord, cellular bool) {
 	token := s.generation.Load()
-	slot := token % 4
+	slot := token % strategyCount
+	c.strategy = slot
 	if cellular && slot < 2 {
 		slot = 1 - slot
 	}
 	c.segment = slot == 0 || slot == 2
-	c.records = token%4 < 2
+	c.records = slot < 2
 	c.independent = slot == 1
 	c.outcome = func(reply bool) {
 		step := uint64(1)
 		if reply {
-			step = 4
+			step = strategyCount
 		}
 		s.generation.CompareAndSwap(token, token+step)
 	}
 }
 
-// Only the outer TLS connection is routed through this transport in VPN
-// mode. Keep failures isolated by proxy endpoint and physical network.
+// Use the actual connected address family even for a dual-stack name.
 type endpoint struct {
 	address M.Socksaddr
 	mobile  bool
+	family  string
 }
 type transport struct {
-	opaque  bool
-	vpnMu   sync.Mutex
-	vpn     map[endpoint]*selection
-	choices [2]selection
+	vpnMu  sync.Mutex
+	vpn    map[uint64]*selection
+
 	outbound.Adapter
 	standalone bool
 	ctx        context.Context
@@ -78,15 +116,16 @@ type transport struct {
 	logger     log.ContextLogger
 }
 
-func (t *transport) vpnChoice(d M.Socksaddr, mobile bool) *selection {
+func (t *transport) choice(d M.Socksaddr, mobile bool, family string) *selection {
 	t.vpnMu.Lock()
 	defer t.vpnMu.Unlock()
-	key := endpoint{d, mobile}
+	d.Fqdn = strings.ToLower(strings.TrimSuffix(d.Fqdn, "."))
+	key := maphash.Comparable(endpointSeed, endpoint{d, mobile, family})
 	if s := t.vpn[key]; s != nil {
 		return s
 	}
 	if t.vpn == nil {
-		t.vpn = make(map[endpoint]*selection)
+		t.vpn = make(map[uint64]*selection)
 	}
 	if len(t.vpn) >= 2048 {
 		for old := range t.vpn {
@@ -100,7 +139,8 @@ func (t *transport) vpnChoice(d M.Socksaddr, mobile bool) *selection {
 }
 func Register(registry *outbound.Registry) {
 	outbound.Register[Options](registry, "plastun-stream", func(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, opt Options) (adapter.Outbound, error) {
-		return &transport{opaque: opt.Opaque, standalone: opt.Standalone, Adapter: outbound.NewAdapter("plastun-stream", tag, []string{N.NetworkTCP}, []string{"direct"}), ctx: ctx, logger: logger}, nil
+		networks := []string{N.NetworkTCP, N.NetworkUDP}
+		return &transport{standalone: opt.Standalone, Adapter: outbound.NewAdapter("plastun-stream", tag, networks, []string{"direct"}), ctx: ctx, logger: logger}, nil
 	})
 }
 func (t *transport) Start(stage adapter.StartStage, _ *adapter.Scope) error {
@@ -113,6 +153,9 @@ func (t *transport) Start(stage adapter.StartStage, _ *adapter.Scope) error {
 	return nil
 }
 func (t *transport) DialContext(ctx context.Context, network string, d M.Socksaddr) (net.Conn, error) {
+	if t.direct != nil && N.NetworkName(network) == N.NetworkUDP {
+		return t.dialQUIC(ctx, d)
+	}
 	if t.direct == nil || N.NetworkName(network) != N.NetworkTCP {
 		return nil, os.ErrInvalid
 	}
@@ -135,29 +178,16 @@ func (t *transport) DialContext(ctx context.Context, network string, d M.Socksad
 	wrapped := &firstRecord{Conn: c, records: true, delay: delay, event: func(stage string) {
 		t.logger.InfoContext(ctx, "stream ", stage, " ms=", time.Since(start).Milliseconds())
 	}}
-	if t.opaque {
-		wrapped.opaque = true
-		wrapped.mark("Shadowsocks TCP")
-		return wrapped, nil
+	mobile := t.cellular()
+	t.choice(d, mobile, family).apply(wrapped, mobile && !t.standalone)
+	wrapped.mobileStandalone = mobile && t.standalone
+	if t.standalone {
+		wrapped.mark("standalone")
+	} else {
+		wrapped.mark("VPN")
 	}
-	if !t.standalone {
-		mobile := t.cellular()
-		t.vpnChoice(d, mobile).apply(wrapped, mobile)
-		if mobile {
-			wrapped.mark("VPN mobile")
-		} else {
-			wrapped.mark("VPN fixed")
-		}
-	} else if d.Port == 443 && facebookHost(d.Fqdn) {
-		index := 0
-		if strings.HasSuffix(strings.ToLower(strings.TrimSuffix(d.Fqdn, ".")), "fbcdn.net") {
-			index = 1
-		}
-		mobile := t.cellular()
-		if mobile {
-			wrapped.mark("mobile")
-		}
-		t.choices[index].apply(wrapped, mobile)
+	if mobile {
+		wrapped.mark("mobile")
 	}
 	return wrapped, nil
 }
@@ -186,22 +216,14 @@ func (t *transport) InterfaceUpdated(context.Context) {
 	t.vpnMu.Lock()
 	t.vpn = nil
 	t.vpnMu.Unlock()
-	for i := range t.choices {
-		state := &t.choices[i].generation
-		for {
-			v := state.Load()
-			if state.CompareAndSwap(v, (v/4+1)*4) {
-				break
-			}
-		}
-	}
 }
 func (*transport) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
 }
 
 type firstRecord struct {
-	opaque bool
+	mobileStandalone bool
+	strategy         uint64
 	net.Conn
 	outcome     func(bool)
 	attempted   atomic.Bool
@@ -230,19 +252,31 @@ func (c *firstRecord) Read(b []byte) (int, error) {
 		c.mark("rx bytes=" + strconv.Itoa(n))
 	}
 	if n > 0 || err != nil {
-		c.once.Do(func() {
-			c.settled.Store(true)
-			if c.outcome != nil && c.attempted.Load() {
-				c.outcome(n > 0)
-			}
-			if n > 0 {
-				c.mark("reply")
-			} else {
-				c.mark("read failed")
-			}
-		})
+		// An alert or an HTTP block page is not a ServerHello.
+		c.finish(n > 0 && b[0] == 22)
 	}
 	return n, err
+}
+func (c *firstRecord) advanceSlow() {
+	if c.outcome != nil && c.attempted.Load() && !c.settled.Load() {
+		c.outcome(false)
+	}
+}
+func (c *firstRecord) finish(reply bool) {
+	if !c.attempted.Load() {
+		return
+	}
+	c.once.Do(func() {
+		c.settled.Store(true)
+		if c.outcome != nil {
+			c.outcome(reply)
+		}
+		if reply {
+			c.mark("reply")
+		} else {
+			c.mark("no usable reply")
+		}
+	})
 }
 func WrapRecords(c net.Conn) net.Conn { return &firstRecord{Conn: c, records: true} }
 func Wrap(c net.Conn) net.Conn        { return &firstRecord{Conn: c} }
@@ -276,7 +310,12 @@ func middle(b []byte) int {
 	}
 	return pos
 }
-func (c *firstRecord) Write(b []byte) (int, error) {
+func (c *firstRecord) Write(b []byte) (written int, failure error) {
+	defer func() {
+		if failure != nil {
+			c.finish(false)
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(b) > 0 && c.event != nil && c.writes < 4 {
@@ -285,26 +324,6 @@ func (c *firstRecord) Write(b []byte) (int, error) {
 	}
 	if c.started || len(b) == 0 {
 		return c.Conn.Write(b)
-	}
-	// Shadowsocks has no ClientHello. Do not parse or modify its ciphertext.
-	if c.opaque {
-		c.started = true
-		if len(b) <= 1 {
-			return c.Conn.Write(b)
-		}
-		n, err := c.Conn.Write(b[:1])
-		if err != nil {
-			return n, err
-		}
-		if n != 1 {
-			return n, io.ErrShortWrite
-		}
-		time.Sleep(c.delay)
-		m, err := c.Conn.Write(b[1:])
-		if err == nil && m != len(b)-1 {
-			err = io.ErrShortWrite
-		}
-		return n + m, err
 	}
 	// Keep only a copy for parsing. Forward each write immediately even
 	// when the application waits for a reply before sending more.
@@ -345,6 +364,11 @@ func (c *firstRecord) Write(b []byte) (int, error) {
 				time.AfterFunc(d, func() {
 					if !c.settled.Load() {
 						c.mark(snapshot(c.Conn))
+						// Advance only future dials. A slow handshake can still
+						// complete and no bytes are replayed.
+						if c.mobileStandalone && d == 4*time.Second {
+							c.advanceSlow()
+						}
 					}
 				})
 			}
@@ -401,12 +425,14 @@ func (c *firstRecord) Write(b []byte) (int, error) {
 			}
 			return n + max(0, m-5), err
 		}
-		if pos > offset {
+		if c.strategy >= 4 {
+			cuts = compatibleCuts(c.strategy, header[:size], pos, offset)
+		} else if pos > offset {
 			c.mark("TLS split")
 			cuts = append(cuts, pos-offset)
 		}
 	}
-	if offset == 0 && len(b) > 1 {
+	if c.strategy < 4 && offset == 0 && len(b) > 1 {
 		cuts = append([]int{1}, cuts...)
 	}
 	n := 0

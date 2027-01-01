@@ -86,9 +86,6 @@ func configureWSEarlyData(tr fields) {
 
 func parseServer(raw string) (string, fields) {
 	raw = canonical(raw)
-	if strings.HasPrefix(raw, "ss://") && !strings.Contains(raw, "@") {
-		raw = "ss://" + decode64(raw[5:])
-	}
 	u, e := url.Parse(raw)
 	if e != nil || u.Hostname() == "" {
 		return "", nil
@@ -135,22 +132,6 @@ func parseServer(raw string) (string, fields) {
 		}
 		p["password"] = user
 		sec = "tls"
-	case "ss":
-		if pass == "" {
-			user, pass, _ = strings.Cut(decode64(user), ":")
-		}
-		if pass == "" {
-			return "", nil
-		}
-		switch user {
-		case "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
-		default:
-			return "", nil
-		}
-		kind = "shadowsocks"
-		p["method"] = user
-		p["password"] = pass
-		sec = ""
 	default:
 		return "", nil
 	}

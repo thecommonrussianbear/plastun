@@ -186,7 +186,7 @@ func (g *profiles) logCheck(c *candidate, pass, checked, total int, elapsed time
 	}
 	protocol := c.Protocol
 	switch protocol {
-	case "vless", "shadowsocks", "hysteria2":
+	case "vless", "hysteria2":
 	default:
 		protocol = "другое"
 	}

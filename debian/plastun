@@ -128,7 +128,7 @@ def status(mode, with_logs=False, read_progress=True, with_updates=False):
         label = label[:match.start()]
     ready = False
     if mixed:
-        ready = " | IP " in label
+        ready = " | IP " in label or label == "Маршрут · " + settings_ui.resources.ANTI_STATUS
         progress = 100 if ready else 0
     elif label.startswith("Tor · "):
         marker = re.search(r" \[ready=([01])\]$", label)
@@ -322,7 +322,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
             else:
                 put(body + 2, 2, current.detail, muted)
         put(body + 4, 2, "HTTP / SOCKS5     127.0.0.1:12334" if mode == "proxy" else "TUN              plastun0")
-        if width >= 84 and policy and not policy.get("strict_privacy"):
+        if width >= 84 and policy and not policy.get("strict_privacy") and not settings_ui.resources.standalone(policy):
             for row in range(body, body + 6):
                 if row == body + 1:
                     continue
@@ -332,7 +332,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
             put(body + 4, 52, "Остальной TCP → маршрут", teal)
         else:
             put(body + 5, 2, settings_ui.route_summary(policy) if policy else "Правила маршрута недоступны", muted)
-        actions = settings_ui.network_keys(current.state in ("active","activating"),width-3)
+        actions = settings_ui.network_keys(current.state in ("active","activating"),width-3,settings_ui.resources.standalone(policy or {}))
     elif tab == 1:
         labels = {"activating": "Скачивание…", "active": "Скачивание…",
                   "failed": "Часть ресурсов не обновилась", "inactive": "Ресурсы"}
@@ -351,7 +351,7 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
         put(body, 2, title + " · последние 12 часов", teal)
         body += 1
         rows = height - body - 3
-        lines = settings_ui.wrap_updates(current.logs, width) if tab == 4 else current.logs
+        lines = settings_ui.wrap_updates(tuple(current.logs), width)
         offset = min(offset, max(0, len(lines) - rows))
         end = len(lines) - offset
         entries = lines[max(0, end - rows):end]
@@ -444,7 +444,8 @@ def terminal(screen, mode, profiles):
             profiles.sync(SOURCE_CONFIG[mode],current.state in RUNNING or current.state=="unavailable" or notice=="Запрошено подключение",mode=="vpn")
             policy=profiles.policy
             selected="tor" if policy.get("strict_privacy") else policy.get("profile_mode")
-            banner=settings_ui.resources.type_label(selected)+" "+policy.get("exit_country","").upper()
+            banner=settings_ui.resources.type_label(selected)
+            if selected!="antidpi":banner+=" "+policy.get("exit_country","").upper()
             if tab == 4 and time.monotonic() >= next_updates:
                 if checks and policy.get("strict_privacy"):
                     updates = ("Проверки VPN скрыты в строгом режиме",)
@@ -505,6 +506,7 @@ def terminal(screen, mode, profiles):
                     notice = "Запрошено отключение" if action == "stop" else "Запрошено подключение"
                     next_poll = 0.0
                 elif tab == 0 and key in (ord("n"), ord("N")):
+                    if settings_ui.resources.standalone(policy):continue
                     if rotation is None:
                         rotation_mode = mode
                         rotation = rotate_background(mode, exit_history[mode])
@@ -549,28 +551,11 @@ def main():
     parser.add_argument("action", nargs="?", choices=("connect", "disconnect", "status", "update"),
                         help="команда для скриптов. Без аргументов открывается интерфейс")
     parser.add_argument("--mode", choices=tuple(MODES), help="proxy или vpn. По умолчанию выбирается активный VPN либо proxy")
-    parser.add_argument("--gui",action="store_true")
     parser.add_argument("--check-update",action="store_true")
     options = parser.parse_args()
     if options.check_update:
         print(settings_ui.check_release(proxy_state_dir() / "profiles") or "Установлена актуальная версия")
         return
-    if options.gui:
-        import dashboard
-        class Service:
-            config=SOURCE_CONFIG["proxy"]
-            children=False
-            exit_label=""
-            def tick(self):
-                current=status("proxy")
-                self.children=current.state in RUNNING
-                self.exit_label=current.exit_label if current.route_ready else ""
-            def start(self):change("start","proxy");self.tick()
-            def stop(self):change("stop","proxy");self.tick()
-            def change_exit(self):change_exit("proxy",[])
-        service=Service()
-        service.tick()
-        return dashboard.run(service,proxy_state_dir()/"profiles",library/"sing-box")
     action, mode = options.action, options.mode
     if mode is None:
         mode = "vpn" if status("vpn", read_progress=False).state in RUNNING else "proxy"

@@ -28,10 +28,7 @@ class ChromeVPNTest(unittest.TestCase):
             self.assertEqual(chrome.evidence(stream, "example.com"), ("12", [family]))
             self.assertIsNone(chrome.evidence(stream[1:], "example.com"))
             self.assertIsNone(chrome.evidence(stream, "example.org"))
-            stream.append("[12 5ms] outbound/plastun-stream[plastun-ss]: stream Shadowsocks TCP ms=37")
-            self.assertIsNone(chrome.evidence(stream, "example.com", "shadowsocks"))
-            stream.append("[12 8ms] outbound/plastun-stream[plastun-ss]: stream rx bytes=42 ms=3")
-            self.assertEqual(chrome.evidence(stream, "example.com", "shadowsocks"), ("12", [family]))
+            self.assertNotIn("shadowsocks", chrome.PROTOCOLS)
             stream.append("[13 5ms] outbound/direct[test]: outbound connection to example.com:443")
             self.assertIsNone(chrome.evidence(stream, "example.com"))
 

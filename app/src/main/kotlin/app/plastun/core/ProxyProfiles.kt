@@ -8,7 +8,7 @@ import org.json.JSONObject
 internal object ProxyProfiles {
     fun liveVpn(route: JSONObject?): JSONObject? = route?.takeIf {
         it.optString("ID").isNotBlank() && it.optString("Protocol").isNotBlank() &&
-            it.optString("Protocol") != "tor" && !it.optBoolean("Recovering")
+            it.optString("Protocol").lowercase() in vpnProtocols && !it.optBoolean("Recovering")
     }
 
     // A verified route may already carry traffic while its speed test runs.
@@ -21,18 +21,20 @@ internal object ProxyProfiles {
         val ordered = listOfNotNull(live) + measured.filterNot { it.optString("ID") == activeId }
         return ordered.mapNotNull { r ->
             val id = r.optString("ID")
-            if (id.isBlank()) return@mapNotNull null
+            if (id.isBlank() || r.optString("Protocol").lowercase() !in vpnProtocols) return@mapNotNull null
             val speed = r.optLong("SpeedKbps")
             val label = buildString {
-                if (id == activeId) {
-                    append("Активен · ")
-                    if (r.optBoolean("Limited")) append("Ограниченное соединение · ")
-                }
+                if (id == activeId) append("Активен · ")
                 append(r.optString("Country").ifBlank { "Без страны" })
                 append(" " + r.optString("Protocol").uppercase())
-                append(" · " + r.optLong("MS") + " мс")
-                if (speed > 0) append(" · $speed кбит/с · " + r.optLong("Stability") + "%")
-                else if (id == activeId) append(" · скорость не измерена")
+                if (r.optBoolean("Limited")) append("\nОграниченное соединение")
+                val delay = r.optLong("MS")
+                if (delay > 0) append("\n$delay мс")
+                if (speed > 0) {
+                    append(if (delay > 0) " · " else "\n")
+                    append("$speed кбит/с")
+                    if (!r.isNull("Stability")) append(" · " + r.optLong("Stability") + "%")
+                } else if (id == activeId) append("\nСкорость не измерена")
                 if (r.optString("IP").isNotBlank()) append("\n" + r.optString("IP"))
             }
             id to label
@@ -54,7 +56,7 @@ internal object ProxyProfiles {
     fun typeLabel(mode:String) = when(mode) {
         "tor" -> "Tor"
         "standalone" -> "Anti-DPI"
-        else -> "VPN(+Anti-DPI)"
+        else -> "VPN"
     }
 
     fun connection(settings: JSONObject): String {
@@ -63,7 +65,7 @@ internal object ProxyProfiles {
         return if (settings.optString("connection")=="standalone") "standalone" else "vpn"
     }
 
-    @Synchronized fun selectConnection(dir: File, choice: String) {
+    fun selectConnection(dir: File, choice: String): String = withProfileLock(dir) {
         require(choice in listOf("tor","vpn","standalone"))
         val settings = load(dir)
         if (choice == "tor") settings.put("mode","tor")
@@ -71,13 +73,14 @@ internal object ProxyProfiles {
             if (settings.optString("mode") == "tor") settings.put("mode","auto")
             settings.put("connection",choice)
         }
-        save(dir,settings)
+        writeLocked(dir,settings)
+        settings.optString("mode","auto")
     }
     fun protocolLabel(mode:String)=if(mode=="auto")"По скорости" else modeLabel(mode)
     fun modeLabel(key:String) = SharedPolicy.MODE_LABELS[key.lowercase()] ?: key.uppercase()
-    val links = Regex("^(vless|ss|hysteria2|hy2)://.+")
-    private val retiredLink = Regex("^(trojan|vmess|tuic|http|https|socks|socks5)://.+")
-    private val vpnProtocols = setOf("vless","hysteria2","shadowsocks")
+    val links = Regex("^(vless|hysteria2|hy2)://.+")
+    private val retiredLink = Regex("^(ss|trojan|vmess|tuic|http|https|socks|socks5)://.+")
+    private val vpnProtocols = setOf("vless","hysteria2")
     fun accepts(mode: String, protocol: String) =
         if (protocol=="tor") mode=="tor"
         else protocol in vpnProtocols && (mode=="auto" || mode=="manual" || mode==protocol)
@@ -109,7 +112,7 @@ internal object ProxyProfiles {
     fun load(dir: File): JSONObject {
         val file = File(dir,"profiles.json")
         val obj = if(file.exists()) JSONObject(file.readText()) else JSONObject()
-        if (obj.optString("mode") in setOf("mixed","proxy","vmess","trojan","tuic","http","socks")) {
+        if (obj.optString("mode") in setOf("mixed","proxy","shadowsocks","ss","vmess","trojan","tuic","http","socks")) {
             obj.put("mode","auto")
             obj.optJSONArray("rules")?.let { rules ->
                 for (i in rules.length()-1 downTo 0) if (rules.optString(i).startsWith("pin:")) rules.remove(i)
@@ -121,19 +124,32 @@ internal object ProxyProfiles {
         validate(obj)
         return obj
     }
-    @Synchronized fun save(dir: File, value: JSONObject) {
-        validate(value)
+    // The UI and :core share this directory. Keep the lock across the entire edit
+    // on a separate inode because rename replaces profiles.json.
+    @Synchronized private fun <T> withProfileLock(dir: File, edit: () -> T): T {
         dir.mkdirs()
-        val temp = File(dir,"profiles.tmp")
-        temp.writeText(value.toString())
-        check(temp.renameTo(File(dir,"profiles.json")))
+        return RandomAccessFile(File(dir, "profiles.lock"), "rw").use { file ->
+            file.channel.lock().use { edit() }
+        }
     }
-    @Synchronized fun update(dir: File, key: String, value: Any) {
-        save(dir,load(dir).put(key,value))
+
+    private fun writeLocked(dir: File, value: JSONObject) {
+        validate(value)
+        val temp = File(dir,"profiles.tmp")
+        try {
+            temp.writeText(value.toString())
+            check(temp.renameTo(File(dir,"profiles.json")))
+        } finally {
+            temp.delete()
+        }
+    }
+    fun save(dir: File, value: JSONObject) = withProfileLock(dir) { writeLocked(dir,value) }
+    fun update(dir: File, key: String, value: Any) = withProfileLock(dir) {
+        writeLocked(dir,load(dir).put(key,value))
     }
 
     // Read the latest revision after the document picker and ZIP decoding finish.
-    @Synchronized fun mergeImported(dir: File, links: List<String>): Int {
+    fun mergeImported(dir: File, links: List<String>): Int = withProfileLock(dir) {
         val current=load(dir)
         val old=current.optJSONArray("imported") ?: JSONArray()
         val merged=linkedSetOf<String>()
@@ -141,35 +157,39 @@ internal object ProxyProfiles {
         val before=merged.size
         merged.addAll(links)
         val added=merged.size-before
-        if(added>0) save(dir,current.put("imported",JSONArray(merged)))
-        return added
+        if(added>0) writeLocked(dir,current.put("imported",JSONArray(merged)))
+        added
     }
 
-    @Synchronized fun prunePersonal(settings:File,folder:File) {
+    fun prunePersonal(settings:File,folder:File) {
         val marker=File(folder,"removed-personal.json")
         if(!marker.isFile)return
-        val evidence=marker.readText()
-        val gone=JSONObject(evidence)
-        val obj=load(settings)
-        val links=obj.optJSONArray("links")?:JSONArray()
-        val before=links.length()
-        for(i in before-1 downTo 0){
-            val link=links.getString(i).substringBefore("#").trim()
-            if(link.startsWith("sub+"))continue
-            val hash=java.security.MessageDigest.getInstance("SHA-256").digest(link.toByteArray())
-                .joinToString(""){"%02x".format(it)}
-            if(gone.optBoolean(hash))links.remove(i)
+        withProfileLock(settings) {
+            if(!marker.isFile)return@withProfileLock
+            val evidence=marker.readText()
+            val gone=JSONObject(evidence)
+            val obj=load(settings)
+            val links=obj.optJSONArray("links")?:JSONArray()
+            val before=links.length()
+            for(i in before-1 downTo 0){
+                val link=links.getString(i).substringBefore("#").trim()
+                if(link.startsWith("sub+"))continue
+                val hash=java.security.MessageDigest.getInstance("SHA-256").digest(link.toByteArray())
+                    .joinToString(""){"%02x".format(it)}
+                if(gone.optBoolean(hash))links.remove(i)
+            }
+            if(links.length()!=before)writeLocked(settings,obj)
+            if(marker.readText()==evidence)marker.delete()
         }
-        if(links.length()!=before)save(settings,obj)
-        if(marker.readText()==evidence)marker.delete()
     }
 
-    fun outbound(settings: File, dir: File, country: String, preview: Boolean): JSONObject? {
-        val obj=load(settings)
-        val mode=obj.optString("mode","auto")
-        if(mode=="tor" || preview && !obj.optBoolean("preview_enabled",true)) return null
-        val choice=connection(obj)
-        if (choice=="standalone") return null
+    fun outbound(settings: File, dir: File, country: String, preview: Boolean): JSONObject? =
+        buildOutbound(load(settings), settings, dir, country, preview)
+
+    // The caller owns this snapshot. Reuse its imported list even for large profiles.
+    private fun buildOutbound(obj: JSONObject, settings: File, dir: File, country: String, preview: Boolean): JSONObject? {
+        if (connection(obj) != "vpn" || (preview && !obj.optBoolean("preview_enabled",true))) return null
+        val mode = obj.optString("mode","auto")
         obj.remove("connection")
         obj.remove("igareck")
         obj.put("assist_tls",true)
@@ -187,7 +207,6 @@ internal object ProxyProfiles {
     private fun JSONArray.withProfiles(extra: JSONObject): JSONArray {
         if (extra.optBoolean("assist_tls")) {
             addStream()
-            put(JSONObject().put("type","plastun-stream").put("tag","plastun-ss").put("opaque",true))
         }
         return put(extra)
     }
@@ -216,15 +235,45 @@ internal object ProxyProfiles {
         root.getJSONArray("outbounds").addStream(standalone=true)
         rules.put(JSONObject().put("network","tcp").put("action","route")
             .put("outbound","plastun-stream"))
+        // Only enable detected QUIC where generic UDP was already allowed.
+        // Keep per-app restrictions and the reject for other port 443 traffic.
+        val routed = JSONArray()
+        for (i in 0 until rules.length()) {
+            val rule = rules.getJSONObject(i)
+            val next = rules.optJSONObject(i+1)
+            val allowDatagrams = rule.optString("network")=="udp" && rule.optInt("port")==443 &&
+                rule.optString("action")=="reject" && next?.optString("network")=="udp" &&
+                next.optString("outbound")=="direct"
+            if (allowDatagrams) {
+                routed.put(JSONObject().put("network","udp").put("protocol","quic")
+                    .put("port",443).put("udp_connect",true).put("outbound","plastun-stream"))
+            }
+            routed.put(rule)
+            if (allowDatagrams) {
+                routed.put(JSONObject().put("network","udp").put("action","sniff")
+                    .put("sniffer",JSONArray().put("plastun-discovery")))
+                routed.put(JSONObject().put("network","udp").put("udp_connect",true)
+                    .put("protocol",JSONArray().put("stun").put("plastun-discovery"))
+                    .put("outbound","plastun-stream"))
+            }
+        }
+        route.put("rules",routed)
         route.put("final","direct")
         return root.toString()
     }
 
+    fun usesStarter(profile: JSONObject): Boolean =
+        profile.optString("strategy") != "private" && when (profile.optString("mode","auto")) {
+            "auto", "vless" -> true
+            else -> false
+        }
+
     fun apply(config: String, paths: Paths, country: String, strict: Boolean): String {
         if(strict) return config
-        if(connection(load(paths.settings))=="standalone") return standalone(config)
-        val extra=outbound(paths.settings,File(paths.singBox,"profiles"),country,false) ?: return config
-        if (extra.optString("mode") in setOf("mixed","auto","vless") && extra.optString("strategy") != "private") {
+        val snapshot = load(paths.settings)
+        if(connection(snapshot)=="standalone") return standalone(config)
+        val extra = buildOutbound(snapshot,paths.settings,File(paths.singBox,"profiles"),country,false) ?: return config
+        if (usesStarter(extra)) {
             extra.put("starter", paths.resource(BundledResources.WHITELIST_VLESS).absolutePath)
         }
         val root=JSONObject(config)

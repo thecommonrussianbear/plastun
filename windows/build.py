@@ -36,8 +36,7 @@ def main():
     subprocess.run([sys.executable, ROOT / "scripts/stage-desktop.py", "--portable",
                     "--core", BUILD, "--starters", DATA], check=True)
     native = ROOT / "native/build/windows"
-    for name in ("sing-box.exe", "lyrebird.exe"):
-        shutil.copy(native / name, BIN / name)
+    shutil.copy(native / "sing-box.exe", BIN / "sing-box.exe")
     shutil.copytree(native / "licenses", BIN / "licenses")
     archive = BUILD / "tor.tar.gz"
     fetch(f"https://archive.torproject.org/tor-package-archive/torbrowser/{TOR_VERSION}/"
@@ -74,7 +73,6 @@ def main():
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--console", "--noupx",
         "--name", "Plastun", "--icon", str(BUILD / "plastun.ico"),
         "--paths", str(BUILD),
-        "--hidden-import","pystray._win32","--add-data",f"{ROOT / 'debian/icons/128/plastun.png'};.",
         "--add-data", f"{BIN};bin", "--add-data", f"{DATA};resources",
         "--distpath", str(ROOT / "dist/windows"), "--workpath", str(BUILD / "pyinstaller"),
         "--specpath", str(BUILD), str(BUILD / "plastun.py"),

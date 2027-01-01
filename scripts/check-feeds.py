@@ -8,7 +8,7 @@ import urllib.request
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=ROOT/"native/patches/sing-box/protocol/torunix/profiles.go"
 LIMIT=4<<20
-SCHEME=re.compile(rb"^(?:vless|ss|hy2|hysteria2)://\S+$")
+SCHEME=re.compile(rb"^(?:vless|hy2|hysteria2)://\S+$")
 
 
 def catalog():

@@ -50,26 +50,40 @@ def filter_checks(lines, query="", *, share=False):
     return matches
 
 
-ROWS = {
-    "mode": "Подключение",
-    "fixed_exit": "Выход Tor",
-    "exit_country": "Страна",
-    PROBE_MINUTES: "Интервал авто, мин",
-    "bridges": "Личные мосты",
-    "custom_only": "Только свои мосты",
-    "obfuscated_only": "Только маскируемые",
-    "adaptive_bridges": "Автоподбор мостов",
-    "anti_dpi": "Анти-DPI",
-    "whitelist": "Белые списки / VLESS",
-    "strict_privacy": "Строгая приватность",
-    "allow_direct_resource_bootstrap": "Загрузка без Tor",
-    "strict_udp": "Блокировать UDP",
-    "allow_lan": "Локальная сеть",
-    "direct_domains": "Прямые домены",
-    "applications": "Приложения TUN",
-    "mirrors": "Зеркала ресурсов",
-    "automatic_updates":"Автопроверка обновлений",
+SETTING_GROUPS = {
+    "Система": {
+        "mode": "Режим системы",
+    },
+    "Выход": {
+        "fixed_exit": "Выход Tor",
+        "exit_country": "Страна",
+        PROBE_MINUTES: "Интервал авто, мин",
+    },
+    "Мосты": {
+        "bridges": "Личные мосты",
+        "custom_only": "Только свои мосты",
+        "obfuscated_only": "Только маскируемые",
+        "adaptive_bridges": "Автоподбор мостов",
+        "anti_dpi": "Анти-DPI",
+        "whitelist": "Белые списки / VLESS",
+    },
+    "Защита": {
+        "strict_privacy": "Строгая приватность",
+        "allow_direct_resource_bootstrap": "Загрузка без Tor",
+    },
+    "Маршруты": {
+        "strict_udp": "Блокировать UDP",
+        "allow_lan": "Локальная сеть",
+        "direct_domains": "Прямые домены",
+        "applications": "Приложения TUN",
+    },
+    "Ресурсы": {
+        "mirrors": "Зеркала ресурсов",
+        "automatic_updates":"Проверять обновления",
+    },
 }
+ROWS = {key:label for group in SETTING_GROUPS.values() for key,label in group.items()}
+ROW_GROUP = {key:name for name,fields in SETTING_GROUPS.items() for key in fields}
 TOGGLES = set(ROWS) & resources.DEFAULTS.keys()
 ACTIONS = {"tor": "Tor", "direct": "Напрямую", "block": "Блок"}
 ENTER = (10, 13, curses.KEY_ENTER)
@@ -121,7 +135,13 @@ def write_values(path, previous, changes):
         raise ValueError("Недопустимое поле")
     target = path.with_name("bridges.txt") if "bridges" in changes else path
     original = target.read_bytes() if target.exists() else None
-    current = read_values(path)
+    if "bridges" in changes:
+        current = {"bridges": (original or b"").decode("utf-8").splitlines()}
+    else:
+        raw = json.loads(original.decode("utf-8")) if original is not None else {}
+        current = resources.validate_settings(raw.copy() if isinstance(raw, dict) else raw)
+        current.setdefault("applications", {})
+        current.setdefault("mirrors", {})
     if any(current[key]!=previous[key] for key in changes):
         raise ValueError("Поле изменилось. Откройте настройки заново")
     if "bridges" in changes:
@@ -131,10 +151,13 @@ def write_values(path, previous, changes):
             raise ValueError("Некорректные строки мостов")
         content = "".join(line + "\n" for line in value).encode()
     else:
-        data = json.loads(original.decode("utf-8")) if original is not None else {}
-        data.update(changes)
+        # Migrate the previous settings before applying new pins. Keep implicit defaults implicit.
+        # Legacy links are ignored on migration, but never report a new unsupported entry as saved.
+        normalized = resources.validate_settings({**current, **changes})
+        if any(normalized[k]!=changes[k] for k in ("proxy_links","imported_links") if k in changes):
+            raise ValueError("Поддерживаются только VLESS и Hysteria2")
+        data = {key: normalized.get(key, val) for key, val in {**raw, **changes}.items()}
         content = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
-        resources.validate_settings(json.loads(content))
     if (target.read_bytes() if target.exists() else None) != original:
         raise ValueError("Файл изменился. Повторите ввод")
     resources.save(target, content)
@@ -266,6 +289,8 @@ class SettingsPage:
             except curses.error:
                 pass
 
+        if not self.section:
+            title=ROW_GROUP[rows[self.index]]
         line(start, f"{title}   {self.index+1}/{len(rows)}   ↑↓ Tab", style)
         for pos in range(self.top, min(self.top+capacity, len(rows))):
             y = start + 1 + pos - self.top
@@ -274,17 +299,21 @@ class SettingsPage:
             active = pos == self.index
             if active and self.text is not None:
                 name = ROWS[key] if not self.section else "Значение"
-                space = max(3, width-len(name)-13)
+                space = max(3, width-len(name)-13-(12 if not self.section and width>=66 else 0))
                 offset = max(0, self.cursor-space+1)
                 visible = (self.text[:self.cursor] + "▏" + self.text[self.cursor:])[offset:offset+space]
                 label = f"{name}  [ {visible:<{space}} ]"
             else:
-                label = self.describe(key, width)
+                label = self.describe(key, width-12 if not self.section and width>=66 else width)
+            if not self.section and width>=66:
+                group=ROW_GROUP[key] if pos==self.top or ROW_GROUP[key]!=ROW_GROUP[rows[pos-1]] else ""
+                label=f"{group:<10}  {label}"
             line(y, ("› " if active else "  ") + label, selected if active else 0)
         key = self.section or rows[self.index]
         hint = HINTS.get(key, "")
         if key == "exit_country" and self.text is not None:
             hint = EXIT_COUNTRY_NAMES.get(self.text.upper(), hint)
+        end=min(end,start+len(self.targets)+2)
         line(end, self.message or hint, style)
         if self.text is not None:
             help_text = "Enter сохранить · Esc отменить"
@@ -292,7 +321,7 @@ class SettingsPage:
             help_text = ("Пробел маршрут · Del удалить · Esc назад" if self.section == "applications"
                          else "Enter правка · Del удалить · Esc назад")
         else:
-            help_text = "Enter изменить · M режим · Q выход"
+            help_text = "Enter изменить · M режим"
         line(end+1, help_text, style)
 
     def save(self, key, value):
@@ -485,7 +514,7 @@ class SettingsPage:
 
 
 def notify_import(folder,policy,*,system=False):
-    if not resources.profile_options(policy,folder) or policy["profile_mode"]=="manual" or policy["strategy"]=="private":
+    if not resources.uses_vpn(policy) or policy["profile_mode"]=="manual" or policy["strategy"]=="private":
         return
     content=json.dumps(policy["imported_links"],ensure_ascii=False).encode()
     if not system:
@@ -541,7 +570,8 @@ def read_report(folder):
         keys=("ID","Country","Protocol","IP")
         data["Servers"]=[row for row in rows if isinstance(row,dict)
                          and all(isinstance(row.get(k),str) for k in keys)
-                         and row["ID"] and type(row.get("MS")) is int] if isinstance(rows,list) else []
+                         and row["ID"] and row["Protocol"].lower() in PROTOCOLS
+                         and type(row.get("MS")) is int] if isinstance(rows,list) else []
         return data
     except (ValueError,OSError):
         return {}
@@ -557,7 +587,7 @@ if __name__ == "__main__":
         folder=Path("/var/lib/plastun/profiles")
         def start_preview(policy,restart=False):
             if running:return
-            eligible=resources.profile_options(policy,folder,True) or resources.tor_preview_allowed(policy)
+            eligible=(resources.uses_vpn(policy) and policy.get("preview_enabled",True)) or resources.tor_preview_allowed(policy)
             action=("restart" if restart else "reload-or-restart") if eligible else "stop"
             subprocess.run(["/usr/bin/systemctl","--no-block",action,"plastun-preview.service"],
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
@@ -573,7 +603,7 @@ if __name__ == "__main__":
             start_preview(values)
             print(json.dumps({k:values[k] for k in ("profile_mode","strict_privacy","automatic_updates","exit_country")}))
         elif request==["refresh"]:
-            if not folder.is_dir() or not resources.profile_options(read_values(config),folder):
+            if not folder.is_dir() or not resources.uses_vpn(read_values(config)):
                 raise ValueError("Выберите VPN")
             # Never follow a service-provided link from a privileged process.
             import os
@@ -613,7 +643,7 @@ def version_parts(value,*,release=False):
     import re
     part=r"(0|[1-9][0-9]{0,8})"
     number=r"\.".join([part]*3)
-    pattern="v"+number if release else number+r"([-~]dev)?"
+    pattern="v"+number if release else number+r"([-~](?:dev|reality\.(?:0|[1-9][0-9]{0,8})))?"
     match=re.fullmatch(pattern,value) if isinstance(value,str) else None
     if not match:raise ValueError("Неверный номер версии")
     return tuple(int(match[i]) for i in (1,2,3))+(int(release or not match[4]),)
@@ -694,13 +724,17 @@ def latest(*, details=None):
 
 
 def route_summary(policy):
+    if resources.standalone(policy):
+        return "Anti-DPI · сайты видят ваш IP"
     if policy.get("strict_privacy"):
         return "Строгий режим · Tor · блок UDP и LAN"
     return "Россия → напрямую · Остальной TCP → маршрут"
 
 
-def network_keys(active,width):
+def network_keys(active,width,dpi=False):
     action="Отключить" if active else "Подключить"
+    if dpi:
+        return f"Enter {action} · P Тип подключения · ? Помощь" if width>=52 else "Enter  P  ?"
     for text in (f"[Enter] {action}  [N] Сменить сервер  [C] Страна  [P] Тип подключения  [S] Рейтинг  [?] Помощь",
                  f"Enter {action} · N Сменить · C Страна · P Тип · S Рейтинг · ? Помощь",
                  f"Enter {action}  C Страна  P Тип  ?"):
@@ -708,10 +742,46 @@ def network_keys(active,width):
     return "Enter  C  P  ?"
 
 
+def country_colors():
+    try:
+        if curses.has_colors() and curses.COLORS>=256 and curses.COLOR_PAIRS>8:
+            for pair,fg,bg in ((6,255,234),(7,255,236),(8,231,24)):
+                curses.init_pair(pair,fg,bg)
+            return tuple(curses.color_pair(i) for i in (6,7,8))
+    except curses.error:
+        pass
+    return (0,0,curses.A_REVERSE)
+
+
+def detail_page(screen,items,visible,pos,count,width,colors):
+    pages=[0]
+    used=0
+    for n,i in enumerate(visible):
+        height=min(count,items[i].count("\n")+1)
+        if used+height>count:
+            pages.append(n)
+            used=0
+        used+=height
+    page=max(k for k,start in enumerate(pages) if start<=pos)
+    start=pages[page]
+    end=pages[page+1] if page+1<len(pages) else len(visible)
+    y=1
+    for n in range(start,end):
+        base=colors[2 if n==pos else n%2]
+        for j,line in enumerate(items[visible[n]].splitlines()[:count]):
+            marker="> " if n==pos and j==0 else "  "
+            text=marker+("   " if j else "")+line
+            screen.addnstr(y,0,text.ljust(width),width,base|(curses.A_DIM if j else curses.A_BOLD))
+            y+=1
+    return pages[page-1],pages[(page+1)%len(pages)],y
+
+
 def choose(screen,title,items,refresh=None,*,initial=0,search=False):
     if not items:
         return None
     screen.timeout(500 if refresh else -1)
+    detailed=search or any("\n" in item for item in items)
+    colors=country_colors() if detailed else None
     pos=initial if 0<=initial<len(items) else 0
     query=""
     selected=None
@@ -720,16 +790,31 @@ def choose(screen,title,items,refresh=None,*,initial=0,search=False):
             h,w=screen.getmaxyx()
             count=max(1,h-2)
             screen.erase()
-            visible=[i for i,label in enumerate(items) if not query or query.casefold() in label.casefold()]
+            if h<2 or w<2:
+                if screen.getch()==27:return None
+                continue
+            visible=[i for i,label in enumerate(items) if not query or query.casefold() in label.partition("\n")[0].casefold()]
             if selected:
                 pos=next((n for n,i in enumerate(visible) if items[i].split()[0]==selected),0)
                 selected=None
-            header=("Поиск · "+query if query else title+(" · Поиск по названию или коду" if search else ""))
-            screen.addnstr(0,0,header+" · Enter / Esc",max(1,w-1))
-            start=pos//count*count
-            for n,i in enumerate(visible[start:start+count]):
-                screen.addnstr(n+1,0,items[i],max(1,w-1),curses.A_REVERSE if start+n==pos else 0)
-            if not visible:screen.addnstr(1,0,"Нет совпадений",max(1,w-1))
+            header="Поиск · "+query if query else title
+            number=f"{pos+1 if visible else 0}/{len(visible)}"
+            width=max(1,w-1)
+            left=max(0,width-len(number)-1)
+            screen.addnstr(0,0,header[:left].ljust(left)+" "+number,width,curses.A_BOLD)
+            if detailed:
+                prev_page,next_page,bottom=detail_page(screen,items,visible,pos,count,max(1,w-1),colors)
+            else:
+                start=pos//count*count
+                for n,i in enumerate(visible[start:start+count]):
+                    screen.addnstr(n+1,0,items[i],max(1,w-1),curses.A_REVERSE if start+n==pos else 0)
+            if not visible:screen.addnstr(1,0,"Нет совпадений",width)
+            if h>=3:
+                if not detailed:bottom=1+min(count,len(visible)-start)
+                help_text="↑↓ Выбор · Enter · Esc"
+                if search:help_text+=" · Поиск по стране или коду"
+                elif len(visible)>count:help_text+=" · PgUp/PgDn"
+                screen.addnstr(max(2,bottom),0,help_text,width,curses.A_DIM)
             try:key=screen.get_wch() if search else screen.getch()
             except curses.error:key=-1
             if isinstance(key,str):key=ord(key)
@@ -749,12 +834,18 @@ def choose(screen,title,items,refresh=None,*,initial=0,search=False):
                 continue
             if not visible:continue
             if key in (10,13,curses.KEY_ENTER):return visible[pos]
+            if key in (curses.KEY_HOME,curses.KEY_END):
+                pos=0 if key==curses.KEY_HOME else len(visible)-1
+                continue
+            if detailed and key in (curses.KEY_NPAGE,curses.KEY_PPAGE):
+                pos=next_page if key==curses.KEY_NPAGE else prev_page
+                continue
             pos=(pos+{curses.KEY_UP:-1,curses.KEY_DOWN:1,curses.KEY_NPAGE:count,curses.KEY_PPAGE:-count}.get(key,0))%len(visible)
     finally:
         screen.timeout(200)
 
 
-PROTOCOLS=set(resources.MODE_LABELS)-{"mixed","proxy","auto","manual"}
+PROTOCOLS = resources.VPN_PROTOCOLS | {"tor"}
 
 def measured(stats,country=""):
     if not isinstance(stats,dict):return
@@ -768,24 +859,31 @@ def measured(stats,country=""):
 def accepts(mode,p):
     if (mode=="manual")!=p.startswith("_manual:"):return False
     p=p.removeprefix("_manual:")
-    return {"mixed":p not in ("http","socks"),"auto":p not in ("http","socks","tor"),
-            "manual":p!="tor","proxy":p not in ("tor","vless")}.get(mode,p==mode)
+    if mode=="mixed":return p in PROTOCOLS
+    if mode in ("auto","manual"):return p in resources.VPN_PROTOCOLS
+    return p in PROTOCOLS and p==mode
 
 def mode_choices(stats,country):
     found={p for _,p,_ in measured(stats,country)}
     return [(key,label) for key,label in resources.MODE_LABELS.items()
-            if (key=="mixed" and not country) or any(accepts(key,p) for p in found)]
+            if any(accepts(key,p) for p in found)]
 
 def connection_types(stats,country):
-    found=dict(mode_choices(stats,country))
-    return [(key,resources.type_label(key)) for key in ("auto","tor") if key=="tor" or not country or key in found]
+    keys=["tor","antidpi"]
+    if not country:
+        keys.append("auto")
+    else:
+        found=dict(mode_choices(stats,country))
+        if "auto" in found:keys.append("auto")
+        elif "manual" in found:keys.append("manual")
+    return [(key,resources.type_label(key)) for key in keys]
 
 def protocols(stats,country):
     choices=dict(mode_choices(stats,country))
     return ([("auto","По скорости")] if not country or "auto" in choices else [])+[
-        (key,label) for key,label in choices.items() if key not in ("auto","mixed","tor")]
+        (key,label) for key,label in choices.items() if key not in ("auto","tor")]
 
-def countries(stats,mode):
+def countries(stats,mode,*,multiline=False):
     groups={code:[] for code in EXIT_COUNTRY_NAMES} if mode=="tor" else {}
     for code,p,ms in measured(stats):
         if not accepts(mode,p):continue
@@ -796,9 +894,16 @@ def countries(stats,mode):
     for code,pairs in groups.items():
         pairs.sort()
         speed,delay,_=pairs[0] if pairs else (0,float("inf"),"")
-        rate=(f"{-speed/1000:.2f} Мбит/с · ".replace(".",",") if speed else "")
-        detail=" · ".join(f"{p} {ms} мс" for _,ms,p in pairs) or "Нет подтверждённого выхода"
-        result.append((speed,delay,code.lower(),code+" "+EXIT_COUNTRY_NAMES[code]+" "+rate+detail))
+        separator="\n" if multiline else " · "
+        def measurement(pair):
+            neg_speed,ms,protocol=pair
+            rate=f"{-neg_speed/1000:.2f} Мбит/с".replace(".",",") if neg_speed else ""
+            label=f"{protocol} {ms} мс"
+            if not rate:return label
+            return label+" · "+rate if multiline else rate+" · "+label
+        detail=separator.join(map(measurement,pairs)) or "Нет подтверждённого выхода"
+        title=code+" "+EXIT_COUNTRY_NAMES[code]
+        result.append((speed,delay,code.lower(),title+("\n" if multiline else " ")+detail))
     return [("","Авто")]+[(key,label) for _,_,key,label in sorted(result)]
 
 
@@ -809,6 +914,8 @@ def input_line(screen,hidden=False):
     try:
         while True:
             width=max(1,screen.getmaxyx()[1]-2)
+            if screen.getmaxyx()[0]>3:
+                screen.addnstr(3,0,"Enter подтвердить · Esc отменить",width,curses.A_DIM)
             screen.move(1,0)
             screen.clrtoeol()
             text=("•"*min(width,len(chars)) if hidden else "".join(chars[-width:]))
@@ -926,11 +1033,11 @@ class Profiles:
             self.signature=sig
             if system:
                 self.next_authorized_check=0
-            item=resources.profile_options(self.policy,self.folder,True)
-            if item and not active and self.binary.is_file():
+            item=None if active else resources.profile_options(self.policy,self.folder,True)
+            if item and self.binary.is_file():
                 self.folder.mkdir(parents=True,exist_ok=True)
                 (self.folder/"done").unlink(missing_ok=True)
-                cfg={"log":{"disabled":True},"outbounds":[{"type":"direct","tag":"direct"},item]}
+                cfg=resources.preview_config(item)
                 child=subprocess.Popen([str(self.binary),"run","-c","stdin"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                 self.preview=child
@@ -941,8 +1048,7 @@ class Profiles:
                 threading.Thread(target=send,daemon=True).start()
         # Tor-only connections have no VPN profile writer. Continue expiring
         # inactive profile history while the user stays connected to Tor.
-        vpn_writer = active and (system or (not self.policy.get("strict_privacy")
-                                                and self.policy.get("profile_mode", "tor") != "tor"))
+        vpn_writer = active and (system or resources.uses_vpn(self.policy))
         self.log_cleanup.tick(self.preview is not None or vpn_writer)
         if (not system and not active and self.binary.is_file() and resources.tor_preview_allowed(self.policy)
                 and time.monotonic()>=self.tor_due and not (self.tor_worker and self.tor_worker.is_alive())):
@@ -995,7 +1101,7 @@ class Profiles:
                 "Q       Выход из приложения"])
             return " "
         if k=="r" and not self.system:
-            if not resources.profile_options(self.policy,self.folder):return "В этом режиме нет списка прокси"
+            if not resources.uses_vpn(self.policy):return "В этом режиме нет списка прокси"
             self.folder.mkdir(parents=True,exist_ok=True)
             (self.folder/"refresh").touch()
             return "Обновление списков запрошено"
@@ -1025,33 +1131,36 @@ class Profiles:
                 i=choose(screen,"Обновление списков",[f"{x} мин" for x in minutes],initial=minutes.index(val["refresh_minutes"]) if val["refresh_minutes"] in minutes else 0)
                 if i is not None:return save("refresh_minutes",minutes[i])
             elif k in "cdpt":
-                if k=="d" and val["profile_mode"]=="tor":return "Сначала выберите VPN"
+                if k=="c" and resources.standalone(val):return "Anti-DPI использует вашу сеть"
+                if k=="d" and val["profile_mode"] in ("tor","antidpi"):return "Сначала выберите VPN"
                 field={"d":"profile_mode","c":"exit_country","p":"profile_mode","t":"strategy"}[k]
                 def choices():
                     if k=="t":return list(resources.STRATEGY_LABELS.items())
                     stats=read("countries.json")
-                    if k=="c":return countries(stats,"tor" if val["strict_privacy"] else val["profile_mode"])
+                    if k=="c":return countries(stats,"tor" if val["strict_privacy"] else val["profile_mode"],multiline=True)
                     return (connection_types if k=="p" else protocols)(stats,val["exit_country"])
                 items=choices()
                 if not items:return "Нет проверенных маршрутов · выберите страну Авто"
                 title={"d":"Дополнительно · Протокол VPN","c":"Страна","p":"Тип подключения","t":"Стратегия"}[k]
-                if k=="c" and val["profile_mode"] in ("mixed","tor") and not val["strict_privacy"]:
+                if k=="c" and val["profile_mode"]=="tor" and not val["strict_privacy"]:
                     title+=val.get("_progress","") if self.system else tor_progress(self.folder)
                 refresh=None
-                if k in "cp" and not self.system and not val["strict_privacy"]:
+                if k=="c" and not self.system and not val["strict_privacy"]:
                     def refresh():
-                        live=dict(choices())
-                        items[:]=list(live.items())
-                        if k=="p":return title,[label for _,label in items]
-                        extra=tor_progress(self.folder) if val["profile_mode"] in ("mixed","tor") else ""
+                        items[:]=choices()
+                        extra=tor_progress(self.folder) if val["profile_mode"]=="tor" else ""
                         return "Страна"+extra,[label for _,label in items]
-                initial=next((n for n,(code,_) in enumerate(items) if code==val[field]),0)
+                current=val[field]
+                if k=="p" and current not in ("tor","antidpi"):current="manual" if "manual" in dict(items) else "auto"
+                initial=next((n for n,(code,_) in enumerate(items) if code==current),0)
                 i=choose(screen,title,[x[1] for x in items],refresh,initial=initial,search=k=="c")
                 if i is not None:
-                    if k=="p" and items[i][0]=="auto" and val[field]!="tor":return "VPN уже выбран"
+                    if k=="p" and val[field] not in ("tor","antidpi"):
+                        if items[i][0]=="auto" or items[i][0]==val[field]:return "VPN уже выбран"
                     return save(field,items[i][0])
             elif k=="b":return save("preview_enabled",not val["preview_enabled"])
             elif k=="x":
+                if not val["proxy_links"]:return "Нет личных серверов"
                 if choose(screen,"Удалить последний личный сервер?",["Нет","Да"])==1:return save("proxy_links",val["proxy_links"][:-1])
             elif k in "lie":
                 screen.erase()
@@ -1074,8 +1183,18 @@ class Profiles:
                     choose(screen,"Источники",[f"{s} · {v}" for s,v in (stats.get("Sources") or {}).items()] or ["Нет результатов проверки"])
                 else:
                     rows=stats.get("Servers") or []
-                    i=choose(screen,"Рейтинг и источники",["Сбросить правила"]+[f"{r['Country'] or 'Без страны'} {r['Protocol'].upper()} {r['MS']} мс {r['IP']}"+(f" · {r['SpeedKbps']} кбит/с · {r.get('Stability',0)}%" if r.get("SpeedKbps") else "") for r in rows])
-                    if i==0:return save("route_rules",[])
+                    labels=["Сбросить правила"]
+                    for r in rows:
+                        title=f"{r['Country'] or 'Без страны'} · {r['Protocol'].upper()} · {r['MS']} мс"
+                        speed=r.get("SpeedKbps")
+                        if type(speed) is int and speed>0:
+                            title+=f"\n{speed} кбит/с"
+                            if type(r.get("Stability")) is int:
+                                title+=f" · {r['Stability']}%"
+                        labels.append(title+"\n"+r["IP"])
+                    i=choose(screen,"Рейтинг",labels,initial=1 if rows else 0)
+                    if i==0 and choose(screen,"Сбросить все правила серверов?",["Нет","Да"])==1:
+                        return save("route_rules",[])
                     if i:
                         ident=rows[i-1]["ID"]
                         j=choose(screen,"Сервер",["Закрепить","Избранное","Блокировать","Сбросить"])

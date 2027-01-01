@@ -15,7 +15,7 @@ PROFILES = "files/sing-box/profiles/"
 SITES = [("https://example.com/", "Example Domain"),
          ("https://www.iana.org/domains/reserved", "IANA-managed Reserved Domains"),
          ("https://example.org/", "Example Domain")]
-PROTOCOLS = {"vless", "shadowsocks", "hysteria2"}
+PROTOCOLS = {"vless", "hysteria2"}
 
 
 def adb(*args):
@@ -75,14 +75,7 @@ def evidence(lines, host, protocol=None):
             return None
         if "outbound/plastun-profiles[" in msg and msg.endswith("connection to " + host + ":443"):
             events.add("vpn")
-        if protocol == "shadowsocks":
-            if "stream Shadowsocks TCP " in msg:
-                events.add("dial")
-            if "outbound/plastun-stream[plastun-ss]" in msg and re.search(r"stream rx bytes=[1-9]", msg):
-                events.add("reply")
     for stream, events in streams.items():
-        if protocol == "shadowsocks" and not {"dial", "reply"} <= events:
-            continue
         if {"chrome", "vpn"} <= events and events & {"v4", "v6"}:
             return stream, sorted(events & {"v4", "v6"})
     return None

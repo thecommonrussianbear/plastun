@@ -100,14 +100,16 @@ func TestTLSRecords(t *testing.T) {
 		t.Fatal("payload changed")
 	}
 }
-func TestFacebookHost(t *testing.T) {
-	for host, want := range map[string]bool{"facebook.com": true, "WWW.facebook.com.": true, "a.fbcdn.net": true, "notfacebook.com": false, "facebook.com.example": false, "": false} {
-		if facebookHost(host) != want {
-			t.Fatal(host)
-		}
+func TestDestinationIsolation(t *testing.T) {
+	tr := &transport{standalone: true}
+	pick := func(host, family string) *selection {
+		return tr.choice(M.Socksaddr{Fqdn: host, Port: 443}, true, family)
+	}
+	a := pick("EXAMPLE.org.", "IPv4")
+	if a != pick("example.org", "IPv4") || a == pick("example.org", "IPv6") || a == pick("cdn.example.org", "IPv4") {
+		t.Fatal("destination key")
 	}
 }
-
 func TestStandaloneTCP(t *testing.T) {
 	seed := &recorder{}
 	_ = tls.Client(seed, &tls.Config{ServerName: "www.facebook.com"}).Handshake()
@@ -151,7 +153,11 @@ func TestStandaloneTCP(t *testing.T) {
 
 func TestSelection(t *testing.T) {
 	tr := new(transport)
-	next := func() *firstRecord { c := new(firstRecord); tr.choices[0].apply(c, false); return c }
+	next := func() *firstRecord {
+		c := new(firstRecord)
+		tr.choice(M.ParseSocksaddr("example.org:443"), false, "IPv4").apply(c, false)
+		return c
+	}
 	a, b := next(), next()
 	a.outcome(false)
 	b.outcome(false)
@@ -207,37 +213,90 @@ func TestVPNChoices(t *testing.T) {
 	tr := new(transport)
 	a := M.ParseSocksaddr("192.0.2.1:443")
 	b := M.ParseSocksaddr("192.0.2.1:8443")
-	prev := tr.vpnChoice(a, true)
+	prev := tr.choice(a, true, "IPv4")
 	x := new(firstRecord)
 	prev.apply(x, true)
 	if !x.independent {
 		t.Fatal("mobile choice")
 	}
 	x.outcome(false)
-	if tr.vpnChoice(a, true) != prev || tr.vpnChoice(b, true) == prev || tr.vpnChoice(a, false) == prev {
+	if tr.choice(a, true, "IPv4") != prev || tr.choice(b, true, "IPv4") == prev || tr.choice(a, false, "IPv4") == prev {
 		t.Fatal("endpoint isolation")
 	}
 	y := new(firstRecord)
-	tr.vpnChoice(a, true).apply(y, true)
+	tr.choice(a, true, "IPv4").apply(y, true)
 	if !y.segment || y.independent {
 		t.Fatal("no rotation")
 	}
 	tr.InterfaceUpdated(nil)
-	if tr.vpnChoice(a, true) == prev {
+	if tr.choice(a, true, "IPv4") == prev {
 		t.Fatal("old network")
 	}
 }
 
-func TestOpaqueStream(t *testing.T) {
-	r := &recorder{}
-	c := &firstRecord{Conn: r, opaque: true, records: true}
-	data := bytes.Repeat([]byte{22, 3, 1, 0, 2, 1, 3}, 100)
-	for range 2 {
-		if n, err := c.Write(data); err != nil || n != len(data) {
-			t.Fatal(n, err)
+func TestFirstResponse(t *testing.T) {
+	for _, v := range []byte{21, 22, 'H'} {
+		a, b := net.Pipe()
+		s := new(selection)
+		c := &firstRecord{Conn: a}
+		s.apply(c, false)
+		c.attempted.Store(true)
+		go func() { defer b.Close(); b.Write([]byte{v}) }()
+		c.Read(make([]byte, 1))
+		c.Read(make([]byte, 1))
+		a.Close()
+		if (s.generation.Load() == strategyCount) != (v == 22) {
+			t.Fatal(v)
 		}
 	}
-	if len(r.sent) != 3 || len(r.sent[0]) != 1 || !bytes.Equal(bytes.Join(r.sent, nil), bytes.Repeat(data, 2)) {
-		t.Fatal("opaque bytes changed")
+}
+
+func TestCompatibleProfiles(t *testing.T) {
+	seed := new(recorder)
+	_ = tls.Client(seed, &tls.Config{ServerName: "a.test.example"}).Handshake()
+	hello := seed.sent[0]
+	for i := uint64(4); i < strategyCount; i++ {
+		for _, offset := range []int{0, 3, 17, len(hello) - 1} {
+			r := new(recorder)
+			c := &firstRecord{Conn: r}
+			s := new(selection)
+			s.generation.Store(i)
+			s.apply(c, false)
+			if offset != 0 {
+				c.Write(hello[:offset])
+			}
+			n, e := c.Write(hello[offset:])
+			if e != nil || n != len(hello)-offset || !bytes.Equal(bytes.Join(r.sent, nil), hello) {
+				t.Fatal(i, offset, n, e)
+			}
+			if offset == 0 && len(r.sent) < 2 {
+				t.Fatal("no split", i)
+			}
+			for _, part := range r.sent {
+				if len(part) == 0 {
+					t.Fatal("empty segment", i)
+				}
+			}
+		}
+	}
+}
+
+func TestSlowHandshakeDoesNotOverrideNextChoice(t *testing.T) {
+	s := new(selection)
+	c := new(firstRecord)
+	s.apply(c, false)
+	c.attempted.Store(true)
+	c.advanceSlow()
+	c.finish(false)
+	if s.generation.Load() != 1 {
+		t.Fatal("advanced twice")
+	}
+	d := new(firstRecord)
+	s.apply(d, false)
+	d.attempted.Store(true)
+	d.finish(true)
+	d.advanceSlow()
+	if s.generation.Load() != 1+strategyCount {
+		t.Fatal("success displaced")
 	}
 }

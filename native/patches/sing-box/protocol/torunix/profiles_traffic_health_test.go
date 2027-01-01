@@ -174,7 +174,7 @@ func checkVPNActiveTrafficEvidence(t *testing.T) {
 
 func TestSubsecondDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		g := &profiles{}
+		g := &profiles{cfg: ProfileOptions{Dir: t.TempDir()}}
 		c := &candidate{result: result{Protocol: "vless", ID: "active"}, live: initialOutbound{}}
 		g.selectRoute(c)
 		g.delivery.received()

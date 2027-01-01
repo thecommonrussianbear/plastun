@@ -9,7 +9,7 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CORE = ("plastun_logs.py", "dashboard.py","run", "settings_ui.py", "exit_pin.py", "resources.py", "bridge_health.py", "shared_policy.py", "vless.py")
+CORE = ("plastun_logs.py", "run", "settings_ui.py", "exit_pin.py", "resources.py", "bridge_health.py", "shared_policy.py", "vless.py")
 
 
 def stage_core(destination, portable):
@@ -21,7 +21,6 @@ def stage_core(destination, portable):
     if os.getenv("PLASTUN_VERSION_NAME"):
         ui.write_text(ui.read_text(encoding="utf-8").replace('"0.1.0-dev"',repr(os.environ["PLASTUN_VERSION_NAME"])),encoding="utf-8")
     if portable:
-        shutil.copy(ROOT / "windows/tray_win.py", destination)
         shutil.copy(ROOT / "portable/client.py", destination / "plastun.py")
         shutil.copy(ROOT / "portable/platform_linux.py", destination)
         shutil.copy(ROOT / "windows/platform_win.py", destination)

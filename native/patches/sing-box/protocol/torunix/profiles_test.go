@@ -21,12 +21,12 @@ import (
 )
 
 func TestServerLinks(t *testing.T) {
-	for _, s := range []string{"hy2://secret@host:443", "hy2://pw@host:443", "vless://id@host:443?security=tls", "ss://aes-256-gcm:pw@host:80"} {
+	for _, s := range []string{"hy2://secret@host:443", "hy2://pw@host:443", "vless://id@host:443?security=tls"} {
 		if _, p := parseServer(s); p == nil {
 			t.Fatal(s)
 		}
 	}
-	for _, s := range []string{"vless://id@host:443", "socks://host", "socks5://host:90", "http://host:8080", "https://host:443", "tuic://id:pw@host:443", "trojan://pw@host:443", "http://:80", "file:///etc/passwd", "vless://id@host:443?security=reality", "tuic://id@host:443"} {
+	for _, s := range []string{"ss://aes-256-gcm:pw@host:80", "vless://id@host:443", "socks://host", "socks5://host:90", "http://host:8080", "https://host:443", "tuic://id:pw@host:443", "trojan://pw@host:443", "http://:80", "file:///etc/passwd", "vless://id@host:443?security=reality", "tuic://id@host:443"} {
 		if _, p := parseServer(s); p != nil {
 			t.Fatal(s)
 		}

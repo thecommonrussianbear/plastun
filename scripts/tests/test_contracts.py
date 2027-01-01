@@ -26,7 +26,7 @@ class Contracts(unittest.TestCase):
             self.assertEqual(pairs,list(policy[name.lower()].items()))
             self.assertEqual(pairs,list(values.items()))
             self.assertEqual(len(set(values.values())),len(values))
-            self.assertIn(key.upper()+" = tuple("+name+")",desktop)
+            self.assertIn('MODES = (*MODE_LABELS, "antidpi")' if key=="modes" else "STRATEGIES = tuple(STRATEGY_LABELS)",desktop)
             self.assertIn("val "+key+" = SharedPolicy."+name+".keys.toList()",kotlin)
 
     def test_probes_never_share_main_process(self):
@@ -42,7 +42,7 @@ class Contracts(unittest.TestCase):
     def test_resources_and_source_archive(self):
         for p in ANDROID.rglob("*.xml"):ET.parse(p)
         for f in ("gradle/wrapper/gradle-wrapper.jar","native/build-libbox.sh","debian/plastun-preview.service",
-                  "scripts/android-preview.sh","scripts/check-tor-preview.py","windows/tray_win.py"):
+                  "scripts/android-preview.sh","scripts/check-tor-preview.py","windows/tui-start.ps1"):
             self.assertGreater((ROOT/f).stat().st_size,0)
         workflow=(ROOT/".github/workflows/build.yml").read_text(encoding="utf-8")
         self.assertIn("  workflow_dispatch:",workflow)

@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -77,11 +78,6 @@ fun AppsScreen() {
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            "> касание режима: ПРАВИЛА → НАПРЯМУЮ → TOR → БЛОК\n" +
-                "НАПРЯМУЮ — приложение вне VPN; TOR — внешний TCP через Tor, UDP блокируется; БЛОК — запрет трафика и DNS.",
-            style = MaterialTheme.typography.bodySmall,
-        )
         BasicTextField(
             value = query,
             onValueChange = { query = it },
@@ -94,45 +90,58 @@ fun AppsScreen() {
                 inner()
             },
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (f in AppFilter.entries) Chip(f.label, f == filter) { filter = f }
             Chip("СИСТ", showSystem) { showSystem = !showSystem }
         }
-        PixelButton(
-            "Банки и госуслуги → напрямую",
-            {
-                val installed = apps.orEmpty().map { it.pkg }.toSet()
-                val found = AppRules.RUSSIAN_SERVICES.filter { it in installed }
-                if (found.isEmpty()) {
-                    Toast.makeText(context, "Не найдено", Toast.LENGTH_SHORT).show()
-                } else if (change(found.associateWith { AppRules.Mode.DIRECT })) {
-                    Toast.makeText(context, "Напрямую: ${found.size}", Toast.LENGTH_SHORT).show()
-                }
-            },
-            Modifier.fillMaxWidth(),
-            height = 40.dp,
-        )
-
         val list = apps
         if (list == null) {
             Text("> чтение списка приложений…", style = MaterialTheme.typography.bodySmall)
             return@Column
         }
-        val shown = list.filter { app ->
-            val mode = modes[app.pkg] ?: AppRules.Mode.RULES
-            (showSystem || !app.system || mode != AppRules.Mode.RULES) &&
-                when (filter) {
-                    AppFilter.ALL -> true
-                    AppFilter.DIRECT -> mode == AppRules.Mode.DIRECT
-                    AppFilter.TOR -> mode == AppRules.Mode.TOR
-                    AppFilter.BLOCK -> mode == AppRules.Mode.BLOCK
-                } &&
-                (query.isBlank() || app.label.contains(query, true) || app.pkg.contains(query, true))
+        val shown = remember(list, modes, showSystem, filter, query) {
+            list.filter { app ->
+                val mode = modes[app.pkg] ?: AppRules.Mode.RULES
+                (showSystem || !app.system || mode != AppRules.Mode.RULES) &&
+                    when (filter) {
+                        AppFilter.ALL -> true
+                        AppFilter.DIRECT -> mode == AppRules.Mode.DIRECT
+                        AppFilter.TOR -> mode == AppRules.Mode.TOR
+                        AppFilter.BLOCK -> mode == AppRules.Mode.BLOCK
+                    } &&
+                    (query.isBlank() || app.label.contains(query, true) || app.pkg.contains(query, true))
+            }
         }
         Text("> ${shown.size} из ${list.size}", style = MaterialTheme.typography.bodySmall)
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f).border(2.dp, Px.Border).background(Px.Panel),
         ) {
+            if (shown.isEmpty()) item {
+                Text("Нет совпадений. Проверьте поиск и фильтры.", Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            if (query.isBlank() && filter == AppFilter.ALL) item {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "> касание режима: ПРАВИЛА → НАПРЯМУЮ → TOR → БЛОК\n" +
+                            "НАПРЯМУЮ — приложение вне VPN; TOR — внешний TCP через Tor, UDP блокируется; БЛОК — запрет трафика и DNS.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    PixelButton(
+                        "Банки и госуслуги → напрямую",
+                        {
+                            val installed = list.map { it.pkg }.toSet()
+                            val found = AppRules.RUSSIAN_SERVICES.filter { it in installed }
+                            if (found.isEmpty()) {
+                                Toast.makeText(context, "Не найдено", Toast.LENGTH_SHORT).show()
+                            } else if (change(found.associateWith { AppRules.Mode.DIRECT })) {
+                                Toast.makeText(context, "Напрямую: ${found.size}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        Modifier.fillMaxWidth(),
+                    )
+                }
+            }
             items(shown, key = { it.pkg }) { app ->
                 val mode = modes[app.pkg] ?: AppRules.Mode.RULES
                 AppRow(app, mode, icons) {

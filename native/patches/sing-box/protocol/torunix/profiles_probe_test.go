@@ -276,7 +276,7 @@ func TestVPNTransportSelection(t *testing.T) {
 		{"vless", true, true, false, true, false},
 		{"vless", true, false, true, false, true},
 		{"vless", true, true, true, true, false},
-		{"hysteria2", true, false, false, false, false},
+		{"hysteria2", true, false, false, false, true},
 		{"tuic", true, true, false, false, false},
 		{"shadowsocks", true, false, false, false, false},
 	} {

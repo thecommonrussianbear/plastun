@@ -2,7 +2,7 @@
 package app.plastun.core
 
 internal object SharedPolicy {
-    val MODE_LABELS = linkedMapOf("auto" to "\u0410\u0432\u0442\u043e", "tor" to "Tor", "manual" to "\u0412\u0440\u0443\u0447\u043d\u0443\u044e", "vless" to "VLESS", "hysteria2" to "Hysteria2", "shadowsocks" to "Shadowsocks")
+    val MODE_LABELS = linkedMapOf("auto" to "\u0410\u0432\u0442\u043e", "tor" to "Tor", "manual" to "\u0412\u0440\u0443\u0447\u043d\u0443\u044e", "vless" to "VLESS", "hysteria2" to "Hysteria2")
     val STRATEGY_LABELS = linkedMapOf("auto" to "\u0410\u0432\u0442\u043e", "latency" to "\u041c\u0438\u043d\u0438\u043c\u0430\u043b\u044c\u043d\u0430\u044f \u0437\u0430\u0434\u0435\u0440\u0436\u043a\u0430", "speed" to "\u041c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u0430\u044f \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c", "eco" to "\u042d\u043a\u043e\u043d\u043e\u043c\u0438\u044f \u0442\u0440\u0430\u0444\u0438\u043a\u0430", "private" to "\u041b\u0438\u0447\u043d\u044b\u0435 \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0438")
     const val RU_DNS = "77.88.8.8"
     val RU_SUFFIXES = listOf("ru", "su", "xn--p1ai", "xn--80adxhks", "xn--p1acf", "xn--d1acj3b", "moscow", "tatar")

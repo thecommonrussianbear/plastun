@@ -195,11 +195,33 @@ def settings(path):
 
 
 DEFAULTS = {**DEFAULTS, "automatic_updates":True}
-from shared_policy import MODE_LABELS, STRATEGY_LABELS
+from shared_policy import MODE_LABELS, STRATEGY_LABELS, RU_DNS
 def type_label(mode):
-    return "Tor" if mode=="tor" else "VPN"
+    return {"tor":"Tor", "antidpi":"Anti-DPI"}.get(mode,"VPN")
 
-MODES = tuple(MODE_LABELS)
+MODES = (*MODE_LABELS, "antidpi")
+VPN_PROTOCOLS = frozenset(MODE_LABELS) - {"auto","manual","tor"}
+ANTI_STATUS = "Anti-DPI · без внешнего VPN"
+
+def standalone(policy):
+    return not policy.get("strict_privacy") and policy.get("profile_mode") == "antidpi"
+
+
+def stream_outbounds(profile, standalone_mode=False):
+    if standalone_mode:
+        return [{"type":"plastun-stream","tag":"plastun-stream","standalone":True}]
+    if not profile:
+        return []
+    return [{"type":"plastun-stream","tag":"plastun-stream"}, profile]
+
+
+def preview_config(profile):
+    return {"log":{"disabled":True},
+            "dns":{"servers":[{"type":"udp","tag":"dns-ru","server":RU_DNS}],"final":"dns-ru"},
+            "route":{"default_domain_resolver":"dns-ru"},
+            "outbounds":[{"type":"direct","tag":"direct"}, *stream_outbounds(profile)]}
+
+
 STRATEGIES = tuple(STRATEGY_LABELS)
 PROFILE_KEYS = {"profile_mode","strategy","preview_enabled","proxy_links","imported_links","route_rules","refresh_minutes","automatic_updates"}
 
@@ -218,11 +240,15 @@ def tor_preview_allowed(policy):
             and not policy.get("strict_privacy") and not policy.get("whitelist"))
 
 
+def uses_vpn(policy):
+    return not policy.get("strict_privacy") and policy.get("profile_mode","tor") not in ("tor","antidpi")
+
+
 def profile_options(policy,folder,preview=False,*,packaged=None,updated=None):
-    mode = policy.get("profile_mode","tor")
-    if policy.get("strict_privacy") or mode=="tor" or preview and not policy.get("preview_enabled",True):
+    if not uses_vpn(policy) or (preview and not policy.get("preview_enabled",True)):
         return None
-    item=dict(type="plastun-profiles",tag="profiles",dir=str(folder.resolve()),mode=mode,
+    mode = policy["profile_mode"]
+    item=dict(type="plastun-profiles",tag="profiles",assist_tls=True,dir=str(folder.resolve()),mode=mode,
                 country=policy.get("exit_country","").upper(),strategy=policy.get("strategy","auto"),
                 links=policy.get("proxy_links",[]),imported=policy.get("imported_links",[]),
                 rules=[r for r in policy.get("route_rules",[]) if r!="pin:tor"],interval=policy.get("refresh_minutes",60),preview=preview,watch=preview)
@@ -273,9 +299,9 @@ def profile_progress(folder, connected=False):
 def profile_status(folder):
     try:
         row=json.loads((folder/"route.json").read_text(encoding="utf-8"))
-        if not row.get("Protocol"):
-            if row.get("Recovering"):
-                return "Восстановление соединения"+profile_progress(folder,True)
+        if row.get("Recovering"):
+            return "Восстановление соединения"+profile_progress(folder,True)
+        if str(row.get("Protocol")).lower() not in VPN_PROTOCOLS:
             return profile_progress(folder)
         prefix="Ограниченное соединение · " if row.get("Limited") else ""
         if not row.get("IP"):
@@ -327,7 +353,7 @@ def merge_import(existing,path):
 
 
 def validate_profiles(value):
-    if value.get("profile_mode") in ("mixed","proxy","vmess","trojan","tuic","http","socks"):
+    if value.get("profile_mode") in ("mixed","proxy","shadowsocks","ss","vmess","trojan","tuic","http","socks"):
         value["profile_mode"]="auto"
         if isinstance(value.get("route_rules"),list):
             value["route_rules"]=[x for x in value["route_rules"] if not str(x).startswith("pin:")]
@@ -345,8 +371,8 @@ def validate_profiles(value):
             if any(not re.fullmatch(r"(favorite|block|pin):([0-9a-f]{16}|tor)",x) for x in rows):
                 raise ValueError("Неверное правило")
         else:
-            rows[:]=[x for x in rows if not re.match(r"^(vmess|trojan|tuic|socks5?|https?)://",x)]
-        if key!="route_rules" and any(not re.match(r"^(vless|ss|hy2|hysteria2)://.+",x)
+            value[key]=rows=[x for x in rows if not re.match(r"^(ss|vmess|trojan|tuic|socks5?|https?)://",x)]
+        if key!="route_rules" and any(not re.match(r"^(vless|hy2|hysteria2)://.+",x)
                  and not (key=="proxy_links" and x.startswith("sub+https://") and urlsplit(x[4:]).hostname) for x in rows):
             raise ValueError("Проверьте формат ссылки")
     if sum(s.startswith("sub+") for s in value["proxy_links"])>8:

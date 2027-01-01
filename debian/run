@@ -70,9 +70,10 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
             "stack": "gvisor",
         }]
     policy = policy or {}
-    from resources import profile_options
+    from resources import profile_options, standalone, stream_outbounds
     profile = profile_options(policy,state / "profiles",packaged=resources,updated=updated)
-    main_route = "profiles" if profile else "tor"
+    dpi = standalone(policy)
+    main_route = "plastun-stream" if dpi else "profiles" if profile else "tor"
     private = policy.get("strict_privacy", False)
     if private and proxy:
         raise ValueError("Строгая приватность доступна в режиме TUN")
@@ -165,7 +166,7 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
         "outbounds": [
             {"type": "tor-unix", "tag": "tor", "path": str(runtime / "tor.sock")},
             {"type": "direct", "tag": "direct"},
-            *([profile] if profile else []),
+            *stream_outbounds(profile, dpi),
             *transport_outbounds,
         ],
         "route": {
@@ -185,14 +186,19 @@ def sing_box_config(uid, runtime, state, resources, proxy=False, updated=None, p
                     {"ip_is_private": True, "action": "reject"},
                 ] if private else [
                     # Fake IPv6 addresses are in fc00::/7 but belong to Tor, not the LAN.
-                    *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": main_route}]),
+                    *([] if allow_lan else [{"ip_cidr": FAKEIP_RANGES, "outbound": main_route, **({"network":"tcp"} if dpi else {})}]),
                     ({"ip_is_private": True, "outbound": "direct"} if allow_lan
                      else {"ip_is_private": True, "action": "reject"}),
                     *app_rules,
                     *domain_routes,
                     {"domain_suffix": RU_SUFFIXES, "outbound": "direct"},
                     {"rule_set": RULE_SETS, "outbound": "direct"},
+                    *([{"network":"udp", "port":443, "protocol":"quic", "udp_connect":True,
+                        "outbound":"plastun-stream"}] if dpi and not policy.get("strict_udp",False) else []),
                     {"network": "udp", "port": 443, "action": "reject"},
+                    *([{"network":"udp","action":"sniff","sniffer":["plastun-discovery"]},
+                       {"network":"udp","protocol":["stun","plastun-discovery"],"udp_connect":True,
+                        "outbound":"plastun-stream"}] if dpi and not policy.get("strict_udp",False) else []),
                     ({"network": "udp", "action": "reject"} if policy.get("strict_udp", False)
                      else {"network": "udp", "outbound": "direct"}),
                 ]),
@@ -304,7 +310,7 @@ def check_build():
             for proxy in (True, False):
                 policy=checks_resources.validate_settings({"profile_mode":mode})
                 cfg=sing_box_config(999,work,work,resource_path,proxy=proxy,policy=policy)
-                assert cfg["route"]["final"]==("tor" if mode=="tor" else "profiles")
+                assert cfg["route"]["final"]=={"tor":"tor","antidpi":"plastun-stream"}.get(mode,"profiles")
                 config.write_text(json.dumps(cfg),encoding="utf-8")
                 subprocess.run([project/"native/build/linux/sing-box","check","-c",config],check=True)
         config.write_text(json.dumps(sing_box_config(
@@ -1073,7 +1079,8 @@ def run():
             if optional and needs_tor and tor_child.poll() is not None:
                 needs_tor = False
             if not needs_tor:
-                published = publish_status(notify_socket, published, "Маршрут · " + resources.profile_status(profile_dir))
+                status = resources.ANTI_STATUS if resources.standalone(policy) else resources.profile_status(profile_dir)
+                published = publish_status(notify_socket, published, "Маршрут · " + status)
                 time.sleep(1)
                 continue
             now = time.monotonic()
@@ -1086,7 +1093,9 @@ def run():
                 revision = 0
             ready = progress >= 100 and checks.profile and checks.outage is None and not checks.failures
             ready = ready and (not pin.fixed or pin.current != PENDING)
-            if profile_dir:
+            if resources.standalone(policy):
+                label = "Маршрут · " + resources.ANTI_STATUS
+            elif profile_dir:
                 label = "Маршрут · " + resources.profile_status(profile_dir)
             else:
                 route = (checks.epoch, revision, pin.current, routes.active) if ready else None
@@ -1417,7 +1426,7 @@ def preview_system():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             if item:
-                config={"log":{"disabled":True},"outbounds":[{"type":"direct","tag":"direct"},item]}
+                config=resources.preview_config(item)
                 path=Path(tmp)/"config.json"
                 path.write_text(json.dumps(config),encoding="utf-8")
                 child=subprocess.Popen([LIB/"sing-box","run","-c",path],start_new_session=True)

@@ -20,7 +20,6 @@ def cases():
         yield row
     yield dict(type="hysteria2", password="local-test",tls=tls,
                obfs={"type":"salamander","password":"local-test"})
-    yield dict(type="shadowsocks", method="aes-256-gcm",password="local-test")
 
 
 def check(binary):

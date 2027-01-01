@@ -47,7 +47,7 @@ func TestVPNLimitedTransfer(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		g := &profiles{cfg: ProfileOptions{Dir: dir}, cooldown: map[string]time.Time{}}
-		a := &candidate{result: result{Protocol: "shadowsocks", ID: "aaa", Limited: true, MS: 3878}, live: recoveryEndpoint{}}
+		a := &candidate{result: result{Protocol: "vless", ID: "aaa", Limited: true, MS: 3878}, live: recoveryEndpoint{}}
 		b := &candidate{result: result{Protocol: "vless", ID: "bbb", Limited: true, MS: 3255}, live: recoveryEndpoint{}}
 		g.selectRoute(a)
 		if !g.shouldSwitch(b, a) {
@@ -112,28 +112,6 @@ func TestVPNHandshakeBudget(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		if a.Err() != context.DeadlineExceeded {
 			t.Fatal("profile timeout lost")
-		}
-	})
-}
-
-func TestProxySetupReserve(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		a, stop := handshakeBudget(ctx, 3*time.Second)
-		defer stop()
-		b, stopB := handshakeBudget(ctx, 3*time.Second)
-		defer stopB()
-		time.Sleep(2 * time.Second)
-		proxyReady(context.WithValue(a, slowDialKey{}, 1500*time.Millisecond), 2*time.Second)
-		proxyReady(b, 2*time.Second)
-		time.Sleep(2 * time.Second)
-		if a.Err() != nil || context.Cause(b) != context.DeadlineExceeded {
-			t.Fatal("wrong reserve")
-		}
-		time.Sleep(3 * time.Second)
-		if a.Err() != context.DeadlineExceeded {
-			t.Fatal("outer limit lost")
 		}
 	})
 }

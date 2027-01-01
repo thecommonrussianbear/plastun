@@ -112,9 +112,6 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 				if grace {
 					var stop func()
 					request, stop = handshakeBudget(t, limit)
-					if c.Protocol == "shadowsocks" {
-						request = context.WithValue(request, slowDialKey{}, limit/2)
-					}
 					defer stop()
 				}
 				v := fetch(request, url, n)
@@ -330,15 +327,6 @@ func (cfg ProfileOptions) verifyVPN(ctx context.Context, c *candidate, fetch pro
 // Each origin has its own handshake clock. A responsive sibling cannot
 // extend a stalled TCP dial. The enclosing round still bounds the body.
 type handshakeTimerKey struct{}
-type slowDialKey struct{}
-
-// Leave time for the destination TLS handshake when proxy setup used
-// half the budget. The outer round still caps total time at limit + 3s.
-func proxyReady(ctx context.Context, elapsed time.Duration) {
-	if threshold, ok := ctx.Value(slowDialKey{}).(time.Duration); ok && elapsed >= threshold {
-		handshakeReady(ctx)
-	}
-}
 
 func handshakeBudget(parent context.Context, limit time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)

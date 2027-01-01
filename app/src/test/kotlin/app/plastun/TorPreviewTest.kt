@@ -109,9 +109,9 @@ class TorPreviewTest {
 
     @Test fun onlyMeasuredPairs(){
         val data=JSONObject("""{"AU":{"tor":70,"vless":0},"DE":{"vless":130},"NL":{"unknown":2}}""")
-        assertEquals(listOf("auto","tor"),app.plastun.ui.connectionTypes(JSONObject(),""))
-        assertEquals(listOf("tor"),app.plastun.ui.connectionTypes(data,"au"))
-        assertEquals(listOf("auto","tor"),app.plastun.ui.connectionTypes(data,"de"))
+        assertEquals(listOf("auto"),app.plastun.ui.vpnProtocolChoices(JSONObject(),""))
+        assertEquals(emptyList<String>(),app.plastun.ui.vpnProtocolChoices(data,"au"))
+        assertEquals(listOf("auto","vless"),app.plastun.ui.vpnProtocolChoices(data,"de"))
         val allTor=app.plastun.ui.countryChoices(JSONObject(),"tor")
         assertTrue(allTor.size>100 && allTor.any{it.matches("Австр") && it.code=="au"})
         val speeds=JSONObject("""{"AU":{"vless":45,"_speed:vless":950,"hysteria2":70,"_speed:hysteria2":2500},"DE":{"vless":10,"_speed:vless":1200}}""")
@@ -119,11 +119,11 @@ class TorPreviewTest {
         assertEquals("au",fastest.code)
         assertEquals(2500L,fastest.speed)
         assertEquals(70L,fastest.latency)
-        assertTrue(fastest.label().contains("Мбит/с"))
+        assertEquals(listOf("HYSTERIA2 70 мс · 2,50 Мбит/с","VLESS 45 мс · 0,95 Мбит/с"),fastest.label().lines().drop(1))
         assertEquals(listOf("","de"),app.plastun.ui.countryChoices(data,"vless").map{it.code})
         assertEquals(listOf("tor"),app.plastun.ui.modeChoices(data,"au"))
         assertEquals(emptyList<String>(),app.plastun.ui.modeChoices(JSONObject(),""))
-        for(protocol in listOf("tor","vless","hysteria2","shadowsocks")){
+        for(protocol in listOf("tor","vless","hysteria2")){
             val stats=JSONObject().put("AU",JSONObject().put(protocol,42))
             assertTrue(protocol in app.plastun.ui.modeChoices(stats,"au"))
             assertFalse(protocol in app.plastun.ui.modeChoices(stats,"de"))

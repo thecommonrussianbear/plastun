@@ -10,11 +10,30 @@ import resources
 
 
 class ProfileTests(unittest.TestCase):
+    def test_manual_only_country_still_offers_vpn(self):
+        stats={"DE":{"_manual:vless":22}}
+        self.assertEqual(settings_ui.connection_types(stats,"de")[-1],("manual","VPN"))
+        self.assertEqual(list(dict(settings_ui.protocols(stats,"de"))),["manual"])
+        stats["DE"]["hysteria2"]=45
+        self.assertEqual(settings_ui.connection_types(stats,"de")[2:],[("auto","VPN")])
+        self.assertFalse(settings_ui.accepts("auto","vmess"))
+        self.assertFalse(settings_ui.accepts("manual","_manual:ss"))
+
     def test_limited_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder/"route.json").write_text(json.dumps(dict(Protocol="vmess",Limited=True,Country="US",MS=3878,IP="192.0.2.1")))
-            self.assertTrue(resources.profile_status(folder).startswith("Ограниченное соединение · VMESS"))
+            (folder/"route.json").write_text(json.dumps(dict(Protocol="vless",Limited=True,Country="US",MS=3878,IP="192.0.2.1")))
+            self.assertTrue(resources.profile_status(folder).startswith("Ограниченное соединение · VLESS"))
+
+    def test_retired_cache_is_not_an_active_vpn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for proto in ("shadowsocks","vmess","trojan"):
+                row=dict(ID="old",Protocol=proto,Country="US",MS=135,IP="192.0.2.1")
+                (folder/"route.json").write_text(json.dumps(row))
+                (folder/"routes.json").write_text(json.dumps({"Servers":[row]}))
+                self.assertNotIn(" | IP ",resources.profile_status(folder))
+                self.assertEqual([],settings_ui.read_report(folder)["Servers"])
 
     def test_country_filter_keeps_recent_measurements_only(self):
         from test_run import run
@@ -127,9 +146,9 @@ class ProfileTests(unittest.TestCase):
     def test_measured_pairs(self):
         data={"AU":{"tor":70,"vless":0},"DE":{"vless":130},"NL":{"unknown":2}}
         self.assertEqual(set(dict(settings_ui.countries(data,"vless"))),{"","de"})
-        self.assertEqual(settings_ui.connection_types({},""),[("auto","VPN"),("tor","Tor")])
-        self.assertEqual(settings_ui.connection_types(data,"au"),[("tor","Tor")])
-        self.assertEqual(settings_ui.connection_types(data,"de"),[("auto","VPN"),("tor","Tor")])
+        self.assertEqual(settings_ui.connection_types({},""),[("tor","Tor"),("antidpi","Anti-DPI"),("auto","VPN")])
+        self.assertEqual(settings_ui.connection_types(data,"au"),[("tor","Tor"),("antidpi","Anti-DPI")])
+        self.assertEqual(settings_ui.connection_types(data,"de"),[("tor","Tor"),("antidpi","Anti-DPI"),("auto","VPN")])
         self.assertEqual(len(settings_ui.countries({},"tor")),1+len(settings_ui.EXIT_COUNTRY_NAMES))
         speeds={"DE":{"vless":12,"_speed:vless":1300},"AU":{"hysteria2":91,"_speed:hysteria2":2400,"vless":45,"_speed:vless":950}}
         rows=settings_ui.countries(speeds,"auto")
@@ -215,6 +234,9 @@ class ProfileTests(unittest.TestCase):
         response.status=200
         response.read.return_value=json.dumps(dict(tag_name="v99.1.2",draft=False,prerelease=False,html_url="https://example.com")).encode()
         self.assertEqual(settings_ui.latest(),"https://github.com/thecommonrussianbear/plastun/releases/tag/v99.1.2")
+        conn.assert_called_with("api.github.com", timeout=8)
+        self.assertEqual(conn.return_value.request.call_args.args[:2],
+                         ("GET","/repos/thecommonrussianbear/plastun/releases/latest"))
         response.read.return_value=b'{"tag_name":"v1.0.0/other"}'
         with self.assertRaises(ValueError):settings_ui.latest()
 
@@ -223,6 +245,10 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(parts("1.0.0~dev"),parts("1.0.0-dev"))
         self.assertLess(parts("1.0.0-dev"),parts("v1.0.0",release=True))
         self.assertLess(parts("1.9.9"),parts("v1.10.0",release=True))
+        for version in ("0.4.11-reality.68","0.4.11~reality.68"):
+            self.assertLess(parts("v0.4.10",release=True),parts(version))
+            self.assertLess(parts(version),parts("v0.4.11",release=True))
+            with self.assertRaises(ValueError):parts("v"+version,release=True)
         for tag in ("v1.0.0/../../","v2.0.1-dev","v01.1.1","v1.0","1.0.0",None):
             with self.assertRaises(ValueError):parts(tag,release=True)
 
@@ -564,6 +590,29 @@ class ProfileTests(unittest.TestCase):
             (folder/"routes.json").write_text(json.dumps({"Servers":[{},good,None],"Sources":[]}))
             self.assertEqual({"Servers":[good],"Sources":{}},settings_ui.read_report(folder))
 
+    def test_new_pin_survives_legacy_profile_migration(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t)/"sources.json"
+            for mode in ("shadowsocks","mixed","vmess"):
+                with self.subTest(mode=mode):
+                    path.write_text(json.dumps(dict(profile_mode=mode, proxy_links=["ss://old","hy2://pw@host:443"],
+                        route_rules=["pin:aaaaaaaaaaaaaaaa","favorite:bbbbbbbbbbbbbbbb"])))
+                    old = settings_ui.read_values(path)["route_rules"]
+                    new = [*old, "pin:cccccccccccccccc"]
+                    settings_ui.write_value(path, "route_rules", old, new)
+                    self.assertEqual(settings_ui.read_values(path)["route_rules"],new)
+                    self.assertEqual(json.loads(path.read_text()),dict(profile_mode="auto",
+                        proxy_links=["hy2://pw@host:443"],route_rules=new))
+
+    def test_unsupported_new_link_cannot_be_silently_saved(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t)/"sources.json"
+            links = ["ss://old"]
+            with self.assertRaisesRegex(ValueError, "VLESS"):
+                settings_ui.write_value(path,"proxy_links",[],links)
+            self.assertFalse(path.exists())
+            self.assertEqual(links,["ss://old"])
+
     def test_settings_saved_together_or_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"sources.json"
@@ -593,6 +642,33 @@ class ProfileTests(unittest.TestCase):
                     self.assertIn("только Tor",ui.handle(None,ord(key)))
             self.assertNotIn("напрямую",settings_ui.route_summary(ui.policy))
             self.assertEqual("auto",resources.settings(config)["profile_mode"])
+
+    def test_vpn_type_retains_pinned_protocol(self):
+        for protocol in ("vless", "hysteria2"):
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as t:
+                folder = Path(t)
+                ui = settings_ui.Profiles(None, folder)
+                ui.path = folder/"sources.json"
+                ui.path.write_text(json.dumps({"profile_mode":protocol}))
+                with patch.object(settings_ui, "choose", return_value=2) as choose:
+                    ui.handle(None,ord("p"))
+                    self.assertEqual(choose.call_args.kwargs["initial"],2)
+                self.assertEqual(resources.settings(ui.path)["profile_mode"],protocol)
+
+    def test_reset_rules_requires_explicit_confirmation(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            ui = settings_ui.Profiles(None, folder)
+            ui.path = folder/"sources.json"
+            original = '{"route_rules":["favorite:0123456789abcdef"]}'
+            ui.path.write_text(original)
+            for answer in (None,0):
+                with patch.object(settings_ui,"choose",side_effect=[0,answer]):
+                    ui.handle(None,ord("s"))
+                self.assertEqual(ui.path.read_text(),original)
+            with patch.object(settings_ui,"choose",side_effect=[0,1]):
+                ui.handle(None,ord("s"))
+            self.assertEqual(resources.settings(ui.path)["route_rules"],[])
 
     def test_unchanged_zip_does_not_rewrite_settings(self):
         with tempfile.TemporaryDirectory() as t:

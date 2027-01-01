@@ -59,8 +59,32 @@ def main(binary, assets):
                 if windows:
                     from types import SimpleNamespace
                     plastun.configure_endpoints(cfg, SimpleNamespace(link=folder / "route"), 19050)
-                if cfg["route"]["final"] != ("tor" if mode == "tor" else "profiles"):
+                if cfg["route"]["final"] != {"tor":"tor","antidpi":"plastun-stream"}.get(mode,"profiles"):
                     raise ValueError("unexpected default route")
+                tags = {o["tag"]:o for o in cfg["outbounds"]}
+                udp_assist = [r for r in cfg["route"]["rules"]
+                              if r.get("network")=="udp" and r.get("outbound")=="plastun-stream"]
+                if mode != "antidpi":
+                    assert not udp_assist
+                if mode == "antidpi":
+                    assert len(udp_assist)==2 and all(r["udp_connect"] for r in udp_assist)
+                    assert udp_assist[0]["protocol"]=="quic" and udp_assist[0]["port"]==443
+                    assert udp_assist[1]["protocol"]==["stun","plastun-discovery"]
+                    blocked=generate(999,folder,folder,assets,proxy=proxy,policy=dict(policy,strict_udp=True))
+                    assert not any(r.get("network")=="udp" and r.get("outbound")=="plastun-stream"
+                                   for r in blocked["route"]["rules"])
+                    assert tags["plastun-stream"]["standalone"] and "profiles" not in tags
+                    assert not resources.requires_tor(policy)
+                    assert resources.profile_options(policy,folder,True) is None
+                elif mode == "tor":
+                    assert "plastun-stream" not in tags and "plastun-ss" not in tags
+                else:
+                    assert tags["profiles"]["assist_tls"] and "plastun-ss" not in tags
+                    assert tags["plastun-stream"]["type"]=="plastun-stream"
+                    if proxy:
+                        preview = resources.preview_config(resources.profile_options(policy,folder,True))
+                        target.write_text(json.dumps(preview),encoding="utf-8")
+                        subprocess.run([binary,"check","-c",target.name],cwd=folder,check=True,timeout=20)
                 if cfg["inbounds"][0]["type"] != ("mixed" if proxy else "tun"):
                     raise ValueError("unexpected inbound")
                 target.write_text(json.dumps(cfg), encoding="utf-8")

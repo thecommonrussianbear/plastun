@@ -22,7 +22,7 @@ Architecture: $architecture
 Maintainer: Plastun
 Section: net
 Priority: optional
-Depends: python3, python3-tk, systemd, curl, ca-certificates, util-linux, python3-gi, gsettings-desktop-schemas, dconf-gsettings-backend, sudo, $tor_depends
+Depends: python3, systemd, curl, ca-certificates, util-linux, python3-gi, gsettings-desktop-schemas, dconf-gsettings-backend, sudo, $tor_depends
 Description: Plastun standalone Tor VPN
  Plastun network service for Debian.
 CONTROL

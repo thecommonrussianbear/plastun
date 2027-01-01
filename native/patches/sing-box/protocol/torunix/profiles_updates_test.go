@@ -56,16 +56,16 @@ func TestVPNUpdateJournal(t *testing.T) {
 }
 
 func TestSupportedVPNOnly(t *testing.T) {
-	rejected := []string{"trojan://pw@host:443", "vmess://invalid", "tuic://id:pw@host:443", "socks5://host:1080", "https://host:443", "http://host:80"}
-	valid := []string{"vless://id@host:443?security=tls", "ss://aes-256-gcm:pw@host:443", "hy2://pw@host:443"}
-	for _, mode := range []string{"auto", "manual", "mixed", "vmess", "trojan", "tuic", "http", "socks", "proxy"} {
+	rejected := []string{"ss://aes-256-gcm:pw@host:443", "trojan://pw@host:443", "vmess://invalid", "tuic://id:pw@host:443", "socks5://host:1080", "https://host:443", "http://host:80"}
+	valid := []string{"vless://id@host:443?security=tls", "hy2://pw@host:443"}
+	for _, mode := range []string{"auto", "manual", "mixed", "shadowsocks", "ss", "vmess", "trojan", "tuic", "http", "socks", "proxy"} {
 		g := &profiles{cfg: ProfileOptions{Mode: mode, Dir: t.TempDir(), Links: append(rejected, valid...)}, secret: map[string]bool{}, cache: map[string][]string{idOf(feeds[0]): rejected}}
 		for _, c := range g.load(context.Background(), false) {
 			if !supportedVPN(c.Protocol) {
 				t.Fatalf("%s queued %s", mode, c.Protocol)
 			}
 		}
-		for _, kind := range []string{"trojan", "vmess", "tuic", "http", "socks"} {
+		for _, kind := range []string{"shadowsocks", "trojan", "vmess", "tuic", "http", "socks"} {
 			c := &candidate{result: result{Protocol: kind}, live: recoveryEndpoint{}}
 			if g.allowed(kind) || g.eligible(c) || g.activate(context.Background(), c) {
 				t.Fatal(mode, kind)
@@ -74,7 +74,7 @@ func TestSupportedVPNOnly(t *testing.T) {
 		if g.decodeList("test", strings.Join(rejected, "\n"), "", 0) != nil {
 			t.Fatal("unsupported feed")
 		}
-		if n := len(g.decodeList("test", strings.Join(append(rejected, valid...), "\n"), "", 0)); n != 3 {
+		if n := len(g.decodeList("test", strings.Join(append(rejected, valid...), "\n"), "", 0)); n != len(valid) {
 			t.Fatal(n)
 		}
 	}

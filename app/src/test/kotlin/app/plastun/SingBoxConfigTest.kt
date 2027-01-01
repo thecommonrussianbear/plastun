@@ -25,12 +25,19 @@ class SingBoxConfigTest {
     private val config = JSONObject(json)
 
     @Test fun standaloneKeepsExistingRules() {
-        val base=SingBoxConfig.build(params.copy(allowLan=true,torPackages=listOf("app.test")))
+        val base=SingBoxConfig.build(params.copy(allowLan=true,strictUdp=false,torPackages=listOf("app.test")))
         val out=JSONObject(app.plastun.core.ProxyProfiles.standalone(base))
         val rules=out.getJSONObject("route").getJSONArray("rules")
         val old=JSONObject(base).getJSONObject("route").getJSONArray("rules")
-        for(i in 0 until old.length()) assertEquals(old.getJSONObject(i).toString(),rules.getJSONObject(i).toString())
-        assertEquals("plastun-stream",rules.getJSONObject(old.length()).getString("outbound"))
+        val index=(0 until rules.length()).single { rules.getJSONObject(it).optString("protocol")=="quic" }
+        assertTrue(rules.getJSONObject(index).getBoolean("udp_connect"))
+        assertEquals("plastun-stream",rules.getJSONObject(index).getString("outbound"))
+        assertEquals("reject",rules.getJSONObject(index+1).getString("action"))
+        for(i in 0 until old.length()) assertEquals(old.getJSONObject(i).toString(),rules.getJSONObject(if(i<index) i else if(i==index) i+1 else i+3).toString())
+        assertEquals("plastun-stream",rules.getJSONObject(old.length()+3).getString("outbound"))
+        val strict=SingBoxConfig.build(params.copy(allowLan=true,strictUdp=true))
+        val blocked=JSONObject(app.plastun.core.ProxyProfiles.standalone(strict)).getJSONObject("route").getJSONArray("rules")
+        assertTrue((0 until blocked.length()).none { blocked.getJSONObject(it).optString("protocol")=="quic" })
         val protected=SingBoxConfig.build(params.copy(allowLan=false))
         assertTrue(runCatching { app.plastun.core.ProxyProfiles.standalone(protected) }.isFailure)
     }
