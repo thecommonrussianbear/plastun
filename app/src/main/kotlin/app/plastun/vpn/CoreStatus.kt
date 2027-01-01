@@ -20,11 +20,19 @@ data class CoreStatus(
     val changingExit: Boolean = false,
     val profileMode: String = "tor",
     val traffic: String = "",
+    val upload: Float = 0f,
+    val download: Float = 0f,
+    val sampleTime: Long = 0L,
+    val connectedSince: Long = 0L,
 ) {
     val connected: Boolean get() = phase == CorePhase.CONNECTED
 
     fun toIntent(intent: Intent): Intent = intent
         .putExtra("profile_mode",profileMode).putExtra("traffic",traffic)
+        .putExtra("upload",upload)
+        .putExtra("download",download)
+        .putExtra("sampleTime",sampleTime)
+        .putExtra("connectedSince",connectedSince)
         .putExtra("fixed_exit", fixedExit)
         .putExtra("exit_label", exitLabel)
         .putExtra("exit_message", exitMessage)
@@ -50,6 +58,10 @@ data class CoreStatus(
         fun fromIntent(intent: Intent) = CoreStatus(
             profileMode = intent.getStringExtra("profile_mode") ?: "tor",
             traffic = intent.getStringExtra("traffic").orEmpty(),
+            upload = intent.getFloatExtra("upload",0f),
+            download = intent.getFloatExtra("download",0f),
+            sampleTime = intent.getLongExtra("sampleTime",0L),
+            connectedSince = intent.getLongExtra("connectedSince",0L),
             fixedExit = intent.getBooleanExtra("fixed_exit", SharedPolicy.FIXED_EXIT),
             exitLabel = intent.getStringExtra("exit_label").orEmpty(),
             exitMessage = intent.getStringExtra("exit_message").orEmpty(),

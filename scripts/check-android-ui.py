@@ -64,7 +64,7 @@ def find(prefix,scroll=False):
         for node in nodes.iter("node"):
             text=node.get("text","").casefold()
             search = prefix=="Название или код страны" and node.get("class")=="android.widget.EditText"
-            if not search and not text.startswith(needle):continue
+            if not search and not text.startswith(needle) and not node.get("content-desc","").casefold().startswith(needle):continue
             x,y,right,bottom=map(int,re.findall(r"\d+",node.get("bounds")))
             if x<right and y<bottom:return ((x+right)//2,(y+bottom)//2)
         if scroll and attempt>=1:
@@ -130,9 +130,10 @@ def main():
     assert settings("options")["exit_country"]=="de"
     tap("Тип подключения · VPN",True)
     find("VPN")
-    assert any(n.get("text")=="Tor" for n in ET.parse(OUT/"last-window.xml").iter("node"))
+    assert any(n.get("text","").split("\n")[0]=="Tor" for n in ET.parse(OUT/"last-window.xml").iter("node"))
     tap("VPN")
-    tap("НАСТР")
+    tap("Ещё")
+    tap("Подключение",True)
     tap("Протокол VPN · По скорости",True)
     tap("VLESS")
     tap("СЕТЬ")

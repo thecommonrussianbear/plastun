@@ -170,8 +170,9 @@ tap_text() { # taps the centre of the first UI node whose text is $1
 shot() { sleep 2; adb exec-out screencap -p > "$OUT/screen-$1.png"; }
 adb shell am start -n $PKG/app.plastun.MainActivity > /dev/null
 shot home
-for t in РЕСУРС ПРИЛ ЖУРНАЛ НАСТР; do tap_text "$t" && shot "$t"; done
-tap_text СЕТЬ || true
+for t in Приложения Журнал Ещё; do tap_text "$t" && shot "$t"; done
+tap_text "Ресурсы  ›" && shot resources
+tap_text Сеть || true
 collect
 
 # Restricted to the disposable CI emulator. A transport must be observed by the VPN.

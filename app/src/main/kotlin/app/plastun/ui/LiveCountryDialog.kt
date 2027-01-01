@@ -5,6 +5,8 @@ import android.content.Context
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.AbsListView
+import androidx.core.content.edit
 import android.text.SpannableString
 import android.text.style.RelativeSizeSpan
 import android.text.Editable
@@ -109,7 +111,8 @@ internal class RouteAdapter(context: Context): ArrayAdapter<String>(context,andr
         row.ellipsize=null
         row.setBackgroundColor(if(position%2==0) 0 else
             (row.currentTextColor and 0x00ffffff) or 0x10000000)
-        if(start>=0)row.text=SpannableString(label).apply {
+        if(start>=0)row.text=SpannableString(label.replace(Regex("(?m)^(VLESS|HYSTERIA2|TOR) "),"$1\t")).apply {
+            setSpan(android.text.style.TabStopSpan.Standard((row.textSize*5.2).toInt()),start+1,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,start,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(0.76f),start+1,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
@@ -117,8 +120,14 @@ internal class RouteAdapter(context: Context): ArrayAdapter<String>(context,andr
     }
 }
 
+internal fun stableChoices(before:List<CountryChoice>,fresh:List<CountryChoice>):List<CountryChoice> {
+    if(before.isEmpty())return fresh
+    val order=before.mapIndexed { i,row -> row.code to i }.toMap()
+    return fresh.sortedBy{order[it.code] ?: Int.MAX_VALUE}
+}
+
 internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,mode:String,
-                           strict:Boolean,typesFor:String?=null,live:()->Boolean={false},select:(String)->Unit) {
+                           strict:Boolean,typesFor:String?=null,selected:String="",live:()->Boolean={false},select:(String)->Unit) {
     val search=EditText(context).apply {
         hint="Название или код страны"
         if(typesFor!=null)visibility=View.GONE
@@ -126,15 +135,25 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
     }
     val adapter = if (typesFor == null) RouteAdapter(context)
         else ArrayAdapter<String>(context,android.R.layout.simple_list_item_1)
+    val prefs=context.getSharedPreferences("country_shortcuts",Context.MODE_PRIVATE)
+    val favorites=prefs.getStringSet("favorites",emptySet()).orEmpty().toMutableSet()
     var all=emptyList<CountryChoice>()
     var visible=all
-    fun draw(){
-        val next=all.filter{it.matches(search.text.toString())}
-        if(visible==next)return
+    fun draw(force:Boolean=false){
+        val next=all.filter{it.matches(search.text.toString())}.sortedBy {
+            when { typesFor!=null || it.code.isEmpty()->0; it.code in favorites->1; else->2 }
+        }
+        if(!force && visible==next)return
         visible=next
         adapter.setNotifyOnChange(false)
         adapter.clear()
-        adapter.addAll(visible.map{it.label()})
+        adapter.addAll(visible.map { row ->
+            val label=row.label()
+            val mark=if(row.code==(if(typesFor==null)selected else mode)) "  ✓" else ""
+            val extra=if(typesFor==null && row.code.isNotEmpty())
+                "  "+flag(row.code)+(if(row.code in favorites)"  ★" else "") else ""
+            label.substringBefore('\n')+extra+mark+label.removePrefix(label.substringBefore('\n'))
+        })
         adapter.notifyDataSetChanged()
     }
     search.addTextChangedListener(object:TextWatcher{
@@ -147,7 +166,26 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
     }
         .setAdapter(adapter){_,i->visible.getOrNull(i)?.let{select(it.code)}}
         .setNegativeButton("Отмена",null).show()
+    var touching=false
+    dialog.listView.setOnScrollListener(object:AbsListView.OnScrollListener {
+        override fun onScrollStateChanged(view:AbsListView,state:Int) {
+            touching=state!=AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+        }
+        override fun onScroll(view:AbsListView,first:Int,count:Int,total:Int)=Unit
+    })
+    fun reading()=touching || dialog.listView.isPressed ||
+        (0 until dialog.listView.childCount).any { dialog.listView.getChildAt(it).isPressed }
     if (typesFor == null) {
+        dialog.listView.setOnItemLongClickListener { _,_,position,_ ->
+            val code=visible.getOrNull(position)?.code.orEmpty()
+            if(code.isEmpty()) return@setOnItemLongClickListener false
+            val added=favorites.add(code)
+            if(!added)favorites.remove(code)
+            prefs.edit { putStringSet("favorites",favorites.toSet()) }
+            draw(true)
+            android.widget.Toast.makeText(context,if(added)"В избранном" else "Удалено из избранного",android.widget.Toast.LENGTH_SHORT).show()
+            true
+        }
         // AlertDialog only detects editors in its content, not in a custom title.
         dialog.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -167,6 +205,7 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
         val route=File(folder,"route.json")
         var stamp:Triple<Long,Long,Long>?=null
         while(dialog.isShowing){
+            if(reading()){delay(250);continue}
             val connected=!strict && live()
             val rows=withContext(Dispatchers.IO){
                 val version=Triple(source.lastModified(),tor.lastModified(),if(connected)route.lastModified() else -1L)
@@ -181,7 +220,9 @@ internal fun showRouteChoices(context:Context,scope:CoroutineScope,folder:File,m
                 }
             }
             if(rows!=null && dialog.isShowing){
-                all=rows
+                if(reading()){stamp=null;continue}
+                // Preserve order for the lifetime of this picker while measurements refresh.
+                all=stableChoices(all,rows)
                 if(typesFor!=null)dialog.setTitle(if(rows.isEmpty())"Сначала выберите страну «Авто»" else "Протокол VPN")
                 draw()
             }

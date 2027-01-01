@@ -104,7 +104,11 @@ class CoreService : VpnService() {
                 Log.i(TAG, "ignored in $from: ${event.label}")
                 return false
             }
-            status.update { transform(it).copy(phase = to) }
+            status.update { transform(it).copy(phase = to, connectedSince = when {
+                to != CorePhase.CONNECTED -> 0L
+                from == to -> it.connectedSince
+                else -> SystemClock.elapsedRealtime()
+            }) }
             tor.note("state: $from → $to (${event.label})")
         }
         return true
@@ -1068,7 +1072,7 @@ class CoreService : VpnService() {
         check(whitelist.isEmpty()) {
             "белые списки: транспорт мостов не смог подключиться через VLESS-серверы " +
                 "(${last?.message ?: "нет ответа"}). Проверьте мобильный интернет, обновите " +
-                "ресурсы на вкладке РЕСУРС или выключите режим белых списков."
+                "ресурсы в разделе «Ещё → Ресурсы» или выключите режим белых списков."
         }
         tor.logError("anti-DPI unavailable, bridges connect directly")
         pt.start(proxy = null)
@@ -1446,6 +1450,8 @@ class CoreService : VpnService() {
             if (nowRx < 0 || nowTx < 0) return // counters not supported
             val seconds = (now - at).coerceAtLeast(1) / 1000.0
             speedText = "↓ ${formatSpeed((nowRx - rx) / seconds)} · ↑ ${formatSpeed((nowTx - tx) / seconds)}"
+            status.update { it.copy(sampleTime=now, download=((nowRx-rx)/seconds).coerceAtLeast(0.0).toFloat(),
+                upload=((nowTx-tx)/seconds).coerceAtLeast(0.0).toFloat()) }
             rx = nowRx; tx = nowTx; at = now
             val s = currentStatus()
             if (s.connected && power.isInteractive) { updateNotification(s); broadcast(s) }

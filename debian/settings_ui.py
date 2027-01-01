@@ -731,6 +731,97 @@ def route_summary(policy):
     return "Россия → напрямую · Остальной TCP → маршрут"
 
 
+def tun_counters():
+    """TUN receives downloads from userspace and transmits uploads to it."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        class Interface(ctypes.Structure):
+            # MIB_IFROW from ipmib.h
+            _fields_ = [("name", wintypes.WCHAR*256), ("index", wintypes.DWORD),
+                        ("parameters", wintypes.DWORD*4), ("address", ctypes.c_byte*8),
+                        ("states", wintypes.DWORD*3), ("rx", wintypes.DWORD),
+                        ("incoming", wintypes.DWORD*5), ("tx", wintypes.DWORD),
+                        ("outgoing", wintypes.DWORD*7), ("description", ctypes.c_byte*256)]
+        row=Interface()
+        row.index=socket.if_nametoindex("plastun0")
+        if ctypes.windll.iphlpapi.GetIfEntry(ctypes.byref(row)):
+            raise OSError("TUN недоступен")
+        return row.rx,row.tx
+    base=Path("/sys/class/net/plastun0/statistics")
+    return int((base/"rx_bytes").read_text()),int((base/"tx_bytes").read_text())
+
+
+class NetworkMeter:
+    def __init__(self):
+        self.started=self.last=self.previous=self.mode=None
+        self.samples=[]
+
+    def tick(self,mode,ready):
+        if not ready or mode!=self.mode:
+            self.started=self.last=self.previous=None
+            self.samples.clear()
+            self.mode=mode
+        if not ready:return
+        now=time.monotonic()
+        if self.started is None:self.started=now
+        if mode!="vpn" or (self.last is not None and now-self.last<1):return
+        try:
+            pair=tun_counters()
+        except (OSError,ValueError):
+            pair=None
+        if pair is None or self.previous is None or any(a<b for a,b in zip(pair,self.previous)):
+            self.samples.clear()
+        else:
+            self.samples.append(tuple((a-b)/(now-self.last) for a,b in zip(pair,self.previous)))
+            del self.samples[:-48]
+        self.previous,self.last=pair,now
+
+    def lines(self,width):
+        if not self.samples:return []
+        peak=max(1,max(max(pair) for pair in self.samples))
+        rows=[]
+        for index,arrow in enumerate(("↓","↑")):
+            value=self.samples[-1][index]
+            unit="Б/с"
+            for suffix in ("КБ/с","МБ/с","ГБ/с"):
+                if value<1024:break
+                value/=1024
+                unit=suffix
+            graph="".join(" ▁▂▃▄▅▆▇█"[min(8,1+int(pair[index]*7/peak)) if pair[index] else 0]
+                          for pair in self.samples[-max(1,width-18):])
+            rows.append(f"{arrow} {value:6.1f} {unit:<5}  {graph}")
+        return rows
+
+
+def network_panel(put,top,width,policy,mode,state,ready,line,meter,accent,muted,ok,compact=False):
+    """Shared VPN and Anti-DPI page. Never infer connectivity from process uptime."""
+    dpi=resources.standalone(policy)
+    label="Anti-DPI" if dpi else "VPN"
+    target=policy.get("exit_country","").upper() or "Авто"
+    if ready:
+        state="Ограничено" if line.startswith("Ограниченное соединение") else "Подключено"
+    elif line.startswith("Восстановление"):state="Восстановление"
+    title=("●  " if ready else "○  ")+state
+    put(top,2,title,ok if ready and state=="Подключено" else accent)
+    if ready and meter.started is not None and width>=55:
+        elapsed=int(time.monotonic()-meter.started)
+        timer=f"Наблюдение  {elapsed//3600:02}:{elapsed//60%60:02}:{elapsed%60:02}"
+        put(top,width-len(timer)-3,timer,muted)
+    main,_,extra=line.partition(" | IP ")
+    main=main.removeprefix("Ограниченное соединение · ").split(" · Проверено")[0]
+    if not dpi and not main:main="Выберите страну или оставьте автовыбор" if target=="Авто" else "Страна выхода  "+target
+    put(top+1,2,resources.ANTI_STATUS if dpi else main,accent)
+    ip=extra.split(" · ")[0]
+    if ip:put(top+2,2,"IP  "+ip,muted)
+    elif not dpi:put(top+2,2,route_summary(policy),muted)
+    if not compact:
+        for i,row in enumerate(meter.lines(width-5)):put(top+3+i,2,row,ok if i==0 else accent)
+    transport="TUN  plastun0" if mode=="vpn" else "SOCKS5 / HTTP  127.0.0.1:12334"
+    setting=label+("" if dpi else "  ·  Страна "+target)
+    put(top+(3 if compact else 5),2,setting+"     "+transport if len(setting)+len(transport)+10<=width else transport,muted)
+
+
 def network_keys(active,width,dpi=False):
     action="Отключить" if active else "Подключить"
     if dpi:

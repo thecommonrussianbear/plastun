@@ -241,13 +241,13 @@ def palette():
     except curses.error:
         background = curses.COLOR_BLACK
     cyan, muted, green, red, selected = (
-        (51, 245, 84, 203, 23) if curses.COLORS >= 256 else
+        (121, 250, 84, 203, 84) if curses.COLORS >= 256 else
         (curses.COLOR_CYAN, curses.COLOR_WHITE, curses.COLOR_GREEN, curses.COLOR_RED, curses.COLOR_BLUE)
     )
     for i, (fg, bg) in enumerate(((cyan, background), (muted, background), (green, background),
-                                 (red, background), (curses.COLOR_WHITE, selected)), 1):
+                                 (red, background), (curses.COLOR_BLACK if curses.COLORS>=256 else curses.COLOR_WHITE, selected)), 1):
         curses.init_pair(i, fg, bg)
-    return [curses.color_pair(i) | (curses.A_DIM if i == 2 else curses.A_BOLD) for i in range(1, 6)]
+    return [curses.color_pair(i) | (curses.A_NORMAL if i == 2 else curses.A_BOLD) for i in range(1, 6)]
 
 
 def state_text(mode, state):
@@ -259,7 +259,7 @@ def state_text(mode, state):
     return STATE_TEXT.get(state, state)
 
 
-def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=None, checks=False):
+def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=None, checks=False, meter=None):
     height, width = screen.getmaxyx()
     teal, muted, green, red, selected = colors
     screen.erase()
@@ -296,42 +296,50 @@ def draw(screen, colors, mode, tab, current, offset, notice, page=None, policy=N
     put(body - 1, 2, "─" * (width - 5), muted)
 
     if tab == 0:
-        state = state_text(mode, current.state)
-        color = green if current.progress == 100 else red if current.state in ("failed", "unavailable") else teal
-        put(body, 2, f"●  {state}", color)
-        if current.exit_label:
-            address, _, testing = current.exit_label.partition(" | ")
-            put(body + 1, 2, address, teal)
-            if testing:
-                put(body + 3, 2, testing, muted)
-        if not current.exit_label.startswith("Маршрут") and current.state in ("active", "activating"):
-            if current.progress is None:
-                put(body + 2, 2, "Tor  ·  ожидание журнала", muted)
-            else:
-                bar_width = min(26, width - 18)
-                filled = current.progress * bar_width // 100
-                put(body + 2, 2, f"Tor  {'━' * filled}{'┄' * (bar_width - filled)}  {current.progress:3}%", color)
-                if current.progress < 100:
-                    put(body + 3, 2, current.detail[:42], muted)
-        elif current.detail and not current.exit_label.startswith("Маршрут"):
-            if width >= 84 and len(current.detail) > 45:
-                split = current.detail.rfind(" ", 0, 46)
-                split = split if split > 0 else 45
-                put(body + 2, 2, current.detail[:split], muted)
-                put(body + 3, 2, current.detail[split:].lstrip()[:45], muted)
-            else:
-                put(body + 2, 2, current.detail, muted)
-        put(body + 4, 2, "HTTP / SOCKS5     127.0.0.1:12334" if mode == "proxy" else "TUN              plastun0")
-        if width >= 84 and policy and not policy.get("strict_privacy") and not settings_ui.resources.standalone(policy):
-            for row in range(body, body + 6):
-                if row == body + 1:
-                    continue
-                put(row, 48, "│", muted)
-            put(body, 52, "МАРШРУТИЗАЦИЯ", teal)
-            put(body + 2, 52, "Россия  ─────►  Напрямую", green)
-            put(body + 4, 52, "Остальной TCP → маршрут", teal)
+        if policy and (settings_ui.resources.uses_vpn(policy) or settings_ui.resources.standalone(policy)):
+            state="Подключение…" if current.state=="active" else state_text(mode,current.state)
+            line=current.exit_label.removeprefix("Маршрут · ") or current.detail
+            settings_ui.network_panel(put,body,width,policy,mode,state,current.route_ready,
+                line,meter or settings_ui.NetworkMeter(),teal,muted,green,height<18)
+            if height>=18 and not settings_ui.resources.standalone(policy) and " | IP " in line:
+                put(body+6,2,settings_ui.route_summary(policy),muted)
         else:
-            put(body + 5, 2, settings_ui.route_summary(policy) if policy else "Правила маршрута недоступны", muted)
+            state = state_text(mode, current.state)
+            color = green if current.progress == 100 else red if current.state in ("failed", "unavailable") else teal
+            put(body, 2, f"●  {state}", color)
+            if current.exit_label:
+                address, _, testing = current.exit_label.partition(" | ")
+                put(body + 1, 2, address, teal)
+                if testing:
+                    put(body + 3, 2, testing, muted)
+            if not current.exit_label.startswith("Маршрут") and current.state in ("active", "activating"):
+                if current.progress is None:
+                    put(body + 2, 2, "Tor  ·  ожидание журнала", muted)
+                else:
+                    bar_width = min(26, width - 18)
+                    filled = current.progress * bar_width // 100
+                    put(body + 2, 2, f"Tor  {'━' * filled}{'┄' * (bar_width - filled)}  {current.progress:3}%", color)
+                    if current.progress < 100:
+                        put(body + 3, 2, current.detail[:42], muted)
+            elif current.detail and not current.exit_label.startswith("Маршрут"):
+                if width >= 84 and len(current.detail) > 45:
+                    split = current.detail.rfind(" ", 0, 46)
+                    split = split if split > 0 else 45
+                    put(body + 2, 2, current.detail[:split], muted)
+                    put(body + 3, 2, current.detail[split:].lstrip()[:45], muted)
+                else:
+                    put(body + 2, 2, current.detail, muted)
+            put(body + 4, 2, "HTTP / SOCKS5     127.0.0.1:12334" if mode == "proxy" else "TUN              plastun0")
+            if width >= 84 and policy and not policy.get("strict_privacy") and not settings_ui.resources.standalone(policy):
+                for row in range(body, body + 6):
+                    if row == body + 1:
+                        continue
+                    put(row, 48, "│", muted)
+                put(body, 52, "МАРШРУТИЗАЦИЯ", teal)
+                put(body + 2, 52, "Россия  ─────►  Напрямую", green)
+                put(body + 4, 52, "Остальной TCP → маршрут", teal)
+            else:
+                put(body + 5, 2, settings_ui.route_summary(policy) if policy else "Правила маршрута недоступны", muted)
         actions = settings_ui.network_keys(current.state in ("active","activating"),width-3,settings_ui.resources.standalone(policy or {}))
     elif tab == 1:
         labels = {"activating": "Скачивание…", "active": "Скачивание…",
@@ -394,6 +402,7 @@ def terminal(screen, mode, profiles):
         pass
     screen.timeout(200)
     colors = palette()
+    meter=settings_ui.NetworkMeter()
     tab = offset = 0
     current = Status("unavailable")
     page = None
@@ -455,7 +464,9 @@ def terminal(screen, mode, profiles):
                     updates = tuple(profiles.vpn_checks() if checks else profiles.updates())
                 next_updates = time.monotonic() + 2
             visible = replace(current, logs=updates) if tab == 4 else current
-            offset = draw(screen, colors, mode, tab, visible, offset, profiles.message or notice or (banner if tab==0 else ""), page, policy, checks)
+            dashboard=settings_ui.resources.uses_vpn(policy) or settings_ui.resources.standalone(policy)
+            meter.tick(mode,dashboard and current.route_ready)
+            offset = draw(screen, colors, mode, tab, visible, offset, profiles.message or notice or (banner if tab==0 and not dashboard else ""), page, policy, checks,meter)
             key = settings_ui.keypress(screen)
             if tab==0:
                 msg=profiles.handle(screen,key)

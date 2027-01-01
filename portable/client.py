@@ -556,6 +556,7 @@ def terminal(screen, app,profiles):
         curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
         curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)
         colors = (curses.color_pair(1) | curses.A_BOLD, curses.A_DIM, curses.color_pair(2) | curses.A_BOLD)
+    meter=settings_ui.NetworkMeter()
     selected = curses.A_REVERSE | curses.A_BOLD
     tab, offset = 0, 0
     state, lines = {}, ["Журнал пока пуст"]
@@ -595,37 +596,27 @@ def terminal(screen, app,profiles):
         if height < 18 or width < 50:
             put(6, "Увеличьте терминал до 50 × 18")
         elif tab == 0:
-            route = ""
-            if using and app.children:
-                route = resources.profile_status(profiles.folder) if getattr(checks_state,"tor_enabled",True) else app.exit_label
-            ready=" | IP " in route if using else app.progress>=100
-            status="○ Отключено"
-            if app.children:status="● Подключено" if ready else "Подключение…"
-            if route.startswith("Восстановление соединения"):status="Восстановление соединения"
             system="Системный прокси" if app.mode=="proxy" else "VPN / TUN"
-            put(6,status+"   "+system,colors[2] if app.children and ready else colors[0])
-            if resources.standalone(effective):
-                put(8,resources.ANTI_STATUS)
-                line=""
-            elif using:
-                put(8,resources.type_label(effective["profile_mode"])+" · "+(effective.get("exit_country","").upper() or "Авто"))
-                line=route
-                if not app.children and effective.get("preview_enabled",True):
-                    line=resources.profile_progress(profiles.folder,True).removeprefix(" · ")
+            if using or resources.standalone(effective):
+                route=""
+                if using and app.children:
+                    route=resources.profile_status(profiles.folder) if getattr(checks_state,"tor_enabled",True) else app.exit_label
+                elif using and effective.get("preview_enabled",True):
+                    route=resources.profile_progress(profiles.folder,True).removeprefix(" · ")
+                ready=bool(app.children) and (" | IP " in route if using else app.progress>=100)
+                meter.tick(app.mode,ready)
+                settings_ui.network_panel(lambda y,x,t,c:put(y,t,c,x),6,width,effective,app.mode,
+                    "Подключение…" if app.children else "Отключено",ready,route,meter,colors[0],colors[1],colors[2])
+                if app.exit_status:put(12,app.exit_status)
+                elif not resources.standalone(effective):put(12,settings_ui.route_summary(effective),colors[1])
             else:
+                meter.tick(app.mode,False)
+                status="○ Отключено" if not app.children else "● Подключено" if app.progress>=100 else "Подключение…"
+                put(6,status+"   "+system,colors[2] if app.children and app.progress>=100 else colors[0])
                 put(8, f"Tor  {'━' * (app.progress // 5)}{'┄' * (20 - app.progress // 5)}  {app.progress}%")
                 line = ("Фикс. · " if app.pin and app.pin.fixed else "Авто · ") + (app.exit_label or ("смена…" if app.exit_worker and app.exit_worker.is_alive() else "—"))
                 if app.pin and app.children and app.pin.error:
                     line = (line + " · " if app.exit_label else "") + app.pin.error
-            if using and "Проверено " in line:
-                label,_,numbers=line.partition("Проверено ")
-                numbers,_,unknown=numbers.partition(" · Без страны · ")
-                put(9,label.rstrip(" ·"),colors[0])
-                counts="Проверено "+numbers
-                for row in range(2):
-                    put(10+row,counts[row*(width-4):(row+1)*(width-4)],colors[0])
-                put(12,"Без страны · "+unknown if unknown else settings_ui.route_summary(effective))
-            else:
                 for row in range(2):
                     put(9 + row, line[row * (width - 4):(row + 1) * (width - 4)], colors[0])
                 if app.exit_status:
@@ -633,7 +624,7 @@ def terminal(screen, app,profiles):
                         put(11+i,app.exit_status[i*(width-4):(i+1)*(width-4)])
                 elif not resources.standalone(effective):
                     put(11,settings_ui.route_summary(effective))
-            put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
+                put(13, "HTTP / SOCKS5  127.0.0.1:12334" if app.mode == "proxy" else "TUN  plastun0")
         elif tab == 1:
             now = time.monotonic()
             if now >= next_disk_read:

@@ -93,7 +93,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-private enum class Tab(val label: String) { HOME("СЕТЬ"), RESOURCES("РЕСУРС"), APPS("ПРИЛ"), LOG("ЖУРНАЛ"), SETTINGS("НАСТР") }
+private enum class Tab(val label: String) { HOME("Сеть"), APPS("Приложения"), LOG("Журнал"), SETTINGS("Ещё") }
 
 @Composable
 fun PlastunApp() {
@@ -145,7 +145,6 @@ fun PlastunApp() {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 Tab.HOME -> HomeScreen(status) { startRequested = true }
-                Tab.RESOURCES -> ResourcesScreen(status)
                 Tab.APPS -> AppsScreen()
                 Tab.LOG -> LogScreen()
                 Tab.SETTINGS -> SettingsScreen(status)
@@ -161,36 +160,29 @@ private fun Header(status: CoreStatus) {
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("PLASTUN", style = MaterialTheme.typography.headlineMedium)
-        BlinkingCursor()
-        Spacer(Modifier.weight(1f))
-        Lamp(lampColor(status), 14.dp)
+        Text("PLASTUN_", style = MaterialTheme.typography.headlineMedium, maxLines=1, modifier=Modifier.weight(1f))
+        Lamp(lampColor(status), 10.dp)
     }
 }
 
 @Composable
 private fun TabBar(current: Tab, onSelect: (Tab) -> Unit) {
-    Row(Modifier.fillMaxWidth().border(2.dp, Px.Border)) {
+    Row(Modifier.fillMaxWidth().background(Px.Panel)) {
         for (t in Tab.entries) {
             val selected = t == current
             Box(
                 Modifier
-                    .weight(1f)
-                    .background(if (selected) Px.Green else Px.Bg)
+                    .weight(if(t==Tab.APPS)1.45f else 1f)
                     .selectable(selected, role = Role.Tab) { onSelect(t) }
                     .heightIn(min = 48.dp)
                     .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    t.label,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.SansSerif,
-                        color = if (selected) Px.Bg else Px.Text,
-                    ),
-                )
+                val ink=if(selected) Px.Green else Px.TextDim
+                Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    TabGlyph(t.ordinal,ink)
+                    Text(t.label,style=MaterialTheme.typography.bodySmall.copy(color=ink))
+                }
             }
         }
     }
@@ -346,25 +338,21 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
     ScreenColumn {
         val view = StatusView.of(status)
         val reconnecting by Reconnector.busy.collectAsState()
-        PixelPanel("СТАТУС", accent = if (status.phase == CorePhase.FAILED) Px.Red else Px.GreenDim) {
-            Text(view.title, style = MaterialTheme.typography.titleMedium)
-            when (view.action) {
-                StatusView.Action.CONNECT ->
-                    PixelButton(view.actionLabel, ::connect, Modifier.fillMaxWidth(), kind = PixelButtonKind.PRIMARY)
-                StatusView.Action.NONE ->
-                    PixelButton(view.actionLabel, {}, Modifier.fillMaxWidth(), enabled = false)
-                StatusView.Action.STOP -> PixelButton(
-                    view.actionLabel,
-                    { CoreService.stop(context, "app button") },
-                    Modifier.fillMaxWidth(),
-                    kind = PixelButtonKind.DANGER,
-                )
+        Column(Modifier.fillMaxWidth(), horizontalAlignment=Alignment.CenterHorizontally,
+            verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            Power(status,view) {
+                when(view.action){
+                    StatusView.Action.CONNECT -> connect()
+                    StatusView.Action.STOP -> CoreService.stop(context,"app button")
+                    StatusView.Action.NONE -> Unit
+                }
             }
             when {
                 status.phase.active -> {
-                    Text(ProxyProfiles.typeLabel(activeMode)+" "+status.traffic, style = MaterialTheme.typography.titleSmall)
-                    PixelProgress(status.torBootstrap)
-                    Text("> ${status.torSummary.ifEmpty { "..." }}", style = MaterialTheme.typography.bodySmall)
+                    if(!status.connected && status.torBootstrap in 1..99) PixelProgress(status.torBootstrap)
+                    if(status.connected && activeMode !in listOf("tor","standalone"))
+                        LiveRoute(status.torSummary.substringBefore('\n'))
+                    if(!status.connected)Text(status.torSummary.substringBefore('\n'),style=MaterialTheme.typography.bodySmall)
                     if (status.connected && activeMode=="tor") {
                         val label = status.exitLabel.ifEmpty { "проверяем…" }
                         Text("Выход Tor (${if (status.fixedExit) "фикс." else "авто"}) · $label", style = MaterialTheme.typography.bodyMedium)
@@ -380,9 +368,10 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
                 status.phase == CorePhase.STOPPING -> Text("Отключение…", style = MaterialTheme.typography.bodySmall)
                 else -> Unit
             }
+            if(status.connected && status.traffic.isNotEmpty() && status.sampleTime>=status.connectedSince) Traffic(status)
             if (status.phase.active && !remember(status.phase) { Battery.isUnrestricted(context) }) {
                 Text(
-                    "! Android может усыпить VPN: НАСТР → СИСТЕМА И СВЕДЕНИЯ → РАБОТА В ФОНЕ → «Разрешить»",
+                    "! Android может усыпить VPN: Ещё → СИСТЕМА И СВЕДЕНИЯ → РАБОТА В ФОНЕ → «Разрешить»",
                     style = MaterialTheme.typography.bodySmall.copy(color = Px.Amber),
                 )
             }
@@ -399,35 +388,36 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
 
         val liveVpn = androidx.compose.runtime.rememberUpdatedState(status.connected && activeMode != "tor" && activeMode != "standalone")
         val countryScope=androidx.compose.runtime.rememberCoroutineScope()
-        if(!standalone) PixelButton("Страна · "+selectedCountry.uppercase().ifBlank{"Авто"}, {
-            showRouteChoices(context,countryScope,folder,mode,strict,live={liveVpn.value}){code->
-                if(saveOption(context){options.exitCountry=code}) {
-                    selectedCountry=code
-                    Reconnector.settingsChanged(context,"country")
+        Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+            ChoiceRow("Тип подключения",ProxyProfiles.typeLabel(path), {
+                val choices=listOf("tor","standalone","vpn")
+                fun choose(choice:String) {
+                    if(saveOption(context){ mode = ProxyProfiles.selectConnection(paths.settings,choice) }) {
+                        path=choice
+                        Reconnector.settingsChanged(context,"mode")
+                    }
                 }
-            }
-        }, Modifier.fillMaxWidth())
-        PixelButton("Тип подключения · "+ProxyProfiles.typeLabel(path), {
-            val choices=listOf("tor","standalone","vpn")
-            fun choose(choice:String) {
-                if(saveOption(context){ mode = ProxyProfiles.selectConnection(paths.settings,choice) }) {
-                    path=choice
-                    Reconnector.settingsChanged(context,"mode")
+                AlertDialog.Builder(context).setTitle("Тип подключения")
+                    .setItems(choices.map { ProxyProfiles.typeLabel(it)+"\n"+when(it){"vpn"->"Через удалённый сервер";"standalone"->"Напрямую, IP виден";else->"Через сеть Tor"} }.toTypedArray()){_,i->
+                        val choice=choices[i]
+                        if(choice=="standalone") AlertDialog.Builder(context)
+                            .setTitle("Anti-DPI без VPN")
+                            .setMessage("Сайты увидят ваш IP. Plastun обрабатывает TLS на телефоне. Удалённый прокси не используется.")
+                            .setNegativeButton("Отмена",null)
+                            .setPositiveButton("Выбрать"){_,_->choose(choice)}.show()
+                        else choose(choice)
+                    }.show()
+            },Modifier.fillMaxWidth(),enabled=!strict)
+            if(!standalone) ChoiceRow("Страна",selectedCountry.uppercase().ifBlank{"Авто"}, {
+                showRouteChoices(context,countryScope,folder,mode,strict,selected=selectedCountry,live={liveVpn.value}){code->
+                    if(saveOption(context){options.exitCountry=code}) {
+                        selectedCountry=code
+                        Reconnector.settingsChanged(context,"country")
+                    }
                 }
-            }
-            AlertDialog.Builder(context).setTitle("Тип подключения")
-                .setItems(choices.map { ProxyProfiles.typeLabel(it) }.toTypedArray()){_,i->
-                    val choice=choices[i]
-                    if(choice=="standalone") AlertDialog.Builder(context)
-                        .setTitle("Anti-DPI без VPN")
-                        .setMessage("Сайты увидят ваш IP. Plastun обрабатывает TLS на телефоне. Удалённый прокси не используется.")
-                        .setNegativeButton("Отмена",null)
-                        .setPositiveButton("Выбрать"){_,_->choose(choice)}.show()
-                    else choose(choice)
-                }.show()
-        },Modifier.fillMaxWidth(),enabled=!strict)
+            }, Modifier.fillMaxWidth())
+        }
         if(standalone) Text("Прямое соединение · IP не скрыт",style=MaterialTheme.typography.bodySmall,color=Px.Amber)
-        if(path=="vpn") Text("Протокол · "+ProxyProfiles.protocolLabel(mode),style=MaterialTheme.typography.bodySmall)
         if (activeMode!="standalone" && (status.connected || status.fixedExit && status.phase == CorePhase.CONNECTING)) {
             PixelButton(
                 if (status.changingExit) "Проверяем выход…" else "Сменить сервер",
@@ -442,8 +432,11 @@ private fun HomeScreen(status: CoreStatus, startVpn: () -> Unit) {
             }
         }
 
-        if(sweepText.isNotEmpty()) Text(sweepText,style=MaterialTheme.typography.bodySmall)
-        PixelPanel("МАРШРУТЫ") {
+        val diagnostics=listOf(sweepText,if(status.phase.active)status.torSummary else "").filter{it.isNotBlank()}.joinToString("\n")
+        if(diagnostics.isNotEmpty()) SettingsSection("Диагностика") {
+            Text(diagnostics,style=MaterialTheme.typography.bodyMedium)
+        }
+        SettingsSection("Маршрутизация") {
             if(exceptions>0) RouteLine("Прямые домены ($exceptions)", "НАПРЯМУЮ")
             if(!strict) RouteLine("RU-домены и RU-IP", "НАПРЯМУЮ")
             RouteLine("локальная сеть", if (allowLan) "НАПРЯМУЮ" else "БЛОК")
@@ -582,14 +575,35 @@ private fun ResourcesScreen(status: CoreStatus) {
                 "> мосты и VLESS: каждый час · геобазы: раз в сутки · GeoIP: раз в неделю",
             style = MaterialTheme.typography.bodySmall,
         )
-        Text("> источники меняются в НАСТР", style = MaterialTheme.typography.bodySmall)
+        Text("> источники меняются в разделе «Ещё»", style = MaterialTheme.typography.bodySmall)
     }
 }
 
 // ---------------------------------------------------------------- log
 
+private val logError=Regex("ошиб(?!ок 0(?: |$))|сбой|не удалось|таймаут|обрыв|→ нет маршрута|error|fail|timeout|denied|refused|panic",RegexOption.IGNORE_CASE)
+private val scanCounts=Regex("обход [0-9]+, ([0-9]+/[0-9]+) · работают ([0-9]+)")
+internal fun vpnEventTitle(line:String):String {
+    val message=line.substringAfter(" VPN ").substringBefore(LogTail.VPN_ENDPOINT)
+    val clock=line.substringBefore(' ').substringAfter('T',"").take(8)
+    val title=when {
+        message.startsWith("обход ") -> scanCounts.find(message)?.let {
+            "Проверено ${it.groupValues[1]} · работают ${it.groupValues[2]}"
+        } ?: "Проверка серверов"
+        message.contains(" → ") -> {
+            val reason=message.substringBefore(": ").replaceFirstChar{it.uppercase()}
+            val next=message.substringAfterLast(" → ").split(' ').take(2).joinToString(" ")
+            "$reason · $next"
+        }
+        else -> message.substringBefore(" | ")
+    }
+    return listOf(clock,title.take(100)).filter{it.isNotEmpty()}.joinToString("  ")
+}
+
+internal fun isLogError(line:String)=logError.containsMatchIn(line)
+
 private enum class LogKind(val label: String) {
-    CHECKS("Проверки VPN"), UPDATES("Обновления"),
+    EVENTS("События"), CHECKS("Проверки VPN"), UPDATES("Обновления"),
     TOR("TOR"), DAEMON("DAEMON"), SINGBOX("SING-BOX"), PT("LYREBIRD")
 }
 
@@ -598,11 +612,16 @@ private fun LogScreen() {
     val context = LocalContext.current
     val paths = remember { Paths(context) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var kind by rememberSaveable { mutableStateOf(LogKind.TOR) }
+    var kind by rememberSaveable { mutableStateOf(if(Options(paths).strictPrivacy) LogKind.TOR else LogKind.EVENTS) }
+    var onlyErrors by rememberSaveable { mutableStateOf(false) }
     var text by remember(kind) { mutableStateOf("") }
     LaunchedEffect(kind) {
         val file = when (kind) {
             LogKind.CHECKS -> return@LaunchedEffect
+            LogKind.EVENTS -> {
+                if(Options(paths).strictPrivacy)return@LaunchedEffect
+                File(paths.singBox,"profiles/switches.log")
+            }
             LogKind.TOR -> paths.torLog
             LogKind.DAEMON -> paths.torDaemonLog
             LogKind.SINGBOX -> paths.singBoxLog
@@ -642,19 +661,39 @@ private fun LogScreen() {
             } else VpnCheckLog(paths)
             return@Column
         }
-        Box(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .border(2.dp, Px.Border)
-                .background(Color0)
-                .verticalScroll(scroll)
-                .padding(8.dp),
-        ) {
-            Text(
-                text.ifEmpty { "> пусто" },
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = Px.Text),
-            )
+        if(kind==LogKind.EVENTS && remember(paths){Options(paths).strictPrivacy}){
+            Text("События VPN скрыты в строгом режиме",style=MaterialTheme.typography.bodyMedium)
+            return@Column
+        }
+        ToggleRow("Только ошибки",onlyErrors){onlyErrors=!onlyErrors}
+        val entries=remember(text,onlyErrors){
+            text.lineSequence().filter { it.isNotBlank() && (!onlyErrors || isLogError(it)) }.toList()
+        }
+        if(kind==LogKind.EVENTS){
+            val list=rememberLazyListState()
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=list,reverseLayout=true){
+                if(entries.isEmpty())item{Text("Нет событий VPN",style=MaterialTheme.typography.bodyMedium)}
+                items(entries.size){ index ->
+                    val line=entries[entries.lastIndex-index]
+                    var open by remember(line){mutableStateOf(false)}
+                    Column(Modifier.fillMaxWidth().clickable{open=!open}.heightIn(min=48.dp).padding(10.dp)){
+                        Text(vpnEventTitle(line),
+                            style=MaterialTheme.typography.bodyMedium.copy(color=if(isLogError(line))Px.Amber else Px.Text))
+                        if(open) Text(line,style=MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            PixelButton("Копировать сводку без адресов",{
+                val report="Plastun ${BuildConfig.VERSION_NAME} · Android API ${Build.VERSION.SDK_INT}\n"+
+                    "Событий VPN в выборке: ${entries.size} · С признаками ошибок: ${entries.count{isLogError(it)}}"
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Plastun",report))
+                Toast.makeText(context,"Сводка скопирована",Toast.LENGTH_SHORT).show()
+            })
+            return@Column
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().background(Color0).verticalScroll(scroll).padding(8.dp)){
+            Text(entries.joinToString("\n").ifEmpty{"Нет записей"},
+                style=MaterialTheme.typography.bodySmall.copy(fontFamily=FontFamily.Monospace,color=Px.Text))
         }
         if (kind == LogKind.UPDATES) {
             PixelButton("Копировать обновления", {
@@ -670,7 +709,7 @@ private fun LogScreen() {
                 }
             }, Modifier.fillMaxWidth())
         } else {
-            PixelButton("Копировать журнал", { scope.launch { copyLogs(context, paths) } }, Modifier.fillMaxWidth())
+            PixelButton("Копировать все журналы", { scope.launch { copyLogs(context, paths) } }, Modifier.fillMaxWidth())
         }
     }
 }
@@ -765,16 +804,28 @@ private fun SettingsScreen(status: CoreStatus) {
     val context = LocalContext.current
     val paths = remember { Paths(context) }
     val settings = remember { SourceSettings(paths) }
+    var resourcesOpen by rememberSaveable { mutableStateOf(false) }
+    if(resourcesOpen){
+        androidx.activity.compose.BackHandler { resourcesOpen=false }
+        Column {
+            PixelButton("‹  Назад к настройкам",{ resourcesOpen=false })
+            ResourcesScreen(status)
+        }
+        return
+    }
     ScreenColumn {
         ProfileSettings(paths, status)
-        AntiDpiPanel(paths)
+        PixelButton("Ресурсы  ›",{resourcesOpen=true})
+        SettingsSection("Anti-DPI") { AntiDpiPanel(paths) }
         SettingsSection("МОСТЫ И ВЫХОД TOR") {
             WhitelistPanel(paths)
             CustomBridgesPanel(paths)
             ExitCountryPanel(paths)
         }
-        NetworkPolicyPanel(paths)
-        AlwaysOnPanel()
+        SettingsSection("Маршрутизация и приватность") {
+            NetworkPolicyPanel(paths)
+            AlwaysOnPanel()
+        }
         SettingsSection("РАЗДАЧА И ДОСТУП") {
             SharePanel(paths)
             LanProxyPanel(paths)
@@ -828,7 +879,9 @@ private fun SettingsSection(title: String, content: @Composable androidx.compose
             Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             Text(if (expanded) "−" else "+", style = MaterialTheme.typography.titleMedium)
         }
-        if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        androidx.compose.animation.AnimatedVisibility(visible=expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        }
     }
 }
 
@@ -1179,18 +1232,12 @@ private fun PolicySwitch(
     var on by remember { mutableStateOf(initial) }
     PixelPanel(title, accent = if (on) Px.GreenDim else Px.Border) {
         Text(description, style = MaterialTheme.typography.bodySmall)
-        PixelButton(
-            if (on) "Выключить" else "Включить",
-            {
-                if (saveOption(context) { save(!on) }) {
-                    on = !on
-                    changed()
-                }
-            },
-            Modifier.fillMaxWidth(),
-            kind = PixelButtonKind.SECONDARY,
-            height = 40.dp,
-        )
+        ToggleRow(if(on)"Включено" else "Выключено",on) {
+            if (saveOption(context) { save(!on) }) {
+                on = !on
+                changed()
+            }
+        }
     }
 }
 
@@ -1472,7 +1519,7 @@ private fun AboutPanel() {
                 )
             }
         }
-        Text("> шрифты: Press Start 2P, DotGothic16 (SIL OFL 1.1)", style = MaterialTheme.typography.bodySmall)
+        Text("Шрифты Press Start 2P, DotGothic16 (SIL OFL 1.1)", style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1561,7 +1608,7 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
             }}.onFailure{notifyUser("Список пока недоступен")}
         }
     }
-    PixelPanel("ДОПОЛНИТЕЛЬНО") {
+    SettingsSection("Подключение") {
         val protocol=data.optString("mode","auto")
         val prefsOptions=remember{app.plastun.core.Options(paths)}
         if(ProxyProfiles.connection(data)=="vpn" && !prefsOptions.strictPrivacy){
@@ -1573,7 +1620,9 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
             AlertDialog.Builder(context).setItems(SharedPolicy.STRATEGY_LABELS.values.toTypedArray()){_,i->change("strategy",ProxyProfiles.strategies[i])}.show()
         })
         val preview=data.optBoolean("preview_enabled",true)
-        PixelButton("Проверка до подключения · "+if(preview)"вкл" else "выкл",{change("preview_enabled",!preview)})
+        ToggleRow("Проверка до подключения",preview){change("preview_enabled",!preview)}
+    }
+    SettingsSection("Серверы") {
         PixelButton("Обновление списков · "+data.optInt("interval",60)+" мин",{
             val minutes=listOf(5,15,30,60,180,360,720,1440)
             AlertDialog.Builder(context).setItems(minutes.map{it.toString()+" мин"}.toTypedArray()){_,i->
@@ -1674,8 +1723,10 @@ private fun ProfileSettings(paths: Paths, status: CoreStatus) {
                     .show()
             }, kind = PixelButtonKind.DANGER)
         }
+    }
+    SettingsSection("Обновления приложения") {
         val enabled=prefs.getBoolean("enabled",true)
-        PixelButton("Автопроверка обновлений · "+if(enabled)"вкл" else "выкл",{prefs.edit().putBoolean("enabled",!enabled).apply();rev++})
+        ToggleRow("Автопроверка обновлений",enabled){prefs.edit().putBoolean("enabled",!enabled).apply();rev++}
         PixelButton("Проверить обновления",{scope.launch{
             runCatching{withContext(Dispatchers.IO){app.plastun.core.AppUpdates.check(BuildConfig.VERSION_NAME, paths, manual = true)}}.onSuccess{(msg,url)->
                 if(url==null)notifyUser(msg) else ReleaseChecks.offer.value=msg to url

@@ -1,4 +1,5 @@
 package app.plastun.ui
+import androidx.compose.foundation.layout.heightIn
 
 import android.content.Context
 import android.content.Intent
@@ -86,13 +87,13 @@ fun AppsScreen() {
             cursorBrush = SolidColor(Px.Green),
             modifier = Modifier.fillMaxWidth().border(2.dp, Px.Border).background(Px.Bg).padding(10.dp),
             decorationBox = { inner ->
-                if (query.isEmpty()) Text("поиск_", style = MaterialTheme.typography.bodyMedium.copy(color = Px.TextDim))
+                if (query.isEmpty()) Text("Название или пакет", style = MaterialTheme.typography.bodyMedium.copy(color = Px.TextDim))
                 inner()
             },
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (f in AppFilter.entries) Chip(f.label, f == filter) { filter = f }
-            Chip("СИСТ", showSystem) { showSystem = !showSystem }
+            Chip("Системные", showSystem) { showSystem = !showSystem }
         }
         val list = apps
         if (list == null) {
@@ -114,7 +115,7 @@ fun AppsScreen() {
         }
         Text("> ${shown.size} из ${list.size}", style = MaterialTheme.typography.bodySmall)
         LazyColumn(
-            Modifier.fillMaxWidth().weight(1f).border(2.dp, Px.Border).background(Px.Panel),
+            Modifier.fillMaxWidth().weight(1f).background(Px.Panel),
         ) {
             if (shown.isEmpty()) item {
                 Text("Нет совпадений. Проверьте поиск и фильтры.", Modifier.padding(12.dp),
@@ -157,12 +158,12 @@ fun AppsScreen() {
 private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
-            .border(2.dp, if (selected) Px.Green else Px.Border)
+            .heightIn(min=48.dp)
             .background(if (selected) Px.Green else Px.Bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 7.dp),
+            .padding(horizontal = 8.dp, vertical = 12.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.titleSmall.copy(color = if (selected) Px.Bg else Px.Text))
+        Text(label, style = MaterialTheme.typography.bodySmall.copy(color = if (selected) Px.Bg else Px.Text))
     }
 }
 
@@ -178,7 +179,7 @@ private fun AppRow(app: AppEntry, mode: AppRules.Mode, icons: MutableMap<String,
         }
     }
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 10.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clickable(onClick = onToggle).heightIn(min=48.dp).padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -197,11 +198,11 @@ private fun AppRow(app: AppEntry, mode: AppRules.Mode, icons: MutableMap<String,
             AppRules.Mode.BLOCK -> "БЛОК" to Px.Red
         }
         Box(
-            Modifier.width(92.dp).border(2.dp, color).background(if (mode == AppRules.Mode.RULES) Px.Bg else color)
+            Modifier.width(92.dp).background(color.copy(alpha=.10f))
                 .padding(vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, style = MaterialTheme.typography.titleSmall.copy(color = if (mode == AppRules.Mode.RULES) Px.Text else Px.Bg))
+            Text(label, style = MaterialTheme.typography.bodySmall.copy(color = if (mode == AppRules.Mode.RULES) Px.TextDim else color))
         }
     }
 }
